@@ -438,6 +438,11 @@ function lmInput(header, text, value = '', options = {}) {
     return ctx().Popup.show.input(header, text, value, { allowVerticalScrolling: true, ...options });
 }
 
+// A test panel belongs to one chat.
+function refreshMemTestOnChatChange() {
+    if (memTestPanel?.isConnected) renderMemTest();
+}
+
 function hasChat() {
     return !!ctx().getCurrentChatId?.();
 }
@@ -1604,6 +1609,8 @@ function cleanOutput(text) {
     const close = t.match(/<\/think(?:ing)?\s*>(?![\s\S]*<\/think(?:ing)?\s*>)/i);
     if (close) t = t.slice(close.index + close[0].length);
     t = t.replace(/^```[a-zA-Z]*\s*$/gm, '');
+    // Some models emit a few stray Indic letters right before Korean text ("চিত্তLorem").
+    t = t.replace(/(^|\n)[\u0900-\u0DFF]{1,8}(?=[\uAC00-\uD7AF])/g, '$1');
     return t.trim();
 }
 
@@ -7089,7 +7096,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.84';
+const EXT_VERSION = '1.9.85';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -7314,7 +7321,7 @@ function memTestHtml(memory) {
     ${last ? `<span>초반 ${ageScore('early')} · 중반 ${ageScore('mid')} · 최근 ${ageScore('late')}</span>` : ''}
   </div>
   <div class="lm-eval-actions">
-    <button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="run">${icon('play')}<span>${last ? '다시 시험 보기' : '시험 보기'}</span></button>
+    ${busy ? `<button type="button" class="menu_button lm-btn" data-eval="stop" data-always>${icon('stop')}<span>중지</span></button>` : `<button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="run">${icon('play')}<span>${last ? '다시 시험 보기' : '시험 보기'}</span></button>`}
     <button type="button" class="lm-toolbtn" data-eval="remake">${icon('sparkle')}<span>문제 새로 만들기</span></button>
   </div>
 </div>
@@ -7325,57 +7332,92 @@ ${runs.length ? `<h4 class="lm-subhead">지난 시험</h4><ol class="lm-eval-run
 <div class="lm-eval-list">${cards}</div>`;
 }
 
-async function openMemTest() {
-    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    const c = ctx();
-    const memory = getMemory(true);
-    const root = document.createElement('div');
-    root.innerHTML = `<div class="lm-root lm-eval"><div class="lm-pop-head"><h3>${icon('target')}기억력 시험</h3></div><div class="lm-eval-body"></div><p class="lm-eval-progress lm-hint" aria-live="polite"></p></div>`;
-    applyThemeMode(root.firstElementChild);
-    const body = root.querySelector('.lm-eval-body');
-    const render = () => { body.innerHTML = memTestHtml(memory); };
-    render();
-    const popup = new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true });
-    const chatId = c.getCurrentChatId();
-    const work = async (label, fn) => {
-        if (busy) return toastr.warning('이미 작업 중입니다.');
-        busy = true;
-        abortController = new AbortController();
-        setBusyUI(true);
-        root.querySelectorAll('[data-eval]').forEach(b => { b.disabled = true; });
-        const progress = root.querySelector('.lm-eval-progress');
-        const tick = setInterval(() => { progress.textContent = document.getElementById('lm_progress')?.textContent || label; }, 400);
-        progress.textContent = label;
-        try {
-            await fn();
-            if (!stillSameChat(chatId)) return;
-            await ctx().saveMetadata();
-        } catch (err) {
-            if (String(err?.message) === 'aborted') toastr.info('중지했어요.');
-            else reportError(`${label} 실패`, err);
-        } finally {
-            clearInterval(tick);
-            progress.textContent = '';
-            busy = false;
-            abortController = null;
-            setBusyUI(false);
-            setProgress('');
-            render();
-        }
-    };
-    root.addEventListener('click', async (event) => {
+// A floating panel instead of a popup: the chat stays visible and scrollable, #번호 jumps keep
+// the panel open, and a test keeps running (and reporting) after the panel is closed.
+let memTestPanel = null;
+
+function memTestPanelEl() {
+    if (memTestPanel?.isConnected) return memTestPanel;
+    const el = document.createElement('div');
+    el.id = 'lm_eval_float';
+    el.className = 'lm-root lm-eval lm-float';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-label', '기억력 시험');
+    el.innerHTML = `
+<div class="lm-float-head">
+  <span class="lm-float-grip" aria-hidden="true"></span>
+  <h3>${icon('target')}<span>기억력 시험</span></h3>
+  <span class="lm-float-status lm-eval-progress" aria-live="polite"></span>
+  <button type="button" class="lm-icon-btn lm-float-min" title="접기" aria-label="접기">${icon('chevron')}</button>
+  <button type="button" class="lm-icon-btn lm-float-close" title="닫기" aria-label="닫기">${icon('close')}</button>
+</div>
+<div class="lm-float-body"><div class="lm-eval-body"></div></div>`;
+    document.body.appendChild(el);
+    applyThemeMode(el);
+    memTestPanel = el;
+    bindMemTestPanel(el);
+    return el;
+}
+
+function renderMemTest() {
+    const el = memTestPanel;
+    if (!el?.isConnected) return;
+    const memory = getMemory(false);
+    el.querySelector('.lm-eval-body').innerHTML = memory ? memTestHtml(memory) : '<div class="lm-empty">채팅을 열어 주세요.</div>';
+    el.querySelectorAll('[data-eval]:not([data-always])').forEach(b => { b.disabled = busy; });
+}
+
+function setMemTestStatus(text) {
+    const st = memTestPanel?.querySelector('.lm-float-status');
+    if (st) st.textContent = text || '';
+}
+
+function bindMemTestPanel(el) {
+    const isNarrow = () => window.innerWidth < 700;
+    el.querySelector('.lm-float-close').addEventListener('click', () => {
+        el.remove();
+        memTestPanel = null;
+        if (busy) toastr.info('시험은 계속 진행돼요. 끝나면 알려드릴게요.', '기억력 시험');
+    });
+    const toggle = () => el.classList.toggle('lm-float-collapsed');
+    el.querySelector('.lm-float-min').addEventListener('click', toggle);
+    // Drag by the header on a wide screen; on a phone it is a bottom sheet that folds instead.
+    const head = el.querySelector('.lm-float-head');
+    head.addEventListener('pointerdown', (event) => {
+        if (event.target.closest('button') || isNarrow()) return;
+        const r = el.getBoundingClientRect();
+        const dx = event.clientX - r.left;
+        const dy = event.clientY - r.top;
+        head.setPointerCapture(event.pointerId);
+        const move = (e) => {
+            el.style.left = `${Math.max(0, Math.min(window.innerWidth - 120, e.clientX - dx))}px`;
+            el.style.top = `${Math.max(0, Math.min(window.innerHeight - 48, e.clientY - dy))}px`;
+            el.style.right = 'auto';
+            el.style.bottom = 'auto';
+            el.style.transform = 'none';
+        };
+        const up = () => { head.removeEventListener('pointermove', move); head.removeEventListener('pointerup', up); };
+        head.addEventListener('pointermove', move);
+        head.addEventListener('pointerup', up);
+    });
+    head.addEventListener('dblclick', (event) => { if (!event.target.closest('button')) toggle(); });
+    head.addEventListener('click', (event) => { if (isNarrow() && !event.target.closest('button')) toggle(); });
+    el.addEventListener('click', async (event) => {
         const jump = event.target.closest('.lm-jump-msg');
         if (jump) {
-            await popup.completeCancelled();
+            // Fold the sheet on a phone so the scene is visible; the panel stays.
+            if (isNarrow()) el.classList.add('lm-float-collapsed');
             jumpToMessage(Number(jump.dataset.jump));
             return;
         }
+        const memory = getMemory(false);
+        if (!memory) return;
         const del = event.target.closest('[data-eval-del]');
         if (del && memory.evalSet) {
             memory.evalSet.questions = memory.evalSet.questions.filter(q => q.id !== del.dataset.evalDel);
             if (!memory.evalSet.questions.length) memory.evalSet = null;
             ctx().saveMetadataDebounced?.();
-            render();
+            renderMemTest();
             return;
         }
         const btn = event.target.closest('[data-eval]');
@@ -7383,21 +7425,60 @@ async function openMemTest() {
         const action = btn.dataset.eval;
         if (action === 'make' || action === 'remake') {
             if (action === 'remake' && !await lmConfirm('문제 새로 만들기', '지금 문제와 지난 시험 기록을 지우고 새 문제를 만들까요? 점수를 비교하려면 같은 문제로 다시 보는 게 좋아요.', { okButton: '새로 만들기', cancelButton: '취소' })) return;
-            const count = Number(root.querySelector('#lm_eval_count')?.value) || memory.evalSet?.questions.length || 10;
-            await work('시험 문제 만드는 중', async () => {
-                const questions = await makeEvalQuestions(memory, count);
-                memory.evalSet = { createdAt: Date.now(), cursor: memory.cursor, questions, runs: [] };
+            const count = Number(el.querySelector('#lm_eval_count')?.value) || memory.evalSet?.questions.length || 10;
+            await memTestWork('문제 만드는 중', async (m) => {
+                const questions = await makeEvalQuestions(m, count);
+                m.evalSet = { createdAt: Date.now(), cursor: m.cursor, questions, runs: [] };
                 logActivity('recall', `기억력 시험 문제 ${questions.length}개를 만들었어요`);
             });
         } else if (action === 'run') {
-            await work('기억력 시험 보는 중', async () => {
-                const run = await runEvalTest(memory);
+            await memTestWork('시험 보는 중', async (m) => {
+                const run = await runEvalTest(m);
                 logActivity('recall', `기억력 시험 ${run.score}점 (${run.results.length}문제)`);
-                toastr.success(`${run.score}점`, '기억력 시험');
+                toastr.success(`${run.score}점 · 결과는 기억력 시험 창에서 볼 수 있어요`, '기억력 시험', { onclick: () => openMemTest() });
             });
+        } else if (action === 'stop') {
+            abortController?.abort();
         }
     });
-    await popup.show();
+}
+
+async function memTestWork(label, fn) {
+    if (busy) return toastr.warning('이미 작업 중입니다.');
+    const memory = getMemory(true);
+    const chatId = ctx().getCurrentChatId();
+    busy = true;
+    abortController = new AbortController();
+    setBusyUI(true);
+    renderMemTest();
+    memTestPanel?.classList.add('lm-float-working');
+    setMemTestStatus(label);
+    const tick = setInterval(() => setMemTestStatus(document.getElementById('lm_progress')?.textContent || label), 400);
+    try {
+        await fn(memory);
+        if (!stillSameChat(chatId)) return;
+        await ctx().saveMetadata();
+    } catch (err) {
+        if (String(err?.message) === 'aborted' || err?.name === 'AbortError') toastr.info('중지했어요.');
+        else reportError(`기억력 시험: ${label.replace(' 중', '')} 실패`, err);
+    } finally {
+        clearInterval(tick);
+        busy = false;
+        abortController = null;
+        setBusyUI(false);
+        setProgress('');
+        setMemTestStatus('');
+        memTestPanel?.classList.remove('lm-float-working');
+        renderMemTest();
+    }
+}
+
+async function openMemTest() {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    getMemory(true);
+    const el = memTestPanelEl();
+    el.classList.remove('lm-float-collapsed');
+    renderMemTest();
 }
 
 function linkifyRefs(text) {
@@ -8399,6 +8480,7 @@ const ICONS = {
     handoff: '<path d="M4 12h15"/><path d="m13.5 6.5 5.5 5.5-5.5 5.5"/>',
     receive: '<path d="M20 12H5"/><path d="M10.5 6.5 5 12l5.5 5.5"/>',
     reset: '<path d="M20 20H8.5l-4.7-4.7a1.5 1.5 0 0 1 0-2.1l9.4-9.4a1.5 1.5 0 0 1 2.1 0l5 5a1.5 1.5 0 0 1 0 2.1L11 20"/><path d="m8.5 8.5 7 7"/>',
+    close: '<path d="M6 6l12 12M18 6 6 18"/>',
     target: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/>',
     play: '<path d="M8 5.5v13l10.5-6.5z"/>',
     trash: '<path d="M4 6.5h16"/><path d="M9.5 6.5V4h5v2.5"/><path d="m6.5 6.5.8 13.5h9.4l.8-13.5"/><path d="M10 10.5v6M14 10.5v6"/>',
@@ -11550,10 +11632,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
                 });
                 break;
             case 'lm_memtest':
-                await saveThen(async () => {
-                    await openMemTest();
-                    openManager({ tab: 'timeline' });
-                });
+                await saveThen(() => openMemTest());
                 break;
             case 'lm_merge':
                 await saveThen(async () => {
@@ -13891,6 +13970,7 @@ function addWandMenu() {
 
 function onChatChanged() {
     if (busy) runStop({ quiet: true });
+    setTimeout(refreshMemTestOnChatChange, 300);
     // Work started for the previous chat must not keep running (or holding locks) in this one.
     turnController?.abort();
     pendingTurn = null;
