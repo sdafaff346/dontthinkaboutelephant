@@ -2656,3 +2656,35 @@
     .lm-root .lm-eval-bar { grid-column: 1 / -1; order: 5; }
     .lm-root .lm-eval-actions { flex-basis: 100%; }
 }
+
+/* v1.9.85: 기억력 시험 as a floating panel beside the chat */
+/* <html> has a transform in ST, so bottom:0 can land off-screen: anchor from the top instead. */
+.lm-float { position: fixed; right: 16px; top: calc(100dvh - 16px); transform: translateY(-100%); z-index: 9000; width: min(440px, calc(100vw - 32px)); max-height: min(78vh, 760px); display: flex; flex-direction: column; border: 1px solid var(--lm-line-strong); border-radius: 16px; background: var(--lm-bg); color: var(--lm-text); box-shadow: 0 18px 48px rgba(10, 8, 16, .35); font-family: var(--lm-font); overflow: hidden; }
+.lm-float-head { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 14px; border-bottom: 1px solid var(--lm-line); background: var(--lm-card); cursor: move; user-select: none; touch-action: none; }
+.lm-float-head h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; white-space: nowrap; }
+.lm-float-head h3 .lm-ic { color: var(--lm-accent-ink); }
+.lm-float-status { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--lm-accent-ink); }
+.lm-float-head .lm-icon-btn { flex: 0 0 auto; width: 32px; height: 32px; }
+.lm-float-grip { display: none; }
+.lm-float-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 14px 16px; }
+.lm-float.lm-float-collapsed .lm-float-body { display: none; }
+.lm-float .lm-float-min .lm-ic { transition: transform .2s; }
+.lm-float.lm-float-collapsed .lm-float-min .lm-ic { transform: rotate(180deg); }
+.lm-float.lm-float-working .lm-float-head { background: color-mix(in srgb, var(--lm-accent) 10%, var(--lm-card)); }
+.lm-float .lm-eval-top { padding: 12px; }
+.lm-float .lm-eval-big b { font-size: 34px; }
+.lm-float .lm-eval-run { grid-template-columns: minmax(0, 1fr) auto; }
+.lm-float .lm-eval-bar { grid-column: 1 / -1; order: 5; }
+@media (max-width: 700px) {
+    /* A bottom sheet on a phone: the chat stays visible above it, and it folds down to a bar. */
+    .lm-float { left: 0 !important; right: 0 !important; top: calc(100dvh - var(--bottomFormBlockSize, 48px) - 14px) !important; bottom: auto !important; transform: translateY(-100%) !important; width: 100%; max-height: 58vh; border-radius: 16px 16px 0 0; border-bottom: 0; }
+    .lm-float-head { cursor: pointer; }
+    .lm-float-grip { display: block; position: absolute; left: 50%; top: 4px; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: var(--lm-line-strong); }
+    .lm-float-head { position: relative; padding-top: 14px; }
+    /* Folded: a small pill above the message box, so typing and sending stay free. */
+    .lm-float.lm-float-collapsed { left: auto !important; right: 12px !important; width: auto; border-radius: 999px; border-bottom: 1px solid var(--lm-line-strong); }
+    .lm-float.lm-float-collapsed .lm-float-head { padding: 6px 6px 6px 14px; border-bottom: 0; }
+    .lm-float.lm-float-collapsed .lm-float-grip { display: none; }
+    .lm-float.lm-float-collapsed .lm-float-status:empty { display: none; }
+    .lm-float.lm-float-collapsed .lm-float-status { max-width: 40vw; }
+}

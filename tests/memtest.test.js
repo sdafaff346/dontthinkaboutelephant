@@ -42,5 +42,8 @@ const { load, makeChat } = require('./harness');
     assert.strictEqual(T.evalScore([{ verdict: 'right' }, { verdict: 'wrong' }]), 50);
     const html = T.memTestHtml(m);
     assert.ok(html.includes(`${run.score}</b>`) && html.includes('지난 시험') && html.includes('기억에 없음'));
+    const clean = h.get('cleanOutput');
+    assert.strictEqual(clean('চিত্তমেলিয়া'), 'চিত্তমেলিয়া', 'real Bengali text is left alone');
+    assert.strictEqual(clean('চিত্ত멜리아는 반지를 골랐다.'), '멜리아는 반지를 골랐다.', 'stray letters before Korean removed');
     console.log('memtest ok');
 })().catch(e => { console.error(e); process.exit(1); });
