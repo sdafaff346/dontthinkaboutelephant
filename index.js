@@ -122,6 +122,7 @@ const defaultSettings = Object.freeze({
     recallDepth: 2,
     eventsEnabled: true,
     changesEnabled: true,
+    relLabelKorean: true,
     eventMax: 5000,
     vectorEnabled: true,
     embedSource: 'inherit',
@@ -147,6 +148,7 @@ const defaultSettings = Object.freeze({
     promptPrefill: '',
     uiSettingsOpen: false,
     uiShowAll: false,
+    setupDone: false,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -2645,6 +2647,23 @@ function buildCorpus(memory) {
 const STOPWORDS = new Set(['the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'any', 'can', 'her', 'was', 'one', 'our', 'out', 'his', 'him', 'she', 'they', 'them', 'this', 'that', 'with', 'have', 'from', 'what', 'when', 'were', 'will', 'your', 'into', 'then', 'than', 'just', 'like', 'there', 'their', 'about', 'would', 'could', 'should']);
 const CJK_RE = /[぀-ヿ㐀-鿿가-힯豈-﫿]/;
 
+// Korean particles, longest first. "깡이", "깡은", "깡에게서" should all find "깡": a one-syllable
+// name has no bigram of its own, so without the bare stem it was never matched.
+const KO_PARTICLES = ['에게서', '한테서', '으로서', '으로써', '에서는', '에게는', '이라고', '이라는', '라고', '라는', '에서', '에게', '한테', '께서', '부터', '까지', '처럼', '보다', '으로', '이랑', '하고', '이나', '이며', '은', '는', '이', '가', '을', '를', '의', '에', '와', '과', '도', '만', '랑', '로', '나', '아', '야'];
+const HANGUL_WORD_RE = /^[\uAC00-\uD7AF]+$/;
+
+function koStem(word) {
+    if (!HANGUL_WORD_RE.test(word)) return '';
+    for (const j of KO_PARTICLES) {
+        if (word.length > j.length && word.endsWith(j)) return word.slice(0, -j.length);
+    }
+    return '';
+}
+
+// Bigrams that come from verb endings and particles: in almost every line, they made
+// unrelated scenes look similar (the "29년 전 긴자 대게" kind of recall).
+const KO_FILLER = new Set(['었다', '였다', '했다', '한다', '하는', '하고', '해서', '에서', '으로', '니다', '습니', '는데', '지만', '있다', '있었', '었고', '였고', '하지', '않았', '않고', '것이', '것을', '에게', '라고', '이라', '이었', '였던', '었던', '하며', '면서', '다는', '다고', '한테', '까지', '부터', '처럼', '보다', '같은', '같이', '하게', '도록', '는지', '어요', '아요', '해요', '네요', '군요', '지요', '그리', '그녀', '그는', '그가', '그의', '했고', '하던', '하다', '되었', '되어', '된다', '있는', '없는', '않는', '하면', '이다', '였어', '었어', '했어', '이야', '거야', '는다', '는거', '고는']);
+
 function tokenize(text) {
     const tokens = [];
     const words = String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
@@ -2652,6 +2671,8 @@ function tokenize(text) {
         if (CJK_RE.test(word)) {
             // Character bigrams make Korean particles and unspaced Japanese/Chinese searchable.
             if (word.length <= 2) tokens.push(word);
+            const stem = koStem(word);
+            if (stem) tokens.push(stem);
             for (let i = 0; i < word.length - 1; i++) tokens.push(word.slice(i, i + 2));
         } else if (word.length >= 2 && !STOPWORDS.has(word)) {
             tokens.push(word);
@@ -2676,7 +2697,9 @@ function docTokens(item) {
 }
 
 function bm25Search(corpus, query, limit) {
-    const queryTokens = [...new Set(tokenize(query))];
+    let queryTokens = [...new Set(tokenize(query))];
+    const meaningful = queryTokens.filter(t => !KO_FILLER.has(t));
+    if (meaningful.length) queryTokens = meaningful;
     if (!queryTokens.length || !corpus.length) return [];
     const docs = corpus.map(item => ({ item, ...docTokens(item) }));
     const avg = docs.reduce((sum, d) => sum + d.length, 0) / docs.length || 1;
@@ -2688,15 +2711,22 @@ function bm25Search(corpus, query, limit) {
     const scored = [];
     for (const d of docs) {
         let score = 0;
+        let hits = 0;
         for (const t of queryTokens) {
             const f = d.tf.get(t);
             if (!f) continue;
+            hits++;
             const idf = Math.log(1 + (n - df.get(t) + 0.5) / (df.get(t) + 0.5));
             score += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * d.length / avg));
         }
-        if (score > 0) scored.push({ item: d.item, score });
+        if (score > 0) scored.push({ item: d.item, score, hits });
     }
-    return scored.sort((a, b2) => b2.score - a.score).slice(0, limit).map(x => x.item);
+    scored.sort((a, b2) => b2.score - a.score);
+    // A long query matches almost everything a little. Keep what matches clearly: at least a
+    // quarter of the best score, and two different words when the query has several.
+    const top = scored[0]?.score || 0;
+    const needHits = queryTokens.length >= 4 ? 2 : 1;
+    return scored.filter(x => x.score >= top * 0.25 && x.hits >= needHits).slice(0, limit).map(x => x.item);
 }
 
 // ---------------------------------------------------------------- vector store (ST /api/vector)
@@ -2917,18 +2947,39 @@ function vectorErrorText(err) {
     return err?.hint ? `${err.message} · ${err.hint}` : String(err?.message || err);
 }
 
+// Gemini users already keep a Google AI Studio key in ST; meaning search can use the same key.
+async function enableGoogleRecall() {
+    const s = getSettings();
+    const before = { vectorEnabled: s.vectorEnabled, recallEnabled: s.recallEnabled, embedSource: s.embedSource, embedModel: s.embedModel };
+    Object.assign(s, { vectorEnabled: true, recallEnabled: true, embedSource: 'palm', embedModel: '' });
+    const ok = await testEmbedding();
+    if (!ok) {
+        Object.assign(s, before);
+        ctx().saveSettingsDebounced();
+        syncSettingInputs();
+        toastr.warning('ST의 API 연결 → Chat Completion → Google AI Studio에 키가 저장돼 있어야 해요. 설정은 원래대로 돌려 놨어요.', '의미 검색을 켜지 못했어요', { timeOut: 15000 });
+        return false;
+    }
+    ctx().saveSettingsDebounced();
+    syncSettingInputs();
+    toastr.success('의미 검색을 켰어요. 지금 채팅의 기억을 색인할게요.', 'Google 임베딩');
+    if (hasChat()) syncVectors({ notify: true });
+    return true;
+}
+
 async function testEmbedding() {
     const s = getSettings();
     if (resolvedEmbedSource() === 'transformers') {
         const vs = ctx().extensionSettings?.vectors || {};
         const ok = await lmConfirm('로컬 임베딩', `${isPhone() ? '휴대폰(Termux)에서는 ' : ''}로컬 임베딩 모델(transformers.js)을 실리태번 서버 안에서 불러와요. 메모리가 부족하면 실리태번이 꺼질 수 있어요. 그래도 시험해 볼까요?${s.embedSource === 'inherit' && !vs.enabled_chats && !vs.enabled_files ? ' 성공하면 회상 탭의 임베딩 소스가 로컬로 정해져요.' : ''}`);
-        if (!ok) return;
+        if (!ok) return false;
     }
     let body;
     try {
         body = vectorBody({ collectionId: 'longmem_probe', searchText: '코끼리는 잊지 않아요', topK: 1 });
     } catch (err) {
-        return toastr.error(esc(err.message), '임베딩 테스트');
+        toastr.error(esc(err.message), '임베딩 테스트');
+        return false;
     }
     setProgress('임베딩 연결 확인 중…', { toast: false });
     const started = Date.now();
@@ -2941,14 +2992,16 @@ async function testEmbedding() {
             s.localEmbedPhoneOk = true;
             s.localEmbedCrashed = '';
             ctx().saveSettingsDebounced();
-            syncSettingInputs?.();
+            syncSettingInputs();
         }
         toastr.success(`${esc(EMBED_LABEL(body.source))}${body.model ? ` · ${esc(body.model)}` : ''} (${(ms / 1000).toFixed(1)}초)`, '임베딩 정상', { escapeHtml: false });
         logActivity('index', `임베딩 연결 정상 · ${EMBED_LABEL(body.source)}${body.model ? ` ${body.model}` : ''}`);
         if (s.vectorEnabled && s.recallEnabled && s.autoIndex && syncState.error) syncVectors({ notify: true });
+        return true;
     } catch (err) {
         toastr.error(`${esc(err.hint || '')}<br><small>${esc(err.message)}</small>`, '임베딩 실패', { timeOut: 20000, extendedTimeOut: 8000, escapeHtml: false });
         logActivity('index', `임베딩 실패 · ${vectorErrorText(err)}`, 'err');
+        return false;
     } finally {
         vectorRequest('purge', { collectionId: 'longmem_probe' }).catch(() => {});
         if (!busy) setProgress('');
@@ -4066,7 +4119,8 @@ function languageReminder(scope = 'all') {
     if (!lang) return '';
     // The after-reply review copies exact quotes for its warnings; only the ledger values are notes.
     if (scope === 'ledger') return `Language: write every ledger value in ${lang}, even where the story is in another language: translate, never copy sentences over. Names stay in the original, and "quote" and "evidence" stay exact copies.`;
-    return `Language: write everything in ${lang}, even where the transcript or earlier notes are in another language: translate, never copy sentences over. Only names and short exact quotes of dialogue stay in the original.`;
+    const labels = getSettings().relLabelKorean && getSettings().changesEnabled && !/korean/i.test(lang) ? ' Exception: relation "label" values are in Korean.' : '';
+    return `Language: write everything in ${lang}, even where the transcript or earlier notes are in another language: translate, never copy sentences over.${labels} Only names and short exact quotes of dialogue stay in the original.`;
 }
 
 // "Keep the language of the text" for steps that rewrite notes, unless a summary language is set.
@@ -4523,7 +4577,7 @@ function baseArchivistRules() {
     const rules = getPrompt('rules', { sensitive: soften ? SOFTEN_RULE : FAITHFUL_RULE });
     // Rules edited without the {{sensitive}} slot used to make the 순화 switch do nothing.
     // Turned on, the softening rule is added after them; the edited text itself is left alone.
-    if (soften && !promptTemplate('rules').includes('{{sensitive}}')) return `${rules}\n- ${SOFTEN_RULE}`;
+    if (soften && !promptTemplate('rules').includes('{{sensitive}}')) return `${rules}\n${SOFTEN_RULE}`;
     return rules;
 }
 
@@ -4582,6 +4636,131 @@ function reportError(title, err) {
     const hint = errorHint(detail);
     toastr.error(`${hint ? `${hint}<br><small>${esc(detail)}</small>` : esc(detail)}`, title, { timeOut: 15000, extendedTimeOut: 8000, escapeHtml: false });
     logActivity('error', `${title}: ${hint || detail}`, 'err');
+}
+
+// ---------------------------------------------------------------- setup helper
+
+// There are about a hundred settings. Most people only need to answer four questions; the
+// helper turns the answers into settings and leaves everything else at its default.
+const COST_LEVELS = {
+    save: { label: '아끼기', hint: '요약만 해요. 검수·점검·검색어 늘리기는 꺼요. 무료 키나 한도가 빠듯할 때',
+        set: { detail: 'standard', verifySummaries: 'off', liveStateUpdate: false, checkContradictions: false, queryExpansion: false } },
+    normal: { label: '기본', hint: '자세한 요약, 나머지는 필요할 때 직접 켜요. 대부분 이거면 돼요',
+        set: { detail: 'detailed', verifySummaries: 'off', liveStateUpdate: false, checkContradictions: false, queryExpansion: false } },
+    careful: { label: '꼼꼼하게', hint: '요약을 원본과 한 번 더 대조하고, 답변 모순 점검·장면 상태 갱신·검색어 늘리기까지 켜요. API를 2~3배 써요',
+        set: { detail: 'detailed', verifySummaries: 'flag', liveStateUpdate: true, checkContradictions: true, queryExpansion: true } },
+};
+
+const CHAT_TYPES = {
+    single: { label: '보통 캐릭터 한 명', hint: '1:1 롤플', cardKind: 'single', medium: 'auto' },
+    ensemble: { label: '여러 인물 (다인·시뮬·RPG)', hint: '카드 하나가 여러 사람이나 게임 진행을 맡아요', cardKind: 'ensemble', medium: 'auto' },
+    messenger: { label: '톡·메신저', hint: '카톡처럼 메시지로 주고받는 채팅', cardKind: 'auto', medium: 'messenger' },
+    auto: { label: '잘 모르겠어요', hint: '최근 메시지를 보고 알아서 정해요', cardKind: 'auto', medium: 'auto' },
+};
+
+function currentCostLevel(s) {
+    return Object.keys(COST_LEVELS).find(k => Object.entries(COST_LEVELS[k].set).every(([key, v]) => s[key] === v)) || '';
+}
+
+function currentChatType(memory) {
+    const f = memory?.frame || {};
+    if (f.medium === 'messenger') return 'messenger';
+    if (f.cardKind === 'ensemble') return 'ensemble';
+    if (f.cardKind === 'single') return 'single';
+    return 'auto';
+}
+
+function setupWizardHtml() {
+    const s = getSettings();
+    const memory = hasChat() ? getMemory(false) : null;
+    const cost = currentCostLevel(s) || 'normal';
+    const type = currentChatType(memory);
+    const radio = (name, map, picked) => Object.entries(map).map(([k, v]) => `
+      <label class="lm-setup-opt"><input type="radio" name="${name}" value="${k}" ${k === picked ? 'checked' : ''}><span><b>${esc(v.label)}</b><small>${esc(v.hint)}</small></span></label>`).join('');
+    return `<div class="lm-root lm-manager lm-setup">
+  <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>설정 도우미</h3></div>
+  <p class="lm-hint lm-pane-intro">고른 것만 바뀌어요. 다른 설정은 그대로고, 나중에 설정 탭에서 언제든 바꿀 수 있어요.</p>
+  <section class="lm-setup-step">
+    <h4><span class="lm-setup-num">1</span>요약할 모델</h4>
+    <p class="lm-hint">Connection Manager에 저장한 프로필을 골라요. 비우면 지금 채팅에 쓰는 API로 요약해요. Gemini Flash처럼 빠르고 싼 모델이면 충분해요.</p>
+    <div class="lm-setup-row"><select class="text_pole lm-select" id="lm_setup_profile">${profileOptions(s.profileId)}</select>
+    <button type="button" class="lm-chipbtn" id="lm_setup_test">${icon('plug')}<span>연결 테스트</span></button></div>
+  </section>
+  <section class="lm-setup-step">
+    <h4><span class="lm-setup-num">2</span>이 채팅은 어떤 채팅인가요</h4>
+    ${memory ? '' : '<p class="lm-hint">채팅을 연 다음에 고를 수 있어요.</p>'}
+    <div class="lm-setup-opts"${memory ? '' : ' hidden'}>${radio('lm_setup_type', CHAT_TYPES, type)}</div>
+  </section>
+  <section class="lm-setup-step">
+    <h4><span class="lm-setup-num">3</span>API를 얼마나 쓸까요</h4>
+    <div class="lm-setup-opts">${radio('lm_setup_cost', COST_LEVELS, cost)}</div>
+  </section>
+  <section class="lm-setup-step">
+    <h4><span class="lm-setup-num">4</span>자동으로 할 일</h4>
+    <label class="lm-setup-check"><input type="checkbox" id="lm_setup_auto" ${s.autoCompress ? 'checked' : ''}><span><b>메시지가 쌓이면 자동 압축</b><small>답변이 끝날 때 미요약이 ${s.autoCompressAt}개 넘으면 한 구간씩 요약해요</small></span></label>
+    <label class="lm-setup-check"><input type="checkbox" id="lm_setup_google" ${s.vectorEnabled && s.embedSource === 'palm' ? 'checked' : ''}><span><b>Google 키로 의미 검색</b><small>Gemini를 Google AI Studio로 쓰면 그 키로 켜져요. 같은 뜻을 다른 말로 쓴 옛 장면도 찾아요</small></span></label>
+  </section>
+  <section class="lm-setup-step">
+    <h4><span class="lm-setup-num">5</span>설정 화면</h4>
+    <label class="lm-setup-check"><input type="checkbox" id="lm_setup_simple" ${s.uiShowAll ? '' : 'checked'}><span><b>자주 쓰는 설정만 보기</b><small>끄면 모든 설정이 보여요</small></span></label>
+  </section>
+</div>`;
+}
+
+async function openSetupWizard() {
+    const c = ctx();
+    const s = getSettings();
+    const wrap = document.createElement('div');
+    wrap.innerHTML = setupWizardHtml();
+    applyThemeMode(wrap.firstElementChild);
+    const profileSel = wrap.querySelector('#lm_setup_profile');
+    wrap.querySelector('#lm_setup_test').addEventListener('click', async () => {
+        const before = s.profileId;
+        s.profileId = profileSel.value;
+        try { await testConnection(); } finally { s.profileId = before; }
+    });
+    const result = await new c.Popup(wrap, c.POPUP_TYPE.CONFIRM, '', { okButton: '적용', cancelButton: '나중에', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
+    if (result !== c.POPUP_RESULT.AFFIRMATIVE) return false;
+    applySetupChoices({
+        profileId: profileSel.value,
+        type: wrap.querySelector('input[name="lm_setup_type"]:checked')?.value,
+        cost: wrap.querySelector('input[name="lm_setup_cost"]:checked')?.value,
+        auto: wrap.querySelector('#lm_setup_auto').checked,
+        google: wrap.querySelector('#lm_setup_google').checked,
+        simple: wrap.querySelector('#lm_setup_simple').checked,
+    });
+    return true;
+}
+
+async function applySetupChoices({ profileId, type, cost, auto, google, simple }) {
+    const s = getSettings();
+    s.profileId = profileId ?? s.profileId;
+    if (COST_LEVELS[cost]) Object.assign(s, COST_LEVELS[cost].set);
+    s.autoCompress = !!auto;
+    s.uiShowAll = !simple;
+    s.setupDone = true;
+    const memory = hasChat() ? getMemory(true) : null;
+    if (memory && CHAT_TYPES[type]) {
+        memory.frame = { ...emptyFrame(), ...memory.frame, cardKind: CHAT_TYPES[type].cardKind, medium: CHAT_TYPES[type].medium };
+        await persistChat();
+    }
+    ctx().saveSettingsDebounced();
+    const root = document.getElementById('lm_settings');
+    if (root) {
+        root.querySelector('#lm_setup_banner')?.setAttribute('hidden', '');
+        refreshSettingsInputs();
+        const showAll = root.querySelector('#lm_showall');
+        if (showAll) showAll.checked = s.uiShowAll;
+        applySimpleView(root);
+    }
+    updateStatus();
+    const wantGoogle = google && !(s.vectorEnabled && s.embedSource === 'palm');
+    if (!google && s.embedSource === 'palm' && s.vectorEnabled) {
+        s.vectorEnabled = false;
+        ctx().saveSettingsDebounced();
+    }
+    toastr.success('고른 대로 맞췄어요.', '설정 도우미');
+    if (wantGoogle) await enableGoogleRecall();
 }
 
 async function testConnection() {
@@ -4941,7 +5120,7 @@ Reply with only:
 <labels>
 [{"id":"R1","label":"<caption>","tone":"<kind>"}]
 </labels>
-${RELATION_LABEL_GUIDE.replace('as the story so far shows it, not just this scene', 'as its description shows it')}
+${relationLabelGuide(RELATION_LABEL_GUIDE.replace('as the story so far shows it, not just this scene', 'as its description shows it'))}
 Base it only on the description. Keep names out of the label.`;
             const user = chunk.map((e, k) => `R${k + 1}: ${e.key}: ${e.value}`).join('\n');
             let out = '';
@@ -5170,8 +5349,13 @@ const REL_TONES = {
 };
 const SHIFT_KINDS = { relation: '관계', emotion: '감정', change: '변화' };
 
+// The chart is read in Korean even when the notes are kept in English.
+function relationLabelGuide(text = RELATION_LABEL_GUIDE) {
+    return text.replace('{{labelLang}}', getSettings().relLabelKorean ? 'Korean (even when everything else is written in another language)' : 'the summary language');
+}
+
 // How to caption a relation for the chart. Shared by summaries and the backfill tool.
-const RELATION_LABEL_GUIDE = `"label" is what A is to B in 1-4 words, short enough for a line on a TV drama relationship chart, written in the summary language. Name the emotional core of the whole relationship as the story so far shows it, not just this scene: read what A says, does, avoids and hides. When the feelings are mixed, say both sides in one phrase (e.g. "reluctant attraction", "resentful dependence", "jealous admiration", "hate laced with longing", "contract fiancée", "secret crush", "childhood rival"). State it plainly from the evidence: no hedging words (maybe, possibly, unclear), no question marks, no "unknown". "tone" is one of ${Object.keys(REL_TONES).join(', ')}; use complicated for mixed feelings. Record relationships between the people in the story (including NPCs, party members and leaders of groups), never with a narrator, system, game master or the card itself.`;
+const RELATION_LABEL_GUIDE = `"label" is what A is to B in 1-4 words, short enough for a line on a TV drama relationship chart, written in {{labelLang}}. Name the emotional core of the whole relationship as the story so far shows it, not just this scene: read what A says, does, avoids and hides. When the feelings are mixed, say both sides in one phrase (e.g. "reluctant attraction", "resentful dependence", "jealous admiration", "hate laced with longing", "contract fiancée", "secret crush", "childhood rival"). State it plainly from the evidence: no hedging words (maybe, possibly, unclear), no question marks, no "unknown". "tone" is one of ${Object.keys(REL_TONES).join(', ')}; use complicated for mixed feelings. Record relationships between the people in the story (including NPCs, party members and leaders of groups), never with a narrator, system, game master or the card itself.`;
 
 const CHANGES_FORMAT = `
 <changes>
@@ -5258,7 +5442,7 @@ The ledger is a structured fact sheet (shown as <current_ledger>). Operations:
 {"op":"set","cat":"<category>","key":"<entity or short label>","value":"<concise current fact>","importance":<1-5>}
   Creates or replaces the entry with this cat + key. Write the complete updated value, merging old and new information.
   Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline.${s.changesEnabled ? `
-  For cat "relation" also give "label" and "tone". ${RELATION_LABEL_GUIDE} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}
+  For cat "relation" also give "label" and "tone". ${relationLabelGuide()} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}
 {"op":"close","cat":"thread","key":"<key>"}  Marks a thread or promise as resolved.
 {"op":"delete","cat":"<category>","key":"<key>"}  Removes an entry that is no longer true or relevant.
 {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}  The situation at the END of this transcript.
@@ -5288,11 +5472,12 @@ function summaryUserPrompt(memory, batch, lore = '') {
     const recent = timelineText(memory, { lastN: 2 });
     if (recent) before.push(recent);
     if (before.length) parts.push(`<story_so_far>\nAlready recorded. Do not summarize it again; use it only to understand the transcript.\n${before.join('\n\n')}\n</story_so_far>`);
-    const ledger = ledgerText(memory.ledger, { includeClosed: false });
+    const transcript = batch.lines.join('\n');
+    const ledger = ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, transcript) }, { includeClosed: false });
     parts.push(`<current_ledger>\n${ledger || '(empty)'}\n</current_ledger>`);
     const s = getSettings();
     if (s.voiceEnabled) {
-        const cast = castText(memory, { quotes: false });
+        const cast = castText({ ...memory, cast: relevantCast(memory, transcript) }, { quotes: false });
         parts.push(`<cast>\nEstablished personality and speech of each character. Reference only; keep summaries faithful to it.\n${cast || '(empty)'}\n</cast>`);
     }
     if (s.hooksEnabled) parts.push(`<open_hooks>\nSetups from earlier that have not been paid off yet. Resolve one only if this transcript pays it off.\n${openHooksText(memory) || '(none)'}\n</open_hooks>`);
@@ -5303,6 +5488,32 @@ function summaryUserPrompt(memory, batch, lore = '') {
     if (batch.notes) parts.push(`<reviewer_notes>\nA fact check of an earlier summary of this transcript found these mistakes (written in Korean for the user; they do not change the language you write in). Avoid them and stay strictly faithful to the transcript:\n${batch.notes}\n</reviewer_notes>`);
     parts.push(summaryChecklist(batch));
     return parts.join('\n\n');
+}
+
+// A long chat's ledger and cast are mostly about people and things not in this stretch of
+// the story. Sending all of it with every batch was the bulk of the summary cost. A small
+// ledger is still sent whole; a big one keeps what this transcript mentions, what matters most
+// and what is still open. (Entries that are not shown are left as they are.)
+const LEDGER_SEND_ALL = 40;
+
+function mentionedIn(text, key) {
+    const t = String(text || '').toLowerCase();
+    return String(key || '').toLowerCase().split(/\s*(?:<->|->|[,/·()])\s*/).map(x => x.trim()).filter(x => x.length >= 1)
+        .some(x => (x.length >= 2 || /[\uAC00-\uD7AF]/.test(x)) && t.includes(x));
+}
+
+function relevantLedgerEntries(memory, transcript) {
+    const open = memory.ledger.entries.filter(e => e.status !== 'closed');
+    if (open.length <= LEDGER_SEND_ALL) return memory.ledger.entries;
+    const keep = open.filter(e => e.pinned || e.importance >= 5 || e.cat === 'thread' || e.cat === 'divergence' || mentionedIn(transcript, e.key));
+    return keep.slice(0, 80);
+}
+
+function relevantCast(memory, transcript) {
+    const cast = memory.cast || [];
+    if (cast.length <= 4) return cast;
+    const me = normName(ctx().name1 || '');
+    return cast.filter(m => normName(m.name) === me || mentionedIn(transcript, m.name) || (m.aliases || []).some(a => mentionedIn(transcript, a)));
 }
 
 // The last thing the model reads. Small models weigh the end of the prompt most, so the
@@ -7146,7 +7357,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.87';
+const EXT_VERSION = '1.9.88';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -8965,6 +9176,15 @@ function settingsHtml() {
       <div id="lm_status" class="lm-status" aria-live="polite"></div>
       <div id="lm_progress" class="lm-progress" aria-live="polite"></div>
 
+      <div class="lm-setup-banner" id="lm_setup_banner"${s.setupDone ? ' hidden' : ''}>
+        <span class="lm-setup-ic">${icon('sparkle')}</span>
+        <div class="lm-setup-text"><b>처음이면 설정 도우미부터</b><span>요약 모델, 채팅 종류, 비용만 고르면 나머지는 알아서 맞춰요. 1분이면 끝나요.</span></div>
+        <div class="lm-setup-btns">
+          <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_setup_open">도우미 열기</button>
+          <button type="button" class="lm-link-btn" id="lm_setup_skip">괜찮아요</button>
+        </div>
+      </div>
+
       <div class="lm-actions">
         <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_btn_compress" title="미요약 메시지에서 한 구간을 요약해요">
           ${icon('compress')}<span>압축</span><span class="lm-badge" id="lm_badge" hidden></span>
@@ -9014,7 +9234,7 @@ function settingsHtml() {
           <input type="search" class="text_pole" id="lm_setsearch" placeholder="설정 찾기 (예: 모순, 임베딩, 미리보기)" aria-label="설정 찾기" autocomplete="off">
         </div>
         <p class="lm-hint lm-setsearch-empty" id="lm_setsearch_empty" hidden>찾는 설정이 없어요. 다른 말로 찾아보세요.</p>
-        <label class="lm-showall"><input type="checkbox" id="lm_showall"><span>모든 설정 보기</span><em id="lm_showall_count"></em></label>
+        <div class="lm-showall-row"><label class="lm-showall"><input type="checkbox" id="lm_showall"><span>모든 설정 보기</span><em id="lm_showall_count"></em></label><button type="button" class="lm-link-btn" id="lm_setup_again">${icon('sparkle')}설정 도우미</button></div>
         <div class="lm-panes">
 
         <section class="lm-pane active" data-lm-pane="summary" role="tabpanel" data-lm-pane-title="요약">
@@ -9055,6 +9275,7 @@ function settingsHtml() {
             ${checkRow('hideSummarized', '요약한 원본은 AI에게서 숨기기', '채팅창에는 흐리게 남고, 되돌리기로 복구돼요')}
             ${checkRow('stripHtml', 'HTML과 상태창 태그 빼고 요약')}
             ${checkRow('eventsEnabled', '사건도 따로 추출', '누가, 어디서, 무엇을, 왜. 회상 검색의 기본 단위가 돼요')}
+            ${checkRow('relLabelKorean', '관계도 사이 이름은 한국어로', '요약 언어가 English여도 관계도 선 위 이름(짝사랑, 오랜 앙숙…)만은 한국어로 받아요')}
             ${checkRow('changesEnabled', '관계·감정 변화도 기록', '요약할 때 관계도에 쓸 짧은 사이 이름(예: 짝사랑, 오랜 앙숙)과 감정·상황 변화를 함께 적어요. 기억장 → 관계·변화에서 봐요')}
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
@@ -9104,6 +9325,7 @@ function settingsHtml() {
           ${checkRow('bannedTellModel', 'AI에게 금지어 목록 알려주기', '목록을 "쓰지 마"라고 직접 알려줘요. 모델에 따라 오히려 그 단어를 떠올리게 할 수 있어서 기본은 꺼 둬요')}
           ${group('검색 방식', '키워드 검색은 늘 켜져 있어요')}
           ${checkRow('vectorEnabled', '의미 검색', '끄면 키워드 검색만 해요')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_google_recall">${icon('search')}<span>Google 키로 의미 검색 켜기</span></button><span class="lm-hint">Gemini를 Google AI Studio로 쓰면 그 키로 바로 켜져요. 다른 말로 표현된 장면도 찾아요</span></div>
           ${checkRow('autoIndex', '자동 색인', '압축하거나 기억이 바뀔 때마다 알아서 색인을 맞춰요. 끄면 "전체 색인" 버튼을 누를 때만 색인해요 (이미 만든 색인으로 검색은 계속돼요)')}
           ${checkRow('indexAllMessages', '숨긴 메시지까지 전부 색인', '요약 여부와 상관없이, 숨김 처리된 메시지까지 모든 원본 대사를 검색 대상에 넣어요 (최근 원본은 빼고)')}
           ${group('임베딩', '의미 검색에 쓸 모델')}
@@ -9336,7 +9558,7 @@ function bindSettingsSearch(root) {
 const BUNDLE_META_KEY = 'long_memory_bundle';
 // Not per-bot: the master switch, UI state, learned model quirks, the user's saved prompt styles,
 // and the embedding setup (switching models per chat would make every index rebuild).
-const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'reasoningRefused', 'softenMigrated', 'userStyles',
+const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'setupDone', 'reasoningRefused', 'softenMigrated', 'userStyles',
     'embedSource', 'embedModel', 'embedApiUrl', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
 
 function bundleKeys() {
@@ -9758,6 +9980,7 @@ function bindSettings(root) {
         if (event.target.closest('[data-lm-embed-test]')) testEmbedding();
     });
     root.querySelector('#lm_btn_embed_test').addEventListener('click', () => testEmbedding());
+    root.querySelector('#lm_btn_google_recall')?.addEventListener('click', () => enableGoogleRecall());
     renderLoreList();
     root.querySelector('#lm_fold').addEventListener('toggle', renderLoreList);
     root.querySelector('#lm_lore_list').addEventListener('change', (event) => {
@@ -9777,6 +10000,13 @@ function bindSettings(root) {
     root.querySelector('#lm_apply_preset').addEventListener('click', () => applyPreset(presetSelect.value));
     root.querySelector('#lm_btn_search').addEventListener('click', () => openSearchTest());
     root.querySelector('#lm_btn_test').addEventListener('click', () => testConnection());
+    root.querySelector('#lm_setup_open')?.addEventListener('click', () => openSetupWizard());
+    root.querySelector('#lm_setup_again')?.addEventListener('click', () => openSetupWizard());
+    root.querySelector('#lm_setup_skip')?.addEventListener('click', () => {
+        s.setupDone = true;
+        saveSettingsDebounced();
+        root.querySelector('#lm_setup_banner')?.setAttribute('hidden', '');
+    });
     root.querySelector('#lm_btn_qrsort')?.addEventListener('click', () => openQrSorter());
     root.querySelector('#lm_btn_status')?.addEventListener('click', () => openStatusHistory());
     root.querySelector('#lm_btn_repeat')?.addEventListener('click', () => openRepeatFinder());
