@@ -2730,3 +2730,31 @@
 .lm-root .lm-usage-table th, .lm-root .lm-usage-table td { padding: 6px 8px; border-bottom: 1px solid var(--lm-line); text-align: right; white-space: nowrap; }
 .lm-root .lm-usage-table th:first-child { text-align: left; white-space: normal; }
 .lm-root .lm-usage-table thead th { font-size: 12px; color: var(--lm-muted); font-weight: 600; }
+
+/* ---------- setup helper ---------- */
+
+.lm-setup-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 6px; padding: 11px 12px 11px 14px; border-radius: var(--lm-r); background: color-mix(in srgb, var(--lm-accent-soft) 70%, var(--lm-card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lm-accent) 45%, var(--lm-line)); }
+.lm-setup-banner[hidden] { display: none; }
+.lm-setup-ic { flex: 0 0 auto; display: flex; color: var(--lm-accent-ink); }
+.lm-setup-text { flex: 1 1 180px; min-width: 0; display: grid; gap: 2px; }
+.lm-setup-text b { font-size: 14px; color: var(--lm-accent-ink); }
+.lm-setup-text span { font-size: 12.5px; line-height: 1.45; color: var(--lm-text); }
+.lm-setup-btns { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; }
+.lm-setup-btns .lm-btn, .lm-setup-btns .lm-link-btn { margin: 0; white-space: nowrap; }
+.lm-showall-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; margin: 0 2px 10px; }
+.lm-showall-row .lm-showall { margin: 0; }
+.lm-setup-step { margin: 14px 0 0; padding: 12px 14px; border-radius: var(--lm-r); background: var(--lm-card); box-shadow: inset 0 0 0 1px var(--lm-line); }
+.lm-setup-step h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 14.5px; color: var(--lm-text); }
+.lm-setup-num { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; font-size: 12px; font-weight: 700; background: var(--lm-accent-soft); color: var(--lm-accent-ink); flex: 0 0 auto; }
+.lm-setup-step .lm-hint { margin: 0 0 8px; }
+.lm-setup-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.lm-setup-row select { flex: 1 1 200px; min-width: 0; margin: 0; }
+.lm-setup-opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 6px; }
+.lm-setup-opts[hidden] { display: none; }
+.lm-setup-opt, .lm-setup-check { display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; border-radius: var(--lm-r-sm); background: var(--lm-sunken); cursor: pointer; }
+.lm-setup-check + .lm-setup-check { margin-top: 6px; }
+.lm-setup-opt:has(input:checked) { background: var(--lm-accent-soft); box-shadow: inset 0 0 0 1.5px var(--lm-accent); }
+.lm-setup-opt input, .lm-setup-check input { flex: 0 0 auto; margin: 3px 0 0; accent-color: var(--lm-accent); }
+.lm-setup-opt span, .lm-setup-check span { display: grid; gap: 2px; min-width: 0; }
+.lm-setup-opt b, .lm-setup-check b { font-size: 13.5px; color: var(--lm-text); }
+.lm-setup-opt small, .lm-setup-check small { font-size: 12px; line-height: 1.45; color: var(--lm-muted); }
