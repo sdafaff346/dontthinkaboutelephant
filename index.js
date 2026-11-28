@@ -429,6 +429,15 @@ async function persistChat() {
     return c.saveMetadata ? c.saveMetadata() : c.saveChat();
 }
 
+// ST popups clip long content on a phone unless scrolling is allowed; every popup here allows it.
+function lmConfirm(header, text, options = {}) {
+    return ctx().Popup.show.confirm(header, text, { allowVerticalScrolling: true, ...options });
+}
+
+function lmInput(header, text, value = '', options = {}) {
+    return ctx().Popup.show.input(header, text, value, { allowVerticalScrolling: true, ...options });
+}
+
 function hasChat() {
     return !!ctx().getCurrentChatId?.();
 }
@@ -791,7 +800,7 @@ async function runUnhideAll({ scope = null } = {}) {
 <p class="lm-hint">긴 채팅은 다음 답변부터 원본이 한꺼번에 AI에게 가서 토큰이 크게 늘어요. /sys·/comment 같은 시스템 메모는 숨긴 메시지가 아니라서 건드리지 않아요.</p>
 <label class="checkbox_label"><input type="checkbox" id="lm_unhide_stop" ${s.hideSummarized ? '' : 'checked'}><span>앞으로 요약할 때도 숨기지 않기 (설정 → 요약의 '요약한 원본은 AI에게서 숨기기' 끄기)</span></label></div>`;
         applyThemeMode(body.firstElementChild);
-        const ok = await new c.Popup(body, c.POPUP_TYPE.CONFIRM, '', { okButton: '보이게 하기', cancelButton: '취소', leftAlign: true }).show();
+        const ok = await new c.Popup(body, c.POPUP_TYPE.CONFIRM, '', { okButton: '보이게 하기', cancelButton: '취소', leftAlign: true, allowVerticalScrolling: true }).show();
         if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
         pick = body.querySelector('input[name=lm_unhide_scope]:checked')?.value || 'all';
         if (body.querySelector('#lm_unhide_stop')?.checked && s.hideSummarized) {
@@ -1394,7 +1403,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     const s = getSettings();
     const groups = groupStoryGaps(indices);
     if (ask) {
-        const ok = await ctx().Popup.show.confirm('이야기로 바꾼 메시지 넣기',
+        const ok = await lmConfirm('이야기로 바꾼 메시지 넣기',
             `이미 요약한 구간 안에 이야기로 바꾼 메시지가 ${indices.length}개 있어요 (#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}). 압축이 지나간 자리라 그냥 두면 요약되지 않고 AI에게 원문 그대로 계속 보내져요.<br><br>지금 ${groups.length}번 요약해서 그 자리에 에피소드로 끼워 넣고, 원본은 AI에게서 숨길까요? 주변 기억은 그대로 둬요.`);
         if (!ok) { toastr.info('나중에 설정 → 요약 → QR 메시지 분류에서 저장하면 다시 물어봐요.', APP_NAME); return; }
     }
@@ -2898,7 +2907,7 @@ async function testEmbedding() {
     const s = getSettings();
     if (resolvedEmbedSource() === 'transformers') {
         const vs = ctx().extensionSettings?.vectors || {};
-        const ok = await ctx().Popup.show.confirm('로컬 임베딩', `${isPhone() ? '휴대폰(Termux)에서는 ' : ''}로컬 임베딩 모델(transformers.js)을 실리태번 서버 안에서 불러와요. 메모리가 부족하면 실리태번이 꺼질 수 있어요. 그래도 시험해 볼까요?${s.embedSource === 'inherit' && !vs.enabled_chats && !vs.enabled_files ? ' 성공하면 회상 탭의 임베딩 소스가 로컬로 정해져요.' : ''}`);
+        const ok = await lmConfirm('로컬 임베딩', `${isPhone() ? '휴대폰(Termux)에서는 ' : ''}로컬 임베딩 모델(transformers.js)을 실리태번 서버 안에서 불러와요. 메모리가 부족하면 실리태번이 꺼질 수 있어요. 그래도 시험해 볼까요?${s.embedSource === 'inherit' && !vs.enabled_chats && !vs.enabled_files ? ' 성공하면 회상 탭의 임베딩 소스가 로컬로 정해져요.' : ''}`);
         if (!ok) return;
     }
     let body;
@@ -2942,7 +2951,7 @@ async function syncVectors({ notify = false, full = false } = {}) {
     if (full) {
         if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
         if (!s.indexAllMessages) {
-            const ok = await ctx().Popup.show.confirm('전체 색인', '숨긴 메시지까지 모든 원본 대사를 검색 대상에 넣을까요? (회상 탭의 "숨긴 메시지까지 전부 색인"이 켜져요)');
+            const ok = await lmConfirm('전체 색인', '숨긴 메시지까지 모든 원본 대사를 검색 대상에 넣을까요? (회상 탭의 "숨긴 메시지까지 전부 색인"이 켜져요)');
             if (ok) {
                 s.indexAllMessages = true;
                 ctx().saveSettingsDebounced();
@@ -4722,7 +4731,7 @@ async function harvestVoices() {
     const existing = speakers.map(sp => castFind(memory, sp.name)).filter(m => m && m.speech && !m.lockSpeech);
     let overwrite = false;
     if (existing.length) {
-        overwrite = await ctx().Popup.show.confirm('말투 다시 모으기',
+        overwrite = await lmConfirm('말투 다시 모으기',
             `이미 말투 설명이 있는 인물 ${existing.length}명(${existing.map(m => m.name).join(', ')})도 원본 대사를 보고 새로 고칠까요?\n\n"아니요"를 누르면 비어 있는 칸만 채우고 대사 샘플만 더해요. 잠근 인물은 어느 쪽이든 건드리지 않아요.`);
     }
     const chatId = ctx().getCurrentChatId();
@@ -4825,7 +4834,7 @@ async function runFindShifts() {
     if (cur.length) groups.push(cur);
     const relCalls = Math.ceil(relations.length / 40);
     const calls = groups.length + relCalls;
-    const ok = await ctx().Popup.show.confirm('관계·변화 찾기',
+    const ok = await lmConfirm('관계·변화 찾기',
         `저장된 요약을 읽고 관계도에 쓸 짧은 사이 이름과 감정·관계 변화를 채워요. 원본 메시지는 다시 읽지 않아요.<br><br>요약 ${episodes.length}개 · 관계 항목 ${relations.length}개 · 모델 호출 약 ${calls}번<br>이미 정리된 요약과 직접 고친 내용은 건드리지 않아요.`,
         { okButton: '찾기', cancelButton: '취소' });
     if (!ok) return;
@@ -5705,7 +5714,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     if (!auto && !skipGaps) {
         const gaps = summaryGaps(getMemory(false));
         if (gaps.length) {
-            const fill = await ctx().Popup.show.confirm('요약이 빠진 구간',
+            const fill = await lmConfirm('요약이 빠진 구간',
                 `중간에 요약이 빠진 구간이 있어요: ${gapLabel(gaps)}. 기억을 지웠을 때 생겨요.<br><br>이 구간을 먼저 다시 요약할까요?`,
                 { okButton: '빈 구간 먼저 요약', cancelButton: '뒤쪽만 압축' });
             if (fill) {
@@ -5724,7 +5733,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         if (auto) return;
         const hiddenCount = ctx().chat.slice(start, end + 1).filter(m => m?.is_system && String(m.mes ?? '').trim()).length;
         if (!hiddenCount) return toastr.info('요약할 내용이 없습니다.');
-        const ok = await ctx().Popup.show.confirm(
+        const ok = await lmConfirm(
             '숨겨진 메시지만 있어요',
             `메시지 #${start}~#${end}가 모두 이미 숨김 상태라 요약할 게 없었어요. 다른 확장이나 /hide 명령으로 숨겨진 것 같아요. (이전 버전 st-long-memory 폴더가 남아 있다면 지워주세요.)\n\n숨겨진 메시지 ${hiddenCount}개도 포함해서 요약할까요?`,
         );
@@ -5736,7 +5745,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     if (!all || auto) batches = batches.slice(0, 1);
     if (batches.length > 1) {
         const est = estimateCompress(batches);
-        const ok = await ctx().Popup.show.confirm(
+        const ok = await lmConfirm(
             '전체 압축',
             `메시지 #${start}~#${end}를 ${batches.length}번에 나눠 요약합니다.\n\n예상: ${estimateText(est)}\n(글자 수로 어림한 값이라 실제와 조금 달라요. 1M 토큰당 요금을 곱하면 대략의 비용이에요.)\n\n진행할까요?`,
         );
@@ -5987,7 +5996,7 @@ async function runFillGaps({ asked = false } = {}) {
     const gaps = summaryGaps(memory);
     if (!gaps.length) return toastr.info('요약이 빠진 구간이 없어요.');
     if (!asked) {
-        const ok = await ctx().Popup.show.confirm('빈 구간 다시 요약',
+        const ok = await lmConfirm('빈 구간 다시 요약',
             `요약이 빠진 구간이 있어요: ${gapLabel(gaps)}.<br><br>지금 다시 요약할까요? 요약한 뒤 원본은 다른 구간처럼 숨겨요. 되돌리기로 되돌릴 수 있어요.`);
         if (!ok) return;
     }
@@ -6607,7 +6616,7 @@ async function pinMessage(id) {
     const c = ctx();
     const msg = c.chat[id];
     if (!msg) return;
-    const value = await c.Popup.show.input('기억에 새기기', '코끼리가 꼭 기억할 내용으로 다듬어 주세요. 이 내용은 항상 AI에게 전달돼요.', stripMessage(msg.mes).slice(0, 500), { rows: 6 });
+    const value = await lmInput('기억에 새기기', '코끼리가 꼭 기억할 내용으로 다듬어 주세요. 이 내용은 항상 AI에게 전달돼요.', stripMessage(msg.mes).slice(0, 500), { rows: 6 });
     const text = String(value ?? '').trim();
     if (!text) return;
     const memory = getMemory(true);
@@ -6763,7 +6772,7 @@ async function openBackups() {
             if (await saveBackup('수동 백업')) toastr.success('백업했어요. 창을 다시 열면 목록에 보여요.');
         } else if (restore) {
             const item = list[Number(restore.dataset.restore)];
-            if (!item || !await c.Popup.show.confirm('백업으로 되돌리기', `${new Date(item.at).toLocaleString()} 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
+            if (!item || !await lmConfirm('백업으로 되돌리기', `${new Date(item.at).toLocaleString()} 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
             await restoreMemory(item.data, '백업 복원');
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
@@ -6815,7 +6824,7 @@ async function saveHandoff() {
 async function applyHandoff(data) {
     const c = ctx();
     const current = getMemory(true);
-    if (hasContent(current) && !await c.Popup.show.confirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
+    if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
     await restoreMemory({ ...data.memory, cursor: -1, hiddenRanges: [] }, '이어가기');
     toastr.success('이전 채팅의 기억을 이어받았어요.', APP_NAME);
     return true;
@@ -6843,7 +6852,7 @@ async function offerHandoff() {
         if (!data || data.chatId === chatId || data.offered?.includes(chatId)) return;
         data.offered = [...(data.offered || []), chatId].slice(-50);
         await lf.setItem(key, data);
-        const ok = await ctx().Popup.show.confirm('이어가기', `${data.name || '이 캐릭터'}와의 이전 채팅 기억이 있어요 (${new Date(data.at).toLocaleDateString()} 저장). 이 새 채팅으로 이어갈까요?`);
+        const ok = await lmConfirm('이어가기', `${data.name || '이 캐릭터'}와의 이전 채팅 기억이 있어요 (${new Date(data.at).toLocaleDateString()} 저장). 이 새 채팅으로 이어갈까요?`);
         if (ok && stillSameChat(chatId)) await applyHandoff(data);
     } catch (err) {
         console.warn(LOG_PREFIX, 'hand-off offer failed', err);
@@ -7211,7 +7220,7 @@ async function buildWiki() {
     const s = getSettings();
     const batches = [];
     for (let i = 0; i < entities.length; i += s.wikiBatch) batches.push(entities.slice(i, i + s.wikiBatch));
-    const ok = await ctx().Popup.show.confirm('위키 만들기', `인물·장소·물건 ${entities.length}개를 ${batches.length}번에 나눠 정리해요. 요약 모델을 ${batches.length}번 호출해요. 진행할까요?`);
+    const ok = await lmConfirm('위키 만들기', `인물·장소·물건 ${entities.length}개를 ${batches.length}번에 나눠 정리해요. 요약 모델을 ${batches.length}번 호출해요. 진행할까요?`);
     if (!ok) return;
     const chatId = ctx().getCurrentChatId();
     busy = true;
@@ -7981,8 +7990,8 @@ async function runReset({ only = null } = {}) {
     body.innerHTML = `<div class="lm-root lm-reset">
   <h3>${only?.length === 1 ? `${esc(RESET_PARTS.find(p => p.id === only[0])?.label || '')} 초기화` : '기억 초기화'}</h3>
   <p class="lm-hint">지울 것만 고르세요. 고르지 않은 건 그대로 남아요.</p>
+  <div class="lm-reset-quick"><button type="button" class="lm-chipbtn" data-pick="all">작품 설정 빼고 전부 고르기</button><button type="button" class="lm-chipbtn" data-pick="none">모두 해제</button></div>
   <div class="lm-reset-parts">${resetPartsHtml(memory, only)}</div>
-  <div class="lm-reset-quick"><button type="button" class="lm-link-btn" data-pick="all">작품 설정 빼고 전부</button><button type="button" class="lm-link-btn" data-pick="none">모두 해제</button></div>
   <div class="lm-reset-hidden" hidden>
     <p><b>요약하면서 숨긴 원본 메시지 ${hiddenCount.toLocaleString()}개</b>는 어떻게 할까요?</p>
     <label class="lm-mode"><input type="radio" name="lm_reset_hidden" value="keep" checked><span class="lm-mode-name">숨긴 채로 두기</span><span class="lm-mode-desc">다시 압축할 때 그대로 요약해요. 그동안 AI는 지난 내용을 몰라요</span></label>
@@ -8012,7 +8021,7 @@ async function runReset({ only = null } = {}) {
         sync();
     });
     sync();
-    const ok = await new c.Popup(body, c.POPUP_TYPE.CONFIRM, '', { okButton: '고른 것 지우기', cancelButton: '취소', leftAlign: true }).show();
+    const ok = await new c.Popup(body, c.POPUP_TYPE.CONFIRM, '', { okButton: '고른 것 지우기', cancelButton: '취소', leftAlign: true, allowVerticalScrolling: true }).show();
     if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
     const parts = boxes().filter(b => b.checked).map(b => b.value);
     if (!parts.length) return toastr.info('고른 게 없어서 아무것도 지우지 않았어요.');
@@ -8880,10 +8889,10 @@ function bundleListHtml() {
 
 async function askBundleName(title, initial = '') {
     const s = getSettings();
-    const raw = await ctx().Popup.show.input(title, '묶음 이름 (예: 시뮬봇, 1인봇)', initial);
+    const raw = await lmInput(title, '묶음 이름 (예: 시뮬봇, 1인봇)', initial);
     const name = String(raw ?? '').trim().slice(0, 40);
     if (!name) return null;
-    if (name !== initial && s.bundles[name] && !await ctx().Popup.show.confirm('같은 이름이 있어요', `"${name}" 묶음을 덮어쓸까요?`)) return null;
+    if (name !== initial && s.bundles[name] && !await lmConfirm('같은 이름이 있어요', `"${name}" 묶음을 덮어쓸까요?`)) return null;
     return name;
 }
 
@@ -8955,7 +8964,7 @@ async function openBundles() {
             fileInput.click();
             return;
         } else if (act === 'overwrite' && name) {
-            if (!await c.Popup.show.confirm('덮어쓰기', `"${name}" 묶음을 지금 설정 패널의 값으로 바꿀까요?`)) return;
+            if (!await lmConfirm('덮어쓰기', `"${name}" 묶음을 지금 설정 패널의 값으로 바꿀까요?`)) return;
             s.bundles[name] = { values: pickBundle(s), savedAt: Date.now() };
             c.saveSettingsDebounced();
             toastr.success(`"${name}"에 저장했어요.`, APP_NAME);
@@ -8974,7 +8983,7 @@ async function openBundles() {
             downloadFile(`elephant-settings-${fileSafe(name)}.json`, JSON.stringify({ type: 'elephant-settings-bundle', version: 1, name, values: s.bundles[name].values }, null, 2));
             return;
         } else if (act === 'delete' && name) {
-            if (!await c.Popup.show.confirm('묶음 지우기', `"${name}" 묶음을 지울까요? 이 묶음을 쓰던 채팅은 기본 설정으로 돌아가요.`)) return;
+            if (!await lmConfirm('묶음 지우기', `"${name}" 묶음을 지울까요? 이 묶음을 쓰던 채팅은 기본 설정으로 돌아가요.`)) return;
             if (s.activeBundle === name) {
                 // Leaving it: go back to the plain settings first.
                 if (s.bundleBase) Object.assign(s, cleanBundleValues(s.bundleBase));
@@ -9036,7 +9045,7 @@ function bindSettings(root) {
     root.querySelectorAll('.lm-reset-pane').forEach(btn => {
         btn.addEventListener('click', async () => {
             const pane = btn.closest('.lm-pane');
-            const ok = await ctx().Popup.show.confirm('기본값으로 되돌리기', '이 탭의 설정을 처음 값으로 되돌릴까요?');
+            const ok = await lmConfirm('기본값으로 되돌리기', '이 탭의 설정을 처음 값으로 되돌릴까요?');
             if (!ok) return;
             pane.querySelectorAll('[data-lm-setting]').forEach(el => {
                 const key = el.dataset.lmSetting;
@@ -9157,7 +9166,7 @@ function bindSettings(root) {
             edited ? `지금 직접 고쳐 둔 프롬프트 ${edited}개는 이 방식의 문구로 바뀌어요. 남겨 두고 싶으면 먼저 "내 방식으로 저장"을 눌러 주세요.` : '',
             changes ? `함께 바뀌는 설정: ${changes}` : '',
         ].filter(Boolean).join('\n\n');
-        if ((edited || changes || pickedStyle !== s.promptStyle) && !await ctx().Popup.show.confirm('지시문 방식', msg)) return;
+        if ((edited || changes || pickedStyle !== s.promptStyle) && !await lmConfirm('지시문 방식', msg)) return;
         applyPromptStyle(pickedStyle);
         renderPromptEditors(root);
         renderStyleList(root, pickedStyle);
@@ -9165,7 +9174,7 @@ function bindSettings(root) {
         toastr.success(`"${style.label}" 방식을 적용했어요. 다음 압축부터 이 지시문으로 요약해요.`, APP_NAME);
     });
     root.querySelector('#lm_style_save').addEventListener('click', async () => {
-        const label = await ctx().Popup.show.input('내 방식으로 저장', '지금 프롬프트 탭의 지시문을 이름을 붙여 저장해요. 언제든 다시 고를 수 있어요.', '');
+        const label = await lmInput('내 방식으로 저장', '지금 프롬프트 탭의 지시문을 이름을 붙여 저장해요. 언제든 다시 고를 수 있어요.', '');
         if (!label || !String(label).trim()) return;
         pickedStyle = saveCurrentAsStyle(String(label).trim());
         renderStyleList(root, pickedStyle);
@@ -9191,7 +9200,7 @@ function bindSettings(root) {
     root.querySelector('#lm_style_delete').addEventListener('click', async () => {
         const style = allStyles()[pickedStyle];
         if (!style?.mine) return;
-        if (!await ctx().Popup.show.confirm('삭제', `"${style.label}" 방식을 지울까요? 지금 쓰는 프롬프트는 그대로 남아요.`)) return;
+        if (!await lmConfirm('삭제', `"${style.label}" 방식을 지울까요? 지금 쓰는 프롬프트는 그대로 남아요.`)) return;
         deleteUserStyle(pickedStyle);
         pickedStyle = s.promptStyle || 'default';
         renderStyleList(root, pickedStyle);
@@ -9211,13 +9220,13 @@ function bindSettings(root) {
         if (!btn) return;
         const key = btn.dataset.promptReset;
         const styleText = (allStyles()[s.promptStyle]?.prompts || {})[key] || '';
-        if (!await ctx().Popup.show.confirm('원래대로', `"${PROMPT_DEFS[key].label}"을(를) ${styleText ? '지금 지시문 방식의 문구로' : '처음 기본값으로'} 되돌릴까요?`)) return;
+        if (!await lmConfirm('원래대로', `"${PROMPT_DEFS[key].label}"을(를) ${styleText ? '지금 지시문 방식의 문구로' : '처음 기본값으로'} 되돌릴까요?`)) return;
         setPromptOverride(key, styleText);
         renderPromptEditors(root);
         renderStyleList(root);
     });
     root.querySelector('#lm_prompt_reset_all').addEventListener('click', async () => {
-        if (!await ctx().Popup.show.confirm('프롬프트 전부 원래대로', '고친 프롬프트와 덧붙이는 문구를 모두 처음 기본값으로 되돌릴까요?')) return;
+        if (!await lmConfirm('프롬프트 전부 원래대로', '고친 프롬프트와 덧붙이는 문구를 모두 처음 기본값으로 되돌릴까요?')) return;
         s.prompts = {};
         s.promptStyle = 'default';
         for (const key of ['extraRules', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill']) s[key] = '';
@@ -9681,7 +9690,7 @@ async function runSearch(query) {
 async function openSearchTest() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const query = await c.Popup.show.input('검색 테스트', '떠올리고 싶은 장면을 적어보세요. 예: 그때 받은 반지', '');
+    const query = await lmInput('검색 테스트', '떠올리고 싶은 장면을 적어보세요. 예: 그때 받은 반지', '');
     if (!query) return;
     const { results, dense } = await runSearch(String(query));
     const kind = { event: '사건', archive: '보관', raw: '원본 대사' };
@@ -9997,7 +10006,7 @@ async function runAlignLanguage() {
     const tokens = fields.reduce((sum, f) => sum + estTokens(f.text), 0);
     // Same split as translateTexts: a token budget per request, and at most 12 notes each.
     const calls = Math.max(1, Math.ceil(tokens / Math.max(400, Math.min(TRANSLATE_BATCH_TOKENS, Math.floor(getSettings().maxOutputTokens * 0.45)))), Math.ceil(fields.length / 12));
-    const ok = await ctx().Popup.show.confirm('기억을 요약 언어로 맞추기',
+    const ok = await lmConfirm('기억을 요약 언어로 맞추기',
         `기억 중 ${fields.length.toLocaleString()}곳이 ${label}가 아닌 말로 적혀 있어요. 요약 모델을 ${calls}번쯤 불러 ${label}로 옮겨요. 이름과 대사 인용은 그대로 둬요. 다시 요약하지 않아도 되고, 되돌리기로 되돌릴 수 있어요. 진행할까요?`);
     if (!ok) return;
     const chatId = ctx().getCurrentChatId();
@@ -10168,7 +10177,7 @@ function showKoreanView(html, failed = 0, { versions = [], currentSig = '', chat
         }
         if (e.target.closest('#lm_ko_del')) {
             const at = Number(bar.querySelector('#lm_ko_ver')?.value);
-            if (!at || !await c.Popup.show.confirm('번역본 지우기', `${koStamp(at)}에 저장한 번역본을 지울까요? 기억은 그대로예요.`)) return;
+            if (!at || !await lmConfirm('번역본 지우기', `${koStamp(at)}에 저장한 번역본을 지울까요? 기억은 그대로예요.`)) return;
             list = (await deleteKoVersion(chatId, at)).filter(v => koScopeOf(v) === scope);
             renderBar();
             show(list[0] || null);
@@ -10835,7 +10844,7 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
     if (cut === null) {
         const suggested = foreignTailCut(memory);
         const def = suggested >= 0 ? suggested - 1 : Math.min(memory.cursor, chat.length - 1);
-        const answer = await ctx().Popup.show.input('이 지점 이후 기억 지우기',
+        const answer = await lmInput('이 지점 이후 기억 지우기',
             `몇 번 메시지까지의 기억을 남길까요? 그 뒤를 요약한 기억은 지워요. 지금 기억은 #${memory.cursor}까지 요약돼 있어요.${suggested >= 0 ? ` 이 채팅의 메시지로는 #${suggested - 1}까지만 확인돼요 (분기한 채팅 같아요).` : ''}`, String(Math.max(0, def)));
         if (answer === null || answer === undefined || answer === false) return;
         const n = Number(String(answer).replace(/[^0-9]/g, ''));
@@ -10845,7 +10854,7 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
     if (cut > memory.cursor) return toastr.info(`기억은 #${memory.cursor}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
     const plan = planCut(memory, cut);
     if (!asked) {
-        const ok = await ctx().Popup.show.confirm(`#${cut - 1}까지의 기억만 남기기`, cutSummaryText(memory, plan).join('<br>') + '<br><br>되돌리기로 되돌릴 수 있어요. 진행할까요?');
+        const ok = await lmConfirm(`#${cut - 1}까지의 기억만 남기기`, cutSummaryText(memory, plan).join('<br>') + '<br><br>되돌리기로 되돌릴 수 있어요. 진행할까요?');
         if (!ok) return;
     }
     const chatId = ctx().getCurrentChatId();
@@ -10868,7 +10877,7 @@ async function checkBranchMemory() {
     if (memory.cutDeclined === key) return;
     const chatId = ctx().getCurrentChatId();
     const plan = planCut(memory, cut);
-    const ok = await ctx().Popup.show.confirm('채팅보다 앞서 있는 기억',
+    const ok = await lmConfirm('채팅보다 앞서 있는 기억',
         `이 채팅의 메시지로는 #${cut - 1}까지만 요약이 확인되는데, 기억은 #${memory.cursor}까지 요약돼 있어요. 분기한 채팅이라 원래 채팅의 뒷이야기가 따라왔거나, 요약된 메시지가 지워진 것 같아요.<br><br>${cutSummaryText(memory, plan).join('<br>')}<br><br>#${cut - 1}까지의 기억만 남길까요? 나중에 기억장 → 더보기 → '이 지점 이후 기억 지우기'로도 할 수 있어요.`,
         { okButton: '#' + (cut - 1) + '까지만 남기기', cancelButton: '그대로 두기' });
     if (!stillSameChat(chatId) || getMemory(false) !== memory) return;
@@ -11316,13 +11325,13 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
         try {
             const data = JSON.parse(await file.text());
             if (data?.type === 'dont-think-of-elephant-settings') {
-                if (!await c.Popup.show.confirm('설정 가져오기', '파일의 설정으로 이 확장의 설정을 바꿀까요?')) return;
+                if (!await lmConfirm('설정 가져오기', '파일의 설정으로 이 확장의 설정을 바꿀까요?')) return;
                 applyImportedSettings(data);
                 toastr.success('설정을 가져왔어요.');
                 return;
             }
             if (!data || !Array.isArray(data.timeline) || !data.ledger) throw new Error('코끼리를 생각하지마 기억 파일이 아니에요.');
-            if (!await c.Popup.show.confirm('기억 가져오기', '현재 기억을 파일 내용으로 바꿀까요? 되돌리기로 취소할 수 있어요.')) return;
+            if (!await lmConfirm('기억 가져오기', '현재 기억을 파일 내용으로 바꿀까요? 되돌리기로 취소할 수 있어요.')) return;
             await closeThen(async () => {
                 await restoreMemory(data, '가져오기');
                 toastr.success('기억을 가져왔어요.');
@@ -11390,7 +11399,7 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     if (gaps.length) {
         setTimeout(async () => {
             if (!stillSameChat(chatId) || busy) return;
-            const ok = await ctx().Popup.show.confirm('지운 구간 다시 요약',
+            const ok = await lmConfirm('지운 구간 다시 요약',
                 `지운 기억이 있던 구간(${gapLabel(gaps)})은 이제 요약 없이 원본만 남아 있어요. 압축은 뒤쪽만 이어서 하기 때문에 이 구간은 저절로 다시 요약되지 않아요.<br><br>지금 다시 요약할까요? 나중에 하려면 기억장 → 타임라인의 '요약 없음' 칸에서 할 수 있어요.`,
                 { okButton: '지금 다시 요약', cancelButton: '나중에' });
             if (ok) await runFillGaps({ asked: true });
@@ -12540,7 +12549,7 @@ function timelineTableBody(rows, mode) {
             default: return '<td></td>';
         }
     };
-    return rows.map(r => `<tr class="imp-${r.imp}" data-text="${esc(Object.values(r).join(' ').toLowerCase())}">${cols.map(([k]) => td(r, k)).join('')}</tr>`).join('');
+    return rows.map(r => `<tr class="imp-${r.imp}" data-text="${esc(Object.values(r).join(' ').toLowerCase())}">${cols.map(([k, label]) => td(r, k).replace('<td ', `<td data-label="${esc(label)}" `)).join('')}</tr>`).join('');
 }
 
 function timelineTableHead(mode, sort) {
@@ -12707,7 +12716,7 @@ async function openTimelineTable(memory = getMemory(false), { onJump = null, vie
     <div class="lm-search">${icon('search')}<input class="text_pole lm-filter" id="lm_tt_filter" placeholder="인물·장소·내용으로 찾기" aria-label="표에서 찾기"></div>
   </div>
   <div class="lm-tt-for-graph">
-    <p class="lm-hint">왼쪽에서 오른쪽으로 작중 시간이 흘러요. 맨 위 띠는 연도(또는 n일째), 그 아래는 장면이에요. 찾기·중요도에 안 맞는 건 흐리게 보여요.</p>
+    <p class="lm-hint">왼쪽에서 오른쪽으로 작중 시간이 흘러요.<span class="lm-only-narrow"> 그래프를 옆으로 밀면 다음 장면이 보여요.</span> 맨 위 띠는 연도(또는 n일째), 그 아래는 장면이에요. 찾기·중요도에 안 맞는 건 흐리게 보여요.</p>
     <div class="lm-tg">${memory.timeline.length ? '<div class="lm-tg-labels"></div><div class="lm-tg-scroll"></div>' : '<div class="lm-empty">아직 기억한 장면이 없어요.</div>'}</div>
     <div class="lm-tg-detail"></div>
   </div>
@@ -12922,7 +12931,7 @@ async function compareStyles() {
   <p class="lm-hint">예상: API 2번 · 입력 약 ${fmtTokens(est.input * 2)} 토큰 · 출력 약 ${fmtTokens(est.output * 2)} 토큰</p>
 </div>`;
     applyThemeMode(pick.firstElementChild);
-    const ok = await new c.Popup(pick, c.POPUP_TYPE.CONFIRM, '', { okButton: '비교 시작', cancelButton: '취소' }).show();
+    const ok = await new c.Popup(pick, c.POPUP_TYPE.CONFIRM, '', { okButton: '비교 시작', cancelButton: '취소', allowVerticalScrolling: true }).show();
     if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
     const a = pick.querySelector('#lm_cmp_a').value;
     const b = pick.querySelector('#lm_cmp_b').value;
@@ -12986,7 +12995,7 @@ async function compareStyles() {
     if (!chosen) return;
     if (chosen === CURRENT_STYLE) return toastr.info('지금 쓰는 지시문을 그대로 써요.');
     const edited = editedSinceStyle();
-    if (edited && !await c.Popup.show.confirm('지시문 방식', `"${styles[chosen].label}" 방식으로 바꿀까요? 직접 고쳐 둔 프롬프트 ${edited}개는 이 방식의 문구로 바뀌어요.`)) return;
+    if (edited && !await lmConfirm('지시문 방식', `"${styles[chosen].label}" 방식으로 바꿀까요? 직접 고쳐 둔 프롬프트 ${edited}개는 이 방식의 문구로 바뀌어요.`)) return;
     applyPromptStyle(chosen);
     const panel = document.getElementById('lm_settings');
     if (panel) {
@@ -13230,7 +13239,7 @@ async function openMerge() {
     if (!parts.length) { toastr.info('합칠 항목을 하나 이상 골라 주세요.'); return false; }
     if (!stillSameChat(chatId)) return false;
     const already = (getMemory(true).merged || []).some(x => x.label === src.label);
-    if (already && !await c.Popup.show.confirm('기억 합치기', `"${src.label}"의 기억은 이미 한 번 합쳤어요. 또 합칠까요? (겹치는 기록은 건너뛰어요)`)) return false;
+    if (already && !await lmConfirm('기억 합치기', `"${src.label}"의 기억은 이미 한 번 합쳤어요. 또 합칠까요? (겹치는 기록은 건너뛰어요)`)) return false;
     return runMerge(src.memory, src.label, parts);
 }
 
