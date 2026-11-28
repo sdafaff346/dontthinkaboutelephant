@@ -1415,7 +1415,7 @@
 .lm-log-item .lm-dot { align-self: center; }
 .lm-log-kind { font-weight: 600; white-space: nowrap; }
 .lm-log-text { color: var(--lm-text); overflow-wrap: anywhere; }
-.lm-log-time { color: var(--lm-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.lm-log-time { color: var(--lm-muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .lm-peek {
     margin-top: 12px;
@@ -1500,8 +1500,13 @@
     .lm-live-row .lm-switch { grid-column: 3; grid-row: 1 / span 2; }
     .lm-live-row .lm-dot { grid-row: 1; }
     .lm-live-head .lm-link-btn { padding: 8px; min-height: 36px; }
-    .lm-log-item { grid-template-columns: 8px minmax(0, 1fr) auto; }
-    .lm-log-item .lm-log-text { grid-column: 2 / -1; }
+    /* Dot, kind and time on the first line, the text under them. The time used to fall into the
+     * 8px dot column and stand one letter per line. */
+    .lm-log-item { grid-template-columns: 8px minmax(0, 1fr) auto; row-gap: 4px; }
+    .lm-log-item .lm-dot { grid-column: 1; grid-row: 1; }
+    .lm-log-item .lm-log-kind { grid-column: 2; grid-row: 1; }
+    .lm-log-item .lm-log-time { grid-column: 3; grid-row: 1; white-space: nowrap; }
+    .lm-log-item .lm-log-text { grid-column: 2 / -1; grid-row: 2; }
     .lm-root .lm-ask-row .lm-btn { min-width: 48px; }
 }
 
@@ -2591,7 +2596,15 @@
 @container (max-width: 720px) {
   .lm-tt-wrap { max-height: none; border: 0; background: transparent; overflow: visible; }
   .lm-tt-table, .lm-tt-table tbody, .lm-tt-table tr, .lm-tt-table td { display: block; width: auto; min-width: 0; }
-  .lm-tt-table thead { display: none; }
+  /* The header becomes a row of sort chips (only the sortable columns). */
+  .lm-tt-table thead { display: block; margin-bottom: 8px; }
+  .lm-tt-table thead tr { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 0; border: 0; background: none; }
+  .lm-tt-table thead th { display: none; position: static; padding: 0 !important; border: 0; background: none; }
+  .lm-tt-table thead th[aria-sort] { display: block; }
+  .lm-tt-table thead th[aria-sort]::before { content: none; }
+  .lm-tt-table thead .lm-tt-sort { min-height: 30px; padding: 0 12px; border: 1px solid var(--lm-line); border-radius: 999px; background: var(--lm-card); font-size: 12.5px; }
+  .lm-tt-table thead th[aria-sort="ascending"] .lm-tt-sort,
+  .lm-tt-table thead th[aria-sort="descending"] .lm-tt-sort { border-color: var(--lm-accent); color: var(--lm-accent-ink); background: var(--lm-accent-soft); }
   .lm-tt-table tbody tr { margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--lm-line); border-radius: var(--lm-r); background: var(--lm-card); }
   .lm-tt-table tbody tr.imp-5 { border-left: 3px solid var(--lm-accent); }
   .lm-tt-table tr.imp-5 .lm-tt-n { box-shadow: none; }
@@ -2709,3 +2722,11 @@
 .lm-root .lm-eval-cmp-v { font-size: 12.5px; color: var(--lm-muted); }
 .lm-root .lm-eval-cmp-list dl { display: grid; grid-template-columns: 3.5em 1fr; gap: 4px 8px; margin: 6px 0 0; font-size: 13px; color: var(--lm-text); }
 .lm-root .lm-eval-cmp-list dd { margin: 0; }
+
+/* v1.9.87: usage in the activity log */
+.lm-root .lm-usage { margin-bottom: 14px; }
+.lm-root .lm-usage-sum { margin: 0 0 8px; font-size: 13.5px; line-height: 1.7; }
+.lm-root .lm-usage-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.lm-root .lm-usage-table th, .lm-root .lm-usage-table td { padding: 6px 8px; border-bottom: 1px solid var(--lm-line); text-align: right; white-space: nowrap; }
+.lm-root .lm-usage-table th:first-child { text-align: left; white-space: normal; }
+.lm-root .lm-usage-table thead th { font-size: 12px; color: var(--lm-muted); font-weight: 600; }
