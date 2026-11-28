@@ -6798,6 +6798,8 @@ function carryOver(memory) {
     m.timeline.forEach(n => { mark(n); n.stale = false; n.msgCount = 0; });
     m.events.forEach(mark);
     (m.shifts || []).forEach(x => { x.start = -1; x.end = -1; });
+    // Quiz questions point at messages of the old chat.
+    m.evalSet = null;
     m.archive.forEach(mark);
     (m.hooks || []).forEach(h => { h.from = -1; if (h.status === 'resolved') h.resolvedAt = -1; });
     m.timeline.forEach(n => { n.review = null; });
@@ -7079,6 +7081,323 @@ async function askMemory(question) {
     memory.qna = [...(memory.qna || []), { q: question, a: answer, at: Date.now(), sources }].slice(-30);
     ctx().saveMetadataDebounced?.();
     return { answer, sources };
+}
+
+// ---------------------------------------------------------------- 기억력 시험
+// Measures how much of the story the memory really keeps. Questions are written from the
+// ORIGINAL messages that were summarized; answers come from the memory alone (no original
+// messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
+// same questions can be asked again after changing the model, settings or version.
+
+const EXT_VERSION = '1.9.84';
+const EVAL_MISSING = '기억에 없음';
+const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
+const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
+
+// Evenly spread windows of summarized messages, oldest first.
+function evalExcerpts(memory, count) {
+    const chat = ctx().chat || [];
+    const last = Math.min(memory.cursor ?? -1, chat.length - 1);
+    if (last < 15) return [];
+    const span = (last + 1) / count;
+    const out = [];
+    for (let k = 0; k < count; k++) {
+        const start = Math.floor(k * span);
+        const end = Math.min(last, Math.floor((k + 1) * span) - 1);
+        const lines = [];
+        let from = -1;
+        let to = -1;
+        for (let i = start; i <= end && lines.join('').length < 2800; i++) {
+            const m = chat[i];
+            // Messages the user hid themselves are not part of the story.
+            if (!m || (m.is_system && !m.extra?.lm_hidden) || isQrMessage(m)) continue;
+            const text = stripMessage(m.mes).replace(/\s+/g, ' ').trim().slice(0, 700);
+            if (!text) continue;
+            if (from < 0) from = i;
+            to = i;
+            lines.push(`[#${i}] ${m.name}: ${text}`);
+        }
+        if (lines.length) out.push({ from, to, text: lines.join('\n'), age: k < count / 3 ? 'early' : k < (2 * count) / 3 ? 'mid' : 'late' });
+    }
+    return out;
+}
+
+async function makeEvalQuestions(memory, count) {
+    const excerpts = evalExcerpts(memory, count);
+    if (!excerpts.length) throw new Error('요약된 대화가 아직 적어요. 15개 넘게 요약한 뒤에 시험을 만들 수 있어요.');
+    const system = `You write a memory quiz for a long role-play chat. For each excerpt write ONE question that checks whether someone who only kept notes about the story still remembers a concrete, lasting fact from that excerpt: what happened, who did it, a promise or decision, an object and where it is, a name, a place, a stated feeling or its reason.
+- The answer must be stated clearly in the excerpt.
+- Do not ask about exact wording, small talk, looks of a single moment, or anything true in any story.
+- Name the people in the question so it can be understood without the excerpt.
+- Write the question and the answer in Korean; the answer is one short sentence.
+Reply with only:
+<questions>
+[{"excerpt":"E1","q":"...","a":"..."}]
+</questions>`;
+    const questions = [];
+    for (let i = 0; i < excerpts.length; i += 5) {
+        if (abortController?.signal.aborted) throw new Error('aborted');
+        const group = excerpts.slice(i, i + 5);
+        setProgress(`시험 문제 만드는 중 ${Math.min(i + 5, excerpts.length)}/${excerpts.length}`);
+        const user = group.map((x, k) => `<excerpt id="E${k + 1}">\n${x.text}\n</excerpt>`).join('\n\n');
+        const out = await callModel(system, user, { task: 'check', expectTag: 'questions' });
+        for (const raw of parseJsonLenient(extractTag(out, 'questions') || '') || []) {
+            const k = Number(String(raw?.excerpt || '').replace(/\D/g, '')) - 1;
+            const src = group[k];
+            const q = String(raw?.q || '').trim();
+            const a = String(raw?.a || '').trim();
+            if (!src || !q || !a || questions.some(x => x.from === src.from)) continue;
+            questions.push({ id: newId(), q: q.slice(0, 300), a: a.slice(0, 400), from: src.from, to: src.to, age: src.age });
+        }
+    }
+    if (!questions.length) throw new Error('시험 문제를 만들지 못했어요. AI 답을 읽지 못했어요.');
+    return questions;
+}
+
+// What the memory alone can say. Same search as 코끼리에게 묻기, minus original messages and lorebook.
+async function answerFromMemory(memory, question) {
+    const s = getSettings();
+    const queries = [question];
+    const memLang = memoryLanguage(memory);
+    if (memLang && !sameLanguage(memLang, scriptOf(question))) {
+        try {
+            const [translated] = await translateTexts([question], memLang, { signal: abortController?.signal });
+            if (translated && translated !== question) queries.push(translated);
+        } catch { /* keyword search in Korean only */ }
+    }
+    const { results } = await hybridRecall(memory, queries, { topK: s.qnaTopK, budget: 3500, noRaw: true });
+    const relevant = results.map(({ item }) => `- ${item.when ? `(in-story ${item.when}) ` : ''}${item.display.replace(/\n+/g, ' / ')}`).join('\n');
+    const system = `Answer the question using only the memory notes below; they are everything you know about this story. If the notes do not contain the answer, reply exactly: ${EVAL_MISSING}. Otherwise answer in one or two Korean sentences. Do not guess.`;
+    // The same memory block the chat model receives, plus what recall finds for this question.
+    const user = [
+        buildMemoryText(memory) || '<story_memory>\n(empty)\n</story_memory>',
+        relevant && `<recalled_memories>\n${relevant}\n</recalled_memories>`,
+        `<question>\n${question}\n</question>`,
+    ].filter(Boolean).join('\n\n');
+    return cleanOutput(await callModel(system, user, { task: 'recall', retries: 1 })).trim();
+}
+
+async function gradeEvalAnswers(items) {
+    const grades = new Map();
+    const ask = [];
+    for (const it of items) {
+        if (!it.answer || it.answer.replace(/[.\s]/g, '').startsWith(EVAL_MISSING.replace(/\s/g, ''))) grades.set(it.id, { verdict: 'missing', why: '' });
+        else ask.push(it);
+    }
+    const system = `You grade a memory quiz. For each item compare ANSWER with REFERENCE (the truth from the original chat).
+- right: states the same key fact (wording may differ; extra correct detail is fine)
+- partial: partly right, or too vague to count fully
+- wrong: contradicts the reference, or names the wrong person, thing, place or time
+- missing: says it does not know
+Reply with only:
+<grades>
+[{"id":"Q1","verdict":"right|partial|wrong|missing","why":"<짧은 한국어 이유>"}]
+</grades>`;
+    for (let i = 0; i < ask.length; i += 10) {
+        const group = ask.slice(i, i + 10);
+        const user = group.map((it, k) => `Q${k + 1}\nQUESTION: ${it.q}\nREFERENCE: ${it.a}\nANSWER: ${it.answer}`).join('\n\n');
+        const out = await callModel(system, user, { task: 'check', expectTag: 'grades' });
+        for (const g of parseJsonLenient(extractTag(out, 'grades') || '') || []) {
+            const k = Number(String(g?.id || '').replace(/\D/g, '')) - 1;
+            const it = group[k];
+            const verdict = String(g?.verdict || '').toLowerCase().trim();
+            if (it && EVAL_VERDICTS[verdict]) grades.set(it.id, { verdict, why: String(g.why || '').trim().slice(0, 200) });
+        }
+    }
+    return grades;
+}
+
+function evalScore(results) {
+    if (!results.length) return 0;
+    const pts = results.reduce((n, r) => n + (r.verdict === 'right' ? 1 : r.verdict === 'partial' ? 0.5 : 0), 0);
+    return Math.round((pts / results.length) * 100);
+}
+
+async function runEvalTest(memory) {
+    const set = memory.evalSet;
+    const s = getSettings();
+    const items = [];
+    let n = 0;
+    for (const q of set.questions) {
+        if (abortController?.signal.aborted) throw new Error('aborted');
+        setProgress(`기억력 시험 보는 중 ${++n}/${set.questions.length}`);
+        let answer = '';
+        try {
+            answer = await answerFromMemory(memory, q.q);
+        } catch (err) {
+            if (String(err?.message) === 'aborted') throw err;
+            answer = '';
+            logActivity('recall', `시험 문제에 답하지 못했어요: ${errorDetail(err)}`, 'warn');
+        }
+        items.push({ ...q, answer });
+    }
+    setProgress('채점하는 중');
+    const grades = await gradeEvalAnswers(items);
+    const results = items.map(it => ({ qid: it.id, answer: it.answer, ...(grades.get(it.id) || { verdict: 'wrong', why: '채점하지 못했어요' }) }));
+    const run = {
+        id: newId(),
+        at: Date.now(),
+        version: EXT_VERSION,
+        summaryModel: profileName(taskProfile('compress')),
+        answerModel: profileName(taskProfile('recall')),
+        detail: s.detail,
+        language: s.language,
+        cursor: memory.cursor,
+        episodes: memory.timeline.length,
+        score: evalScore(results),
+        results,
+    };
+    set.runs = [...(set.runs || []), run].slice(-12);
+    return run;
+}
+
+function evalTips(set, run) {
+    const tips = [];
+    const n = run.results.length || 1;
+    const count = (v) => run.results.filter(r => r.verdict === v).length;
+    const byAge = (age) => {
+        const ids = new Set(set.questions.filter(q => q.age === age).map(q => q.id));
+        return evalScore(run.results.filter(r => ids.has(r.qid)));
+    };
+    if (count('missing') / n >= 0.3) tips.push('"기억에 없음"이 많아요. 요약이 사건을 빠뜨리고 있어요. 설정에서 상세도를 "상세"로 올리거나, 고급 설정의 "한 구간 최대 메시지"를 줄여 보세요.');
+    if (count('wrong') / n >= 0.2) tips.push('틀린 답이 많아요. 요약이 사실을 잘못 적었을 수 있어요. "요약 자동 검수"를 켜거나 압축 모델을 더 좋은 모델로 바꿔 보세요.');
+    if (set.questions.some(q => q.age === 'early') && byAge('early') + 25 < byAge('late')) tips.push('초반 기억이 최근보다 많이 흐려요. 챕터와 줄거리로 합치면서 세부가 빠진 거예요. 중요한 장면에 ★를 달거나 "핵심 사실"을 켜면 오래 남아요.');
+    if (!tips.length && run.score >= 80) tips.push('기억이 잘 지켜지고 있어요.');
+    return tips;
+}
+
+function memTestHtml(memory) {
+    const set = memory.evalSet;
+    const s = getSettings();
+    if (!set?.questions?.length) {
+        return `
+<div class="lm-eval-empty">
+  <p>요약된 옛 대화 곳곳에서 문제를 만들고, <b>원본은 보지 않고 기억만으로</b> 맞혀 봐요. 모델이나 설정을 바꾼 뒤 같은 문제로 다시 보면 기억이 나아졌는지 점수로 비교돼요.</p>
+  <div class="lm-eval-make">
+    <label>문제 수 <select class="text_pole" id="lm_eval_count">${[5, 10, 20].map(n => `<option value="${n}" ${n === 10 ? 'selected' : ''}>${n}개</option>`).join('')}</select></label>
+    <button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="make">${icon('sparkle')}<span>문제 만들기</span></button>
+  </div>
+  <p class="lm-hint">문제를 만들 때 원본 대화를 읽어요(문제 5개마다 모델 1번). 요약된 메시지가 ${Math.max(0, (memory.cursor ?? -1) + 1)}개 있어요.</p>
+</div>`;
+    }
+    const runs = set.runs || [];
+    const last = runs[runs.length - 1];
+    const best = Math.max(...runs.map(r => r.score), 0);
+    const history = runs.slice().reverse().map((r, i) => `
+<li class="lm-eval-run${i === 0 ? ' latest' : ''}">
+  <span class="lm-eval-when">${new Date(r.at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+  <span class="lm-eval-meta">v${esc(r.version)} · ${esc(r.summaryModel)} · 요약 ${r.episodes}개</span>
+  <span class="lm-eval-bar" aria-hidden="true"><i style="width:${r.score}%"></i></span>
+  <b class="lm-eval-score">${r.score}점</b>
+</li>`).join('');
+    const byQ = new Map((last?.results || []).map(r => [r.qid, r]));
+    const ageScore = (age) => {
+        const ids = new Set(set.questions.filter(q => q.age === age).map(q => q.id));
+        const rs = (last?.results || []).filter(r => ids.has(r.qid));
+        return rs.length ? `${evalScore(rs)}점` : '-';
+    };
+    const cards = set.questions.map((q, i) => {
+        const r = byQ.get(q.id);
+        return `
+<article class="lm-eval-q ${r ? `v-${r.verdict}` : ''}" data-qid="${esc(q.id)}">
+  <div class="lm-eval-qhead"><span class="lm-eval-n">${i + 1}</span><span class="lm-chip">${EVAL_AGES[q.age] || ''}</span>${r ? `<span class="lm-eval-verdict">${EVAL_VERDICTS[r.verdict]}</span>` : ''}<span class="lm-spacer"></span><button type="button" class="lm-range lm-jump-msg" data-jump="${q.from}" title="원본 대화로 이동">#${q.from}~#${q.to}</button><button type="button" class="lm-icon-btn" data-eval-del="${esc(q.id)}" title="이 문제 빼기" aria-label="이 문제 빼기">${icon('trash')}</button></div>
+  <p class="lm-eval-qq">${esc(q.q)}</p>
+  <dl><dt>정답</dt><dd>${esc(q.a)}</dd>${r ? `<dt>코끼리</dt><dd>${esc(r.answer || '(답 없음)')}</dd>${r.why ? `<dt>채점</dt><dd class="lm-muted">${esc(r.why)}</dd>` : ''}` : ''}</dl>
+</article>`;
+    }).join('');
+    const tips = last ? evalTips(set, last) : [];
+    return `
+<div class="lm-eval-top">
+  <div class="lm-eval-big">${last ? `<b>${last.score}</b><span>점</span>` : '<span class="lm-muted">아직 안 봤어요</span>'}</div>
+  <div class="lm-eval-sub">
+    <span>문제 ${set.questions.length}개 · #0~#${set.cursor}에서 만듦${runs.length > 1 ? ` · 최고 ${best}점` : ''}</span>
+    ${last ? `<span>초반 ${ageScore('early')} · 중반 ${ageScore('mid')} · 최근 ${ageScore('late')}</span>` : ''}
+  </div>
+  <div class="lm-eval-actions">
+    <button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="run">${icon('play')}<span>${last ? '다시 시험 보기' : '시험 보기'}</span></button>
+    <button type="button" class="lm-toolbtn" data-eval="remake">${icon('sparkle')}<span>문제 새로 만들기</span></button>
+  </div>
+</div>
+<p class="lm-hint">시험 한 번에 모델을 문제 수만큼 + 채점 1~2번 불러요. 답은 원본 대화와 로어북 없이 기억만 보고 써요. 지금 채팅에서 AI가 받는 기억과 같은 재료예요.</p>
+${tips.length ? `<div class="lm-callout"><div class="lm-callout-text">${tips.map(t => `<span>${esc(t)}</span>`).join('')}</div></div>` : ''}
+${runs.length ? `<h4 class="lm-subhead">지난 시험</h4><ol class="lm-eval-runs">${history}</ol>` : ''}
+<h4 class="lm-subhead">문제${last ? '와 마지막 답' : ''}</h4>
+<div class="lm-eval-list">${cards}</div>`;
+}
+
+async function openMemTest() {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const c = ctx();
+    const memory = getMemory(true);
+    const root = document.createElement('div');
+    root.innerHTML = `<div class="lm-root lm-eval"><div class="lm-pop-head"><h3>${icon('target')}기억력 시험</h3></div><div class="lm-eval-body"></div><p class="lm-eval-progress lm-hint" aria-live="polite"></p></div>`;
+    applyThemeMode(root.firstElementChild);
+    const body = root.querySelector('.lm-eval-body');
+    const render = () => { body.innerHTML = memTestHtml(memory); };
+    render();
+    const popup = new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true });
+    const chatId = c.getCurrentChatId();
+    const work = async (label, fn) => {
+        if (busy) return toastr.warning('이미 작업 중입니다.');
+        busy = true;
+        abortController = new AbortController();
+        setBusyUI(true);
+        root.querySelectorAll('[data-eval]').forEach(b => { b.disabled = true; });
+        const progress = root.querySelector('.lm-eval-progress');
+        const tick = setInterval(() => { progress.textContent = document.getElementById('lm_progress')?.textContent || label; }, 400);
+        progress.textContent = label;
+        try {
+            await fn();
+            if (!stillSameChat(chatId)) return;
+            await ctx().saveMetadata();
+        } catch (err) {
+            if (String(err?.message) === 'aborted') toastr.info('중지했어요.');
+            else reportError(`${label} 실패`, err);
+        } finally {
+            clearInterval(tick);
+            progress.textContent = '';
+            busy = false;
+            abortController = null;
+            setBusyUI(false);
+            setProgress('');
+            render();
+        }
+    };
+    root.addEventListener('click', async (event) => {
+        const jump = event.target.closest('.lm-jump-msg');
+        if (jump) {
+            await popup.completeCancelled();
+            jumpToMessage(Number(jump.dataset.jump));
+            return;
+        }
+        const del = event.target.closest('[data-eval-del]');
+        if (del && memory.evalSet) {
+            memory.evalSet.questions = memory.evalSet.questions.filter(q => q.id !== del.dataset.evalDel);
+            if (!memory.evalSet.questions.length) memory.evalSet = null;
+            ctx().saveMetadataDebounced?.();
+            render();
+            return;
+        }
+        const btn = event.target.closest('[data-eval]');
+        if (!btn || btn.disabled) return;
+        const action = btn.dataset.eval;
+        if (action === 'make' || action === 'remake') {
+            if (action === 'remake' && !await lmConfirm('문제 새로 만들기', '지금 문제와 지난 시험 기록을 지우고 새 문제를 만들까요? 점수를 비교하려면 같은 문제로 다시 보는 게 좋아요.', { okButton: '새로 만들기', cancelButton: '취소' })) return;
+            const count = Number(root.querySelector('#lm_eval_count')?.value) || memory.evalSet?.questions.length || 10;
+            await work('시험 문제 만드는 중', async () => {
+                const questions = await makeEvalQuestions(memory, count);
+                memory.evalSet = { createdAt: Date.now(), cursor: memory.cursor, questions, runs: [] };
+                logActivity('recall', `기억력 시험 문제 ${questions.length}개를 만들었어요`);
+            });
+        } else if (action === 'run') {
+            await work('기억력 시험 보는 중', async () => {
+                const run = await runEvalTest(memory);
+                logActivity('recall', `기억력 시험 ${run.score}점 (${run.results.length}문제)`);
+                toastr.success(`${run.score}점`, '기억력 시험');
+            });
+        }
+    });
+    await popup.show();
 }
 
 function linkifyRefs(text) {
@@ -8080,6 +8399,8 @@ const ICONS = {
     handoff: '<path d="M4 12h15"/><path d="m13.5 6.5 5.5 5.5-5.5 5.5"/>',
     receive: '<path d="M20 12H5"/><path d="M10.5 6.5 5 12l5.5 5.5"/>',
     reset: '<path d="M20 20H8.5l-4.7-4.7a1.5 1.5 0 0 1 0-2.1l9.4-9.4a1.5 1.5 0 0 1 2.1 0l5 5a1.5 1.5 0 0 1 0 2.1L11 20"/><path d="m8.5 8.5 7 7"/>',
+    target: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/>',
+    play: '<path d="M8 5.5v13l10.5-6.5z"/>',
     trash: '<path d="M4 6.5h16"/><path d="M9.5 6.5V4h5v2.5"/><path d="m6.5 6.5.8 13.5h9.4l.8-13.5"/><path d="M10 10.5v6M14 10.5v6"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     pin: '<path d="M9 3.5h6l-1 5 3.5 3.5v2h-11v-2L10 8.5z"/><path d="M12 14v6.5"/>',
@@ -10508,6 +10829,7 @@ function managerHtml(memory) {
       ${tool('lm_tgraph', 'graph', '연표 그래프', '', '작중 시간을 가로축으로, 인물이나 장소를 줄로 나눠 사건을 점으로 찍어 보여줘요')}
       ${tool('lm_ttable', 'table', '표로 보기', '', '장면이나 사건을 시간·장소·인물·내용 칸으로 나눠 표로 보여줘요. 복사하거나 파일로 저장할 수 있어요')}
       ${tool('lm_verify', 'shield', '최근 요약 검수', '', '최근 에피소드 3개를 원본과 대조해서 틀린 곳을 찾아요')}
+      ${tool('lm_memtest', 'target', '기억력 시험', '', '옛 대화에서 문제를 내고 기억만으로 맞혀 봐요. 설정이나 모델을 바꾼 뒤 점수를 비교할 수 있어요')}
     </div>
     <div class="lm-saga">
       <div class="lm-field-text"><span class="lm-field-label">지금까지의 이야기</span><span class="lm-hint">오래된 챕터가 합쳐지면 여기에 쌓여요</span></div>
@@ -11176,7 +11498,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -11224,6 +11546,12 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_verify':
                 await saveThen(async () => {
                     await runVerify();
+                    openManager({ tab: 'timeline' });
+                });
+                break;
+            case 'lm_memtest':
+                await saveThen(async () => {
+                    await openMemTest();
                     openManager({ tab: 'timeline' });
                 });
                 break;
@@ -13435,6 +13763,11 @@ function registerCommands() {
         ],
         returns: 'the answer',
         helpString: '<div>코끼리를 생각하지마: 지금까지의 이야기에 대해 물어봅니다. 답은 알림으로 보여 주고, 다음 명령으로도 넘겨요. 예: <code>/lm-ask 깡이랑 처음 만난 게 언제야?</code></div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-memtest',
+        callback: async () => { if (hasChat()) await openMemTest(); return ''; },
+        helpString: '<div>코끼리를 생각하지마: 기억력 시험 창을 열어요. 옛 대화로 문제를 내고 기억만으로 맞혀서 점수를 매겨요.</div>',
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-wiki',

@@ -1,0 +1,46 @@
+// 1.9.84: 기억력 시험 — questions from original messages, answers from memory only, graded.
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const { load, makeChat } = require('./harness');
+(async () => {
+    const h = load({ chat: makeChat(60, (i) => `Line ${i}: 깡 did thing number ${i} at the harbor.`) });
+    const T = h.get('({ getSettings, getMemory, evalExcerpts, makeEvalQuestions, answerFromMemory, runEvalTest, evalScore, memTestHtml, EXT_VERSION })');
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+    assert.strictEqual(T.EXT_VERSION, manifest.version, 'version shown in results matches the manifest');
+    Object.assign(T.getSettings(), { vectorEnabled: false, retries: 0 });
+    const m = T.getMemory(true);
+    m.cursor = 49;
+    m.timeline = [{ id: 'e1', tier: 'episode', from: 0, to: 49, title: 'Harbor', text: '깡 met 린 at the harbor and promised to bring the key.', importance: 3, keywords: [] }];
+    const ex = T.evalExcerpts(m, 10);
+    assert.strictEqual(ex.length, 10);
+    assert.ok(ex.every(x => x.to <= 49), 'only summarized messages');
+    assert.strictEqual(ex[0].age, 'early');
+    assert.strictEqual(ex[9].age, 'late');
+    let seen = [];
+    h.state.reply = (args) => {
+        const text = JSON.stringify(args);
+        seen.push(text);
+        if (text.includes('memory quiz for a long role-play')) return '<questions>[{"excerpt":"E1","q":"깡은 무엇을 약속했나?","a":"열쇠를 가져오기로 했다."},{"excerpt":"E2","q":"Q2?","a":"A2"},{"excerpt":"E3","q":"Q3?","a":"A3"},{"excerpt":"E4","q":"Q4?","a":"A4"},{"excerpt":"E5","q":"Q5?","a":"A5"}]</questions>';
+        if (text.includes('using only the memory notes')) {
+            assert.ok(!text.includes('[#3]') && !text.includes('Line 3:'), 'answers never see original messages');
+            return text.includes('약속') ? '열쇠를 가져오기로 약속했어요.' : text.includes('Q2') ? '기억에 없음' : '다른 이야기';
+        }
+        if (text.includes('You grade a memory quiz')) return '<grades>[{"id":"Q1","verdict":"right","why":"같음"},{"id":"Q2","verdict":"partial","why":"일부"}]</grades>';
+        return '';
+    };
+    const qs = await T.makeEvalQuestions(m, 5);
+    assert.strictEqual(qs.length, 5);
+    m.evalSet = { createdAt: 1, cursor: 49, questions: qs, runs: [] };
+    const run = await T.runEvalTest(m);
+    const v = Object.fromEntries(run.results.map((r, i) => [i, r.verdict]));
+    assert.strictEqual(v[0], 'right');
+    assert.strictEqual(v[1], 'missing', '"기억에 없음" graded without a model call');
+    assert.strictEqual(v[2], 'partial');
+    assert.strictEqual(run.score, Math.round((1 + 0.5) / 5 * 100));
+    assert.strictEqual(T.evalScore([{ verdict: 'right' }, { verdict: 'wrong' }]), 50);
+    const html = T.memTestHtml(m);
+    assert.ok(html.includes(`${run.score}</b>`) && html.includes('지난 시험') && html.includes('기억에 없음'));
+    console.log('memtest ok');
+})().catch(e => { console.error(e); process.exit(1); });
