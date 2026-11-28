@@ -59,7 +59,7 @@ function load({ chat = makeChat(30), reply = '', profiles = [], sources = {}, ch
         document: { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, addEventListener() {}, createElement: () => ({}) },
         fetch: fetchImpl || (async () => ({ ok: true, json: async () => [] })),
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-        setTimeout, clearTimeout, setInterval: () => 0, AbortController, structuredClone,
+        setTimeout, clearTimeout, setInterval: () => 0, AbortController, structuredClone, queueMicrotask,
     };
     sandbox.globalThis = sandbox;
     vm.createContext(sandbox);
