@@ -203,8 +203,15 @@ const defaultSettings = Object.freeze({
 
 // ---------------------------------------------------------------- settings
 
+// SillyTavern.getContext() builds a large object on every call, and indexing a long chat called
+// it several times per message (half a second per reply on a phone). One context is reused
+// until the current synchronous run ends; anything after an await gets a fresh one.
+let ctxCache = null;
 function ctx() {
-    return SillyTavern.getContext();
+    if (ctxCache) return ctxCache;
+    ctxCache = SillyTavern.getContext();
+    queueMicrotask(() => { ctxCache = null; });
+    return ctxCache;
 }
 
 // Settings are read thousands of times while indexing; normalize each settings object once.
@@ -7096,7 +7103,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.85';
+const EXT_VERSION = '1.9.86';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -7254,7 +7261,7 @@ async function runEvalTest(memory) {
         score: evalScore(results),
         results,
     };
-    set.runs = [...(set.runs || []), run].slice(-12);
+    set.runs = [...(set.runs || []), run].slice(-24);
     return run;
 }
 
@@ -7273,6 +7280,113 @@ function evalTips(set, run) {
     return tips;
 }
 
+// ---- saving, loading and comparing results
+
+const EVAL_FILE_TYPE = 'elephant-memory-test';
+
+function evalFileData(memory) {
+    const c = ctx();
+    return {
+        type: EVAL_FILE_TYPE,
+        version: EXT_VERSION,
+        exportedAt: Date.now(),
+        character: c.name2 || '',
+        chat: c.getCurrentChatId?.() || '',
+        set: memory.evalSet,
+    };
+}
+
+function evalReport(memory) {
+    const set = memory.evalSet;
+    const c = ctx();
+    const lines = [`# 기억력 시험 — ${c.name2 || ''}`, '', `- 문제 ${set.questions.length}개 (#0~#${set.cursor}에서 만듦)`, `- 내보낸 때: ${new Date().toLocaleString()} · 확장 v${EXT_VERSION}`, ''];
+    if (set.runs?.length) {
+        lines.push('## 시험 기록', '', '| 날짜 | 버전 | 요약 모델 | 요약 수 | 점수 |', '|---|---|---|---|---|');
+        for (const r of set.runs) lines.push(`| ${new Date(r.at).toLocaleString()} | v${r.version} | ${r.summaryModel} | ${r.episodes} | ${r.score}점${r.source ? ` (${r.source})` : ''} |`);
+        lines.push('');
+    }
+    const last = set.runs?.[set.runs.length - 1];
+    const byQ = new Map((last?.results || []).map(r => [r.qid, r]));
+    lines.push('## 문제와 마지막 답', '');
+    set.questions.forEach((q, i) => {
+        const r = byQ.get(q.id);
+        lines.push(`### ${i + 1}. [${EVAL_AGES[q.age] || ''}] ${q.q}`, `- 원본: #${q.from}~#${q.to}`, `- 정답: ${q.a}`);
+        if (r) lines.push(`- 코끼리: ${r.answer || '(답 없음)'}`, `- 채점: ${EVAL_VERDICTS[r.verdict]}${r.why ? ` — ${r.why}` : ''}`);
+        lines.push('');
+    });
+    return lines.join('\n');
+}
+
+// What changed between two runs of the same questions.
+function compareRuns(set, a, b) {
+    const pts = { right: 1, partial: 0.5, wrong: 0, missing: 0 };
+    const ra = new Map(a.results.map(r => [r.qid, r]));
+    const rb = new Map(b.results.map(r => [r.qid, r]));
+    const rows = [];
+    for (const q of set.questions) {
+        const x = ra.get(q.id);
+        const y = rb.get(q.id);
+        if (!x || !y) continue;
+        const d = pts[y.verdict] - pts[x.verdict];
+        rows.push({ q, from: x.verdict, to: y.verdict, delta: d, answerFrom: x.answer, answerTo: y.answer });
+    }
+    return {
+        rows,
+        better: rows.filter(r => r.delta > 0).length,
+        worse: rows.filter(r => r.delta < 0).length,
+        same: rows.filter(r => r.delta === 0).length,
+        scoreDelta: b.score - a.score,
+    };
+}
+
+function runLabel(r) {
+    return `${new Date(r.at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · v${r.version} · ${r.summaryModel}${r.source ? ` · ${r.source}` : ''}`;
+}
+
+function compareHtml(set, a, b) {
+    const cmp = compareRuns(set, a, b);
+    const sign = cmp.scoreDelta > 0 ? `+${cmp.scoreDelta}` : String(cmp.scoreDelta);
+    const changed = cmp.rows.filter(r => r.delta !== 0);
+    return `
+<section class="lm-eval-compare">
+  <div class="lm-eval-cmp-head">
+    <div><span class="lm-muted">이전</span><b>${a.score}점</b><small>${esc(runLabel(a))}</small></div>
+    <div class="lm-eval-cmp-arrow ${cmp.scoreDelta > 0 ? 'up' : cmp.scoreDelta < 0 ? 'down' : ''}">${sign}점</div>
+    <div><span class="lm-muted">이후</span><b>${b.score}점</b><small>${esc(runLabel(b))}</small></div>
+  </div>
+  <p class="lm-eval-cmp-sum">좋아진 문제 <b class="up">${cmp.better}</b> · 나빠진 문제 <b class="down">${cmp.worse}</b> · 그대로 ${cmp.same}</p>
+  ${changed.length ? `<ol class="lm-eval-cmp-list">${changed.map(r => `
+    <li class="${r.delta > 0 ? 'up' : 'down'}">
+      <p>${esc(r.q.q)}</p>
+      <span class="lm-eval-cmp-v">${EVAL_VERDICTS[r.from]} → <b>${EVAL_VERDICTS[r.to]}</b></span>
+      <details><summary>두 답 보기</summary><dl><dt>정답</dt><dd>${esc(r.q.a)}</dd><dt>이전</dt><dd>${esc(r.answerFrom || '(답 없음)')}</dd><dt>이후</dt><dd>${esc(r.answerTo || '(답 없음)')}</dd></dl></details>
+    </li>`).join('')}</ol>` : '<p class="lm-hint">답이 달라진 문제가 없어요.</p>'}
+  <button type="button" class="lm-link-btn" data-eval="cmp-close">비교 닫기</button>
+</section>`;
+}
+
+// Loads a saved result file. Same questions: its runs join this chat's list for comparing.
+// Different questions: the file's questions can replace this chat's set to be asked again here.
+async function importEvalFile(memory, data, fileName) {
+    if (data?.type !== EVAL_FILE_TYPE || !Array.isArray(data.set?.questions)) throw new Error('기억력 시험 결과 파일이 아니에요.');
+    const source = String(fileName || '파일').replace(/\.json$/i, '').slice(0, 40);
+    const incoming = data.set;
+    const mine = memory.evalSet;
+    const sameSet = mine?.questions?.length && incoming.questions.every(q => mine.questions.some(x => x.id === q.id));
+    const runs = (incoming.runs || []).map(r => ({ ...r, source: r.source || source }));
+    if (sameSet) {
+        const have = new Set(mine.runs.map(r => r.id));
+        const added = runs.filter(r => !have.has(r.id));
+        mine.runs = [...mine.runs, ...added].sort((a, b) => a.at - b.at).slice(-24);
+        return { mode: 'merged', added: added.length };
+    }
+    const sameChat = data.chat && data.chat === ctx().getCurrentChatId?.();
+    const msg = `${sameChat ? '' : '<b>다른 채팅</b>에서 만든 문제예요. 같은 이야기(분기나 다시 요약한 채팅)일 때만 의미가 있어요.<br><br>'}파일의 문제 ${incoming.questions.length}개와 시험 기록 ${runs.length}개로 바꿀까요?${mine?.questions?.length ? ' 지금 이 채팅의 문제와 기록은 사라져요. 필요하면 먼저 "결과 저장"을 눌러 두세요.' : ''}`;
+    if (!await lmConfirm('다른 문제 묶음', msg, { okButton: '바꾸기', cancelButton: '취소' })) return { mode: 'cancelled' };
+    memory.evalSet = { createdAt: incoming.createdAt || Date.now(), cursor: incoming.cursor ?? memory.cursor, questions: incoming.questions, runs };
+    return { mode: 'replaced', added: runs.length };
+}
+
 function memTestHtml(memory) {
     const set = memory.evalSet;
     const s = getSettings();
@@ -7280,6 +7394,9 @@ function memTestHtml(memory) {
         return `
 <div class="lm-eval-empty">
   <p>요약된 옛 대화 곳곳에서 문제를 만들고, <b>원본은 보지 않고 기억만으로</b> 맞혀 봐요. 모델이나 설정을 바꾼 뒤 같은 문제로 다시 보면 기억이 나아졌는지 점수로 비교돼요.</p>
+  <div class="lm-eval-make">
+    <button type="button" class="lm-toolbtn" data-eval="import">${icon('import')}<span>저장한 결과 불러오기</span></button>
+  </div>
   <div class="lm-eval-make">
     <label>문제 수 <select class="text_pole" id="lm_eval_count">${[5, 10, 20].map(n => `<option value="${n}" ${n === 10 ? 'selected' : ''}>${n}개</option>`).join('')}</select></label>
     <button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="make">${icon('sparkle')}<span>문제 만들기</span></button>
@@ -7293,9 +7410,10 @@ function memTestHtml(memory) {
     const history = runs.slice().reverse().map((r, i) => `
 <li class="lm-eval-run${i === 0 ? ' latest' : ''}">
   <span class="lm-eval-when">${new Date(r.at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
-  <span class="lm-eval-meta">v${esc(r.version)} · ${esc(r.summaryModel)} · 요약 ${r.episodes}개</span>
+  <span class="lm-eval-meta">v${esc(r.version)} · ${esc(r.summaryModel)} · 요약 ${r.episodes}개${r.source ? ` · <span class="lm-chip">불러옴: ${esc(r.source)}</span>` : ''}</span>
   <span class="lm-eval-bar" aria-hidden="true"><i style="width:${r.score}%"></i></span>
   <b class="lm-eval-score">${r.score}점</b>
+  ${i > 0 ? `<button type="button" class="lm-link-btn lm-eval-cmp-btn" data-eval-cmp="${esc(r.id)}">마지막과 비교</button>` : ''}
 </li>`).join('');
     const byQ = new Map((last?.results || []).map(r => [r.qid, r]));
     const ageScore = (age) => {
@@ -7324,7 +7442,13 @@ function memTestHtml(memory) {
     ${busy ? `<button type="button" class="menu_button lm-btn" data-eval="stop" data-always>${icon('stop')}<span>중지</span></button>` : `<button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="run">${icon('play')}<span>${last ? '다시 시험 보기' : '시험 보기'}</span></button>`}
     <button type="button" class="lm-toolbtn" data-eval="remake">${icon('sparkle')}<span>문제 새로 만들기</span></button>
   </div>
+  <div class="lm-eval-files">
+    <button type="button" class="lm-toolbtn" data-eval="export">${icon('download')}<span>결과 저장 (.json)</span></button>
+    <button type="button" class="lm-toolbtn" data-eval="report">${icon('book')}<span>보고서 (.md)</span></button>
+    <button type="button" class="lm-toolbtn" data-eval="import">${icon('import')}<span>저장한 결과 불러와 비교</span></button>
+  </div>
 </div>
+<div class="lm-eval-cmp-slot"></div>
 <p class="lm-hint">시험 한 번에 모델을 문제 수만큼 + 채점 1~2번 불러요. 답은 원본 대화와 로어북 없이 기억만 보고 써요. 지금 채팅에서 AI가 받는 기억과 같은 재료예요.</p>
 ${tips.length ? `<div class="lm-callout"><div class="lm-callout-text">${tips.map(t => `<span>${esc(t)}</span>`).join('')}</div></div>` : ''}
 ${runs.length ? `<h4 class="lm-subhead">지난 시험</h4><ol class="lm-eval-runs">${history}</ol>` : ''}
@@ -7335,6 +7459,8 @@ ${runs.length ? `<h4 class="lm-subhead">지난 시험</h4><ol class="lm-eval-run
 // A floating panel instead of a popup: the chat stays visible and scrollable, #번호 jumps keep
 // the panel open, and a test keeps running (and reporting) after the panel is closed.
 let memTestPanel = null;
+// After a test, the result is shown next to the run before it.
+let memTestCompareNext = null;
 
 function memTestPanelEl() {
     if (memTestPanel?.isConnected) return memTestPanel;
@@ -7364,6 +7490,11 @@ function renderMemTest() {
     if (!el?.isConnected) return;
     const memory = getMemory(false);
     el.querySelector('.lm-eval-body').innerHTML = memory ? memTestHtml(memory) : '<div class="lm-empty">채팅을 열어 주세요.</div>';
+    const runs = memory?.evalSet?.runs || [];
+    const prev = memTestCompareNext && runs.find(r => r.id === memTestCompareNext);
+    memTestCompareNext = null;
+    const slot = el.querySelector('.lm-eval-cmp-slot');
+    if (prev && slot && runs.length > 1) slot.innerHTML = compareHtml(memory.evalSet, prev, runs[runs.length - 1]);
     el.querySelectorAll('[data-eval]:not([data-always])').forEach(b => { b.disabled = busy; });
 }
 
@@ -7420,9 +7551,64 @@ function bindMemTestPanel(el) {
             renderMemTest();
             return;
         }
+        const cmpBtn = event.target.closest('[data-eval-cmp]');
+        if (cmpBtn && memory.evalSet) {
+            const runs = memory.evalSet.runs || [];
+            const a = runs.find(r => r.id === cmpBtn.dataset.evalCmp);
+            const b = runs[runs.length - 1];
+            const slot = el.querySelector('.lm-eval-cmp-slot');
+            if (a && b && slot) {
+                slot.innerHTML = compareHtml(memory.evalSet, a, b);
+                slot.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            }
+            return;
+        }
         const btn = event.target.closest('[data-eval]');
         if (!btn || btn.disabled) return;
         const action = btn.dataset.eval;
+        const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+        if (action === 'cmp-close') {
+            el.querySelector('.lm-eval-cmp-slot').innerHTML = '';
+            return;
+        }
+        if (action === 'export' && memory.evalSet) {
+            downloadFile(`코끼리-기억력시험-${fileSafe(ctx().name2)}-${stamp()}.json`, JSON.stringify(evalFileData(memory), null, 2));
+            return;
+        }
+        if (action === 'report' && memory.evalSet) {
+            downloadFile(`코끼리-기억력시험-${fileSafe(ctx().name2)}-${stamp()}.md`, evalReport(memory), 'text/markdown');
+            return;
+        }
+        if (action === 'import') {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.json,application/json';
+            input.addEventListener('change', async () => {
+                const file = input.files?.[0];
+                if (!file) return;
+                try {
+                    const result = await importEvalFile(memory, JSON.parse(await file.text()), file.name);
+                    if (result.mode === 'cancelled') return;
+                    await ctx().saveMetadata();
+                    renderMemTest();
+                    const runs = memory.evalSet?.runs || [];
+                    if (result.mode === 'merged') {
+                        toastr.success(result.added ? `시험 기록 ${result.added}개를 불러왔어요. "마지막과 비교"로 견줘 보세요.` : '이미 있는 기록이에요.', '기억력 시험');
+                        const imported = [...runs].reverse().find(r => r.source);
+                        const last = runs[runs.length - 1];
+                        if (imported && last && imported.id !== last.id) {
+                            el.querySelector('.lm-eval-cmp-slot').innerHTML = compareHtml(memory.evalSet, imported, last);
+                        }
+                    } else {
+                        toastr.success('파일의 문제로 바꿨어요. "다시 시험 보기"를 누르면 이 채팅의 기억으로 답해서 파일의 점수와 비교할 수 있어요.', '기억력 시험');
+                    }
+                } catch (err) {
+                    toastr.error(esc(err.message || String(err)), '불러오지 못했어요');
+                }
+            });
+            input.click();
+            return;
+        }
         if (action === 'make' || action === 'remake') {
             if (action === 'remake' && !await lmConfirm('문제 새로 만들기', '지금 문제와 지난 시험 기록을 지우고 새 문제를 만들까요? 점수를 비교하려면 같은 문제로 다시 보는 게 좋아요.', { okButton: '새로 만들기', cancelButton: '취소' })) return;
             const count = Number(el.querySelector('#lm_eval_count')?.value) || memory.evalSet?.questions.length || 10;
@@ -7435,6 +7621,7 @@ function bindMemTestPanel(el) {
             await memTestWork('시험 보는 중', async (m) => {
                 const run = await runEvalTest(m);
                 logActivity('recall', `기억력 시험 ${run.score}점 (${run.results.length}문제)`);
+                memTestCompareNext = m.evalSet.runs.length > 1 ? m.evalSet.runs[m.evalSet.runs.length - 2].id : null;
                 toastr.success(`${run.score}점 · 결과는 기억력 시험 창에서 볼 수 있어요`, '기억력 시험', { onclick: () => openMemTest() });
             });
         } else if (action === 'stop') {
