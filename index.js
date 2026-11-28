@@ -149,6 +149,7 @@ const defaultSettings = Object.freeze({
     uiSettingsOpen: false,
     uiShowAll: false,
     setupDone: false,
+    webFont: false,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -7357,7 +7358,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.88';
+const EXT_VERSION = '1.9.89';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9280,6 +9281,7 @@ function settingsHtml() {
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
+            ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
         </section>
@@ -9558,7 +9560,7 @@ function bindSettingsSearch(root) {
 const BUNDLE_META_KEY = 'long_memory_bundle';
 // Not per-bot: the master switch, UI state, learned model quirks, the user's saved prompt styles,
 // and the embedding setup (switching models per chat would make every index rebuild).
-const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'setupDone', 'reasoningRefused', 'softenMigrated', 'userStyles',
+const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'reasoningRefused', 'softenMigrated', 'userStyles',
     'embedSource', 'embedModel', 'embedApiUrl', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
 
 function bundleKeys() {
@@ -9876,6 +9878,7 @@ function bindSettings(root) {
             updateStatus();
             if (key === 'language') suggestAlignLanguage();
             if (key === 'perTaskModels') syncTaskModels(root);
+            if (key === 'webFont') loadFont();
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
@@ -14545,8 +14548,17 @@ function onMessageSwiped(id) {
 
 // ---------------------------------------------------------------- init
 
+// The web font used to load with the extension. Its Korean subsets are fetched the first time
+// Korean text is shown, which is when the extensions menu opens: dozens of files, and the
+// whole drawer laid out again as each one arrives. Now it is opt-in; a Pretendard installed on
+// the device is still used, and otherwise the system font.
 function loadFont() {
-    if (document.getElementById('lm_font')) return;
+    const old = document.getElementById('lm_font');
+    if (!getSettings().webFont) {
+        old?.remove();
+        return;
+    }
+    if (old) return;
     const link = document.createElement('link');
     link.id = 'lm_font';
     link.rel = 'stylesheet';
