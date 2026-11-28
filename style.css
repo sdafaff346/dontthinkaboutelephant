@@ -2573,3 +2573,46 @@
     .lm-root .lm-emo-now { order: 5; flex-basis: 100%; white-space: normal; }
     .lm-root .lm-emo-person > summary .lm-count { margin-left: auto; }
 }
+
+/* v1.9.82: the reset list on a phone: quick picks first, tighter rows, readable text. */
+.lm-root.lm-reset .lm-reset-quick { flex-wrap: wrap; gap: 6px; margin: 10px 0 0; }
+.lm-root.lm-reset .lm-reset-note:not(:empty) { margin-top: 8px; padding: 8px 10px; border-radius: var(--lm-r-sm); background: var(--lm-sunken); }
+@media (max-width: 600px) {
+    .lm-reset-parts { grid-template-columns: 1fr; gap: 6px; }
+    .lm-reset-part { padding: 8px 10px; column-gap: 8px; }
+    .lm-reset-name { font-size: 14px; }
+    .lm-reset-part small { font-size: 12px; line-height: 1.45; }
+}
+
+/* v1.9.83: the timeline table as cards when its space is narrow (a phone, or the chat-width
+ * popup on PC). A wide table hid 내용 and 중요도 off to the right with nothing telling you to
+ * scroll; each row now reads top to bottom. */
+.lm-tt-for-table:has(> .lm-tt-wrap) { container-type: inline-size; }
+@container (max-width: 720px) {
+  .lm-tt-wrap { max-height: none; border: 0; background: transparent; overflow: visible; }
+  .lm-tt-table, .lm-tt-table tbody, .lm-tt-table tr, .lm-tt-table td { display: block; width: auto; min-width: 0; }
+  .lm-tt-table thead { display: none; }
+  .lm-tt-table tbody tr { margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--lm-line); border-radius: var(--lm-r); background: var(--lm-card); }
+  .lm-tt-table tbody tr.imp-5 { border-left: 3px solid var(--lm-accent); }
+  .lm-tt-table tr.imp-5 .lm-tt-n { box-shadow: none; }
+  .lm-tt-table td { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 2px; padding: 4px 0 4px 5.4em; border: 0; text-align: left; position: relative; }
+  .lm-tt-table td::before { content: attr(data-label); position: absolute; left: 0; top: 5px; width: 5em; font-size: 12px; font-weight: 600; color: var(--lm-muted); }
+  .lm-tt-table td > .lm-tt-clip { flex: 1 1 100%; min-width: 0; }
+  .lm-tt-table td.lm-tt-n { display: none; }
+  .lm-tt-table td.lm-tt-imp { letter-spacing: 0; }
+  .lm-tt-table td.lm-tt-none { display: block; }
+  .lm-tt-table td.lm-tt-none::before { content: none; }
+  .lm-tt-table .lm-tt-n { width: auto; text-align: left; }
+  .lm-tt-table tbody tr:hover td { background: transparent; }
+  .lm-tt-imp { font-size: 13px; }
+}
+.lm-tt-imp { font-size: 12px; }
+.lm-tt-arrow { font-size: 12px !important; }
+.lm-root .lm-count,
+.lm-count { font-size: 12px; }
+.lm-root .lm-tag { font-size: 12px; }
+@media (max-width: 600px) {
+    .lm-manager .lm-tabs-line .lm-count { font-size: 10.5px; line-height: 1.45; }
+}
+
+.lm-only-narrow { font-weight: 600; color: var(--lm-accent-ink); }
