@@ -2616,3 +2616,43 @@
 }
 
 .lm-only-narrow { font-weight: 600; color: var(--lm-accent-ink); }
+
+/* v1.9.84: 기억력 시험 */
+.lm-root.lm-eval .lm-eval-empty p { margin: 0 0 10px; font-size: 14px; line-height: 1.7; }
+.lm-root .lm-eval-make { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 6px 0 8px; }
+.lm-root .lm-eval-make label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.lm-root .lm-eval-make select { width: auto; margin: 0; }
+.lm-root .lm-eval-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 14px 16px; margin-bottom: 10px; border: 1px solid var(--lm-line); border-radius: var(--lm-r); background: var(--lm-card); }
+.lm-root .lm-eval-big { display: flex; align-items: baseline; gap: 2px; min-width: 4.5em; }
+.lm-root .lm-eval-big b { font-size: 40px; line-height: 1; color: var(--lm-accent-ink); font-variant-numeric: tabular-nums; }
+.lm-root .lm-eval-big span { font-size: 15px; color: var(--lm-muted); }
+.lm-root .lm-eval-sub { flex: 1 1 14em; display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: var(--lm-muted); }
+.lm-root .lm-eval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.lm-root .lm-eval-progress:not(:empty) { margin-top: 8px; font-weight: 600; color: var(--lm-accent-ink); }
+.lm-root .lm-eval .lm-callout-text span { font-size: 13px; color: var(--lm-text); }
+.lm-root .lm-eval-runs { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lm-root .lm-eval-run { display: grid; grid-template-columns: auto minmax(0, 1fr) 90px auto; align-items: center; gap: 4px 10px; padding: 8px 12px; border: 1px solid var(--lm-line); border-radius: var(--lm-r-sm); background: var(--lm-card); font-size: 13px; }
+.lm-root .lm-eval-run.latest { border-color: var(--lm-accent); }
+.lm-root .lm-eval-when { font-variant-numeric: tabular-nums; color: var(--lm-muted); }
+.lm-root .lm-eval-meta { min-width: 0; overflow-wrap: anywhere; color: var(--lm-muted); }
+.lm-root .lm-eval-bar { height: 8px; border-radius: 4px; background: var(--lm-sunken); overflow: hidden; }
+.lm-root .lm-eval-bar i { display: block; height: 100%; border-radius: 4px; background: var(--lm-accent); }
+.lm-root .lm-eval-score { font-variant-numeric: tabular-nums; text-align: right; min-width: 3em; }
+.lm-root .lm-eval-list { display: flex; flex-direction: column; gap: 8px; }
+.lm-root .lm-eval-q { --v: var(--lm-line-strong); padding: 10px 12px; border: 1px solid var(--lm-line); border-left: 4px solid var(--v); border-radius: var(--lm-r); background: var(--lm-card); }
+.lm-root .lm-eval-q.v-right { --v: var(--lm-tone-ally); }
+.lm-root .lm-eval-q.v-partial { --v: var(--lm-tone-rival); }
+.lm-root .lm-eval-q.v-wrong { --v: var(--lm-tone-hostile); }
+.lm-root .lm-eval-q.v-missing { --v: var(--lm-muted); }
+.lm-root .lm-eval-qhead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.lm-root .lm-eval-n { font-weight: 700; color: var(--lm-muted); min-width: 1.4em; }
+.lm-root .lm-eval-verdict { padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--v) 16%, var(--lm-card)); color: color-mix(in srgb, var(--v) 75%, var(--lm-text)); font-weight: 700; font-size: 12px; }
+.lm-root .lm-eval-qq { margin: 6px 0; font-size: 14.5px; font-weight: 600; line-height: 1.55; }
+.lm-root .lm-eval-q dl { display: grid; grid-template-columns: 4em 1fr; gap: 4px 8px; margin: 0; font-size: 13.5px; line-height: 1.6; }
+.lm-root .lm-eval-q dt { color: var(--lm-muted); font-weight: 600; }
+.lm-root .lm-eval-q dd { margin: 0; }
+@media (max-width: 600px) {
+    .lm-root .lm-eval-run { grid-template-columns: minmax(0, 1fr) auto; }
+    .lm-root .lm-eval-bar { grid-column: 1 / -1; order: 5; }
+    .lm-root .lm-eval-actions { flex-basis: 100%; }
+}
