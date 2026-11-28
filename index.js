@@ -3702,13 +3702,50 @@ async function callModel(systemText, userText, { retries = null, expectTag = nul
     if (reminder) userText = `${userText}\n\n${reminder}`;
     const primary = profileId === undefined ? taskProfile(task) : profileId;
     try {
-        return await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
+        const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
+        noteUsage(task, systemText.length + userText.length, String(out || '').length);
+        return out;
     } catch (err) {
         const fallback = s.fallbackProfileId;
         if (noFallback || !fallback || fallback === primary || !isBlockError(err) || abortController?.signal.aborted || signal?.aborted) throw err;
         logActivity('model', `${profileName(primary)}이(가) 거부해서 ${profileName(fallback)}(으)로 다시 보냈어요`, 'warn');
         return callModelOnce(systemText, userText, { retries, expectTag, profileId: fallback, signal });
     }
+}
+
+// How much this chat's memory work has asked of the model. Characters / 3 is a rough token count
+// that holds for English and Korean alike within a factor that is fine for "is it a lot?".
+function noteUsage(task, inChars, outChars) {
+    try {
+        const memory = getMemory(false);
+        if (!memory) return;
+        const u = memory.usage || (memory.usage = { since: Date.now(), calls: 0, inTok: 0, outTok: 0, byTask: {} });
+        const k = MODEL_TASKS[task] ? task : 'other';
+        u.calls++;
+        u.inTok += Math.round(inChars / 3);
+        u.outTok += Math.round(outChars / 3);
+        const t = u.byTask[k] || (u.byTask[k] = { calls: 0, inTok: 0, outTok: 0 });
+        t.calls++;
+        t.inTok += Math.round(inChars / 3);
+        t.outTok += Math.round(outChars / 3);
+    } catch { /* counting never breaks a call */ }
+}
+
+function fmtTok(n) {
+    return n >= 10000 ? `${(n / 10000).toFixed(n >= 100000 ? 0 : 1)}만` : n.toLocaleString();
+}
+
+function usageHtml(memory) {
+    const u = memory?.usage;
+    if (!u?.calls) return '<p class="lm-hint">이 채팅에서 아직 기억 작업으로 모델을 부르지 않았어요.</p>';
+    const rows = Object.entries(u.byTask).sort((a, b) => b[1].inTok - a[1].inTok).map(([k, t]) => `
+<tr><th>${esc(MODEL_TASKS[k]?.label || '기타')}</th><td>${t.calls.toLocaleString()}번</td><td>${fmtTok(t.inTok)}</td><td>${fmtTok(t.outTok)}</td></tr>`).join('');
+    return `
+<div class="lm-usage">
+  <p class="lm-usage-sum">${new Date(u.since).toLocaleDateString()}부터 이 채팅에서 기억 작업으로 모델을 <b>${u.calls.toLocaleString()}번</b> 불렀어요. 보낸 양 약 <b>${fmtTok(u.inTok)}</b> 토큰, 받은 양 약 <b>${fmtTok(u.outTok)}</b> 토큰이에요.</p>
+  <table class="lm-usage-table"><thead><tr><th>작업</th><th>횟수</th><th>보냄</th><th>받음</th></tr></thead><tbody>${rows}</tbody></table>
+  <p class="lm-hint">글자 수로 어림한 값이에요. 실제 요금은 모델과 공급자마다 달라요. 채팅 답변 자체에 드는 비용은 들어 있지 않아요. <button type="button" class="lm-link-btn" id="lm_usage_reset">처음부터 다시 세기</button></p>
+</div>`;
 }
 
 // "401"-type failures that only happen through a connection profile: the profile can point at a
@@ -4482,7 +4519,12 @@ function importStyle(text) {
 }
 
 function baseArchivistRules() {
-    return getPrompt('rules', { sensitive: getSettings().softenSensitive ? SOFTEN_RULE : FAITHFUL_RULE });
+    const soften = getSettings().softenSensitive;
+    const rules = getPrompt('rules', { sensitive: soften ? SOFTEN_RULE : FAITHFUL_RULE });
+    // Rules edited without the {{sensitive}} slot used to make the 순화 switch do nothing.
+    // Turned on, the softening rule is added after them; the edited text itself is left alone.
+    if (soften && !promptTemplate('rules').includes('{{sensitive}}')) return `${rules}\n- ${SOFTEN_RULE}`;
+    return rules;
 }
 
 function extraRules() {
@@ -6812,8 +6854,9 @@ function carryOver(memory) {
     m.timeline.forEach(n => { mark(n); n.stale = false; n.msgCount = 0; });
     m.events.forEach(mark);
     (m.shifts || []).forEach(x => { x.start = -1; x.end = -1; });
-    // Quiz questions point at messages of the old chat.
+    // Quiz questions point at messages of the old chat; its usage count is the old chat's too.
     m.evalSet = null;
+    m.usage = null;
     m.archive.forEach(mark);
     (m.hooks || []).forEach(h => { h.from = -1; if (h.status === 'resolved') h.resolvedAt = -1; });
     m.timeline.forEach(n => { n.review = null; });
@@ -7103,7 +7146,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.86';
+const EXT_VERSION = '1.9.87';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -7199,8 +7242,8 @@ async function gradeEvalAnswers(items) {
         else ask.push(it);
     }
     const system = `You grade a memory quiz. For each item compare ANSWER with REFERENCE (the truth from the original chat).
-- right: states the same key fact (wording may differ; extra correct detail is fine)
-- partial: partly right, or too vague to count fully
+- right: states the same key fact with the same scope (wording may differ; extra correct detail is fine)
+- partial: partly right, too vague, or the fact made narrower or broader than the reference (e.g. "no sexual experience" for "no romantic experience at all")
 - wrong: contradicts the reference, or names the wrong person, thing, place or time
 - missing: says it does not know
 Reply with only:
@@ -10055,9 +10098,20 @@ async function openActivityLog() {
         : '<li class="lm-empty">아직 기록이 없어요. 답변을 생성하거나 압축하면 여기에 남아요.</li>';
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>활동 기록</h3></div>
+      <h4 class="lm-subhead">기억 작업에 쓴 양</h4>
+      <div class="lm-usage-slot">${usageHtml(getMemory(false))}</div>
+      <h4 class="lm-subhead">이번 접속에서 한 일</h4>
       <p class="lm-hint lm-pane-intro">이번 접속 동안 이 채팅에서 코끼리가 한 일이에요. 새로고침하면 비워져요.</p>
       <ul class="lm-log">${body}</ul></div>`;
     applyThemeMode(wrap.firstElementChild);
+    wrap.addEventListener('click', async (event) => {
+        if (!event.target.closest('#lm_usage_reset')) return;
+        const memory = getMemory(false);
+        if (!memory?.usage) return;
+        memory.usage = null;
+        await ctx().saveMetadata();
+        wrap.querySelector('.lm-usage-slot').innerHTML = usageHtml(memory);
+    });
     await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
