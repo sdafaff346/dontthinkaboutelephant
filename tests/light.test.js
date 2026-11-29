@@ -1,0 +1,22 @@
+// 1.9.94: a big memory is sent within the size limit; the light memo call stays small.
+'use strict';
+const assert = require('assert');
+const { load } = require('./harness');
+const h = load();
+const T = h.get('({ getSettings, getMemory, buildMemoryText, estTokens, defaultSettings })');
+const s = T.getSettings();
+assert.strictEqual(T.defaultSettings.memoryBudget, 8000);
+assert.ok(T.defaultSettings.queryTimeoutMs <= 4000 && T.defaultSettings.recallMaxWaitMs <= 3000, 'shorter waits before a reply');
+const m = T.getMemory(true);
+m.cursor = 1000;
+for (let i = 0; i < 60; i++) m.timeline.push({ id: `e${i}`, tier: 'episode', from: i * 10, to: i * 10 + 9, title: `장면 ${i}`, text: `깡과 린이 ${i}번째로 만났다. `.repeat(40), importance: i % 5 + 1, keywords: [] });
+for (let i = 0; i < 300; i++) m.ledger.entries.push({ id: `l${i}`, cat: ['item', 'thread', 'fact'][i % 3], key: `항목${i}`, value: '설명 '.repeat(15), importance: i % 5 + 1, status: 'open' });
+const text = T.buildMemoryText(m);
+const tok = T.estTokens(text);
+assert.ok(tok <= s.memoryBudget * 1.25, `fits: ${tok}`);
+assert.ok(text.includes('장면 59') && text.includes('59번째로 만났다. 깡과'), 'newest episodes kept whole');
+assert.ok(text.includes('장면 0'), 'old episodes still listed');
+assert.strictEqual(m.timeline[0].text.length > 300, true, 'memory itself unchanged');
+m.timeline = m.timeline.slice(-3); m.ledger.entries = m.ledger.entries.slice(0, 10);
+assert.ok(T.buildMemoryText(m).includes('항목0'), 'small memory sent as is');
+console.log('light ok');
