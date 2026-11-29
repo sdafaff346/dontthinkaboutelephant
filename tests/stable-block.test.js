@@ -10,7 +10,7 @@ s.vectorEnabled = false;
 const m = T.getMemory(true);
 m.cursor = 10;
 m.timeline.push({ id: 'e1', tier: 'episode', from: 0, to: 10, title: 'Harbor', text: 'They met at the harbor.', importance: 3, keywords: [] });
-m.ledger.scene = { time: 'evening', place: 'Harbor', present: 'Rin, Me', mood: 'tense' };
+m.ledger.scene = { time: 'evening', place: 'Harbor', present: 'Rin, Me', mood: 'tense', at: 9999 };
 m.ledger.entries.push({ id: 'a', cat: 'item', key: 'Ring', value: 'Rin wears the ring', importance: 4, status: 'open', updatedAt: 5, knownBy: [], due: '' });
 m.cast.push({ name: 'Rin', core: 'calm', speech: 'short, dry', growth: [], quotes: [{ text: 'Fine.' }] });
 
