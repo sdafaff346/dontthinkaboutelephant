@@ -124,7 +124,7 @@ const defaultSettings = Object.freeze({
     changesEnabled: true,
     relLabelKorean: true,
     eventMax: 5000,
-    vectorEnabled: true,
+    vectorEnabled: false,
     embedSource: 'inherit',
     embedModel: '',
     embedApiUrl: '',
@@ -149,13 +149,15 @@ const defaultSettings = Object.freeze({
     uiSettingsOpen: false,
     uiShowAll: false,
     setupDone: false,
+    quickButton: true,
     webFont: false,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
     autoForgetDeleted: true,
     checkContradictions: false,
-    liveStateUpdate: false,
+    liveStateUpdate: true,
+    liveEvery: 4,
     liveStateUndo: true,
     yieldToReply: true,
     stableBlock: true,
@@ -2507,6 +2509,24 @@ function freshnessLine(memory) {
     return `These notes describe the story up to message #${at}. The ${newer} messages after it are newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
 }
 
+// Secrets with a list of who knows them. The memory already says "known only by", but a model
+// that is writing a scene easily lets everyone act on it. Say it plainly next to the scene,
+// and name who is in the scene without knowing.
+function secretsText(memory) {
+    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => normName(x)).filter(Boolean);
+    const list = memory.ledger.entries
+        .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
+        .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
+        .slice(0, 6);
+    if (!list.length) return '';
+    const lines = list.map(e => {
+        const knows = e.knownBy.map(normName);
+        const unaware = present.filter(p => !knows.includes(p));
+        return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
+    });
+    return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it):\n${lines.join('\n')}`;
+}
+
 function buildNowText(memory) {
     const s = getSettings();
     const sc = memory.ledger.scene || {};
@@ -2536,6 +2556,8 @@ function buildNowText(memory) {
     }
     const feelings = stale ? '' : latestFeelings(memory);
     if (feelings) lines.push(`Where feelings stand (show them through behaviour; they keep changing only as the story does): ${feelings}`);
+    const secrets = secretsText(memory);
+    if (secrets) lines.push(secrets);
     const threads = memory.ledger.entries.filter(e => e.cat === 'thread' && e.status !== 'closed').sort((a, b) => b.importance - a.importance).slice(0, 6).map(e => e.key);
     if (threads.length) lines.push(`${stale ? `Open threads as of message #${at} (some may have been settled since; do not restart them)` : 'Open threads'}: ${threads.join('; ')}`);
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
@@ -3301,13 +3323,19 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
 function recallText(results) {
     if (!results.length) return '';
     const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue' };
+    const last = (ctx().chat?.length || 1) - 1;
+    const ago = (to) => {
+        if (!(to >= 0)) return '';
+        const n = last - to;
+        return n >= 40 ? `, about ${Math.round(n / 10) * 10} messages ago` : '';
+    };
     const lines = results.map(({ item }) => {
         const where = rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2);
-        return `- [${label[item.kind]}, ${where}${item.when ? `, in-story ${item.when}` : ''}] ${item.display.replace(/\n+/g, ' / ')}`;
+        return `- [${label[item.kind]}, ${where}${ago(item.to ?? item.from)}${item.when ? `, in-story ${item.when}` : ''}] ${item.display.replace(/\n+/g, ' / ')}`;
     });
     return [
         '<recalled_memories>',
-        'Moments from earlier in this story that may be relevant right now. They already happened; use them for facts and continuity only where they fit, and do not mention this list. Most replies need none of them: do not work them in as reminiscence, flashbacks or comparisons ("like that time years ago") unless the current scene is actually about that moment, and never bring the same past moment up again and again. They are reference notes, not a style guide: write in the current voice of the conversation, and never copy their wording, phrasing or recurring expressions.',
+        'Moments from earlier in this story that may be relevant right now. They already happened, some of them long ago: compare their in-story time with the current one and treat them as that far in the past; use them for facts and continuity only where they fit, and do not mention this list. Most replies need none of them: do not work them in as reminiscence, flashbacks or comparisons ("like that time years ago") unless the current scene is actually about that moment, and never bring the same past moment up again and again. They are reference notes, not a style guide: write in the current voice of the conversation, and never copy their wording, phrasing or recurring expressions.',
         ...lines,
         '</recalled_memories>',
     ].join('\n');
@@ -3781,7 +3809,7 @@ const MODEL_TASKS = {
     compress: { label: '압축', hint: '대화를 에피소드로 요약' },
     tidy: { label: '기억 정리', hint: '줄이기·챕터·지금까지의 이야기·기록부 정리' },
     character: { label: '캐릭터·위키·핵심 사실', hint: '캐해 정리, 말투 모으기, 위키, 핵심 사실 고르기' },
-    check: { label: '답변 점검', hint: '모순·캐해 검사, 실시간 갱신, 요약 검수' },
+    check: { label: '답변 점검', hint: '모순·캐해 검사, 자동 메모, 요약 검수' },
     recall: { label: '회상·질문', hint: '돌려 말해도 찾기, 기억장 질문' },
     helper: { label: '번역·도우미', hint: '한국어로 보기, 언어 맞추기, 상투 표현 골라 주기' },
 };
@@ -4692,12 +4720,12 @@ function reportError(title, err) {
 // There are about a hundred settings. Most people only need to answer four questions; the
 // helper turns the answers into settings and leaves everything else at its default.
 const COST_LEVELS = {
-    save: { label: '아끼기', hint: '요약만 해요. 검수·점검·검색어 늘리기는 꺼요. 무료 키나 한도가 빠듯할 때',
-        set: { detail: 'standard', verifySummaries: 'off', liveStateUpdate: false, checkContradictions: false, queryExpansion: false } },
-    normal: { label: '기본 (추천)', hint: '자세한 요약, 나머지는 필요할 때 직접 켜요. 대부분 이거면 돼요',
-        set: { detail: 'detailed', verifySummaries: 'off', liveStateUpdate: false, checkContradictions: false, queryExpansion: false } },
+    save: { label: '아끼기', hint: '요약만 해요. 자동 메모·검수·점검·검색어 늘리기는 꺼요. 무료 키나 한도가 빠듯할 때',
+        set: { detail: 'standard', verifySummaries: 'off', liveStateUpdate: false, liveEvery: 4, checkContradictions: false, queryExpansion: false } },
+    normal: { label: '기본 (추천)', hint: '자세한 요약, 답변 4개마다 가벼운 자동 메모(장면·인물·끝난 일). 대부분 이거면 돼요',
+        set: { detail: 'detailed', verifySummaries: 'off', liveStateUpdate: true, liveEvery: 4, checkContradictions: false, queryExpansion: false } },
     careful: { label: '꼼꼼하게', hint: '요약을 원본과 한 번 더 대조하고, 답변 모순 점검·장면 상태 갱신·검색어 늘리기까지 켜요. API를 2~3배 써요',
-        set: { detail: 'detailed', verifySummaries: 'flag', liveStateUpdate: true, checkContradictions: true, queryExpansion: true } },
+        set: { detail: 'detailed', verifySummaries: 'flag', liveStateUpdate: true, liveEvery: 2, checkContradictions: true, queryExpansion: true } },
 };
 
 const CHAT_TYPES = {
@@ -4765,7 +4793,7 @@ const RECOMMENDED_KEEP = new Set(['enabled', 'profileId', 'fallbackProfileId', '
     'prompts', 'promptStyle', 'userStyles', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill', 'extraRules',
     'bannedWords', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase', 'loreBooks',
     'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'statusPattern',
-    'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont']);
+    'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'quickButton']);
 
 function recommendedChanges(s = getSettings()) {
     return Object.keys(defaultSettings).filter(k => !RECOMMENDED_KEEP.has(k) && JSON.stringify(s[k]) !== JSON.stringify(defaultSettings[k]));
@@ -4776,7 +4804,7 @@ async function applyRecommended({ ask = true } = {}) {
     const changed = recommendedChanges(s);
     if (ask) {
         const ok = await lmConfirm('추천 설정으로', `<p>요약·회상·압축처럼 확장이 움직이는 방식을 추천값으로 맞춰요. ${changed.length ? `지금과 다른 설정 <b>${changed.length}개</b>가 바뀌어요.` : '이미 추천 설정이에요.'}</p>
-<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 답변 점검은 꺼요.</p>
+<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 장면 메모는 답변 ${defaultSettings.liveEvery}개마다 가볍게 적어요. 답변 점검은 꺼요.</p>
 <p class="lm-hint">요약 모델, 요약 언어, 프롬프트, 금지어, 설정 묶음, 로어북, 임베딩 설정은 그대로예요. 기억 내용은 건드리지 않아요.</p>`);
         if (!ok) return false;
     }
@@ -5803,7 +5831,7 @@ function undoRemovedLiveTurns() {
         }
     }
     for (const t of gone) t.reverted = true;
-    if (redone) logActivity('check', `다시 보이는 답변의 실시간 갱신 ${redone}건을 다시 적용했어요`);
+    if (redone) logActivity('check', `다시 보이는 답변의 자동 메모 ${redone}건을 다시 적용했어요`);
     if (restored || redone) {
         ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : persistChat();
         refreshInjection();
@@ -6510,7 +6538,18 @@ const CHECK_EDIT = 1004;
 // reload never leaves a warning hidden. msg -> { mes, state: 'editing' | 'rechecking' }
 const heldChecks = new WeakMap();
 
-function afterTurnSystemPrompt(doCheck, doState, doVoice = false, medium = 'inperson') {
+// Story replies after message `index`, up to and including `upTo`.
+function repliesSince(index, upTo = ctx().chat.length - 1) {
+    const chat = ctx().chat || [];
+    let n = 0;
+    for (let i = Math.max(0, index + 1); i <= upTo && i < chat.length; i++) {
+        const m = chat[i];
+        if (m && !m.is_user && !m.is_system && !isQrMessage(m)) n++;
+    }
+    return n;
+}
+
+function afterTurnSystemPrompt(doCheck, doState, doVoice = false, medium = 'inperson', since = -1) {
     const parts = ['You review one new reply of an ongoing interactive story against its established memory.', ''];
     parts.push('Reply with only these blocks:');
     if (doCheck) {
@@ -6531,9 +6570,10 @@ ${getPrompt('voiceCheck')}` : ''}`);
     if (doState) {
         parts.push(`
 <ledger>
-[JSON array of updates caused by the new reply; [] if nothing changed]
+[JSON array of updates; [] if nothing changed]
 </ledger>
-Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item","key":"...","value":"<complete updated fact>","importance":1-5}, {"op":"close","cat":"thread","key":"..."}. Reuse existing keys exactly. Keep it minimal. ${languageRule()}`);
+Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again.
+Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"close","cat":"thread","key":"..."}. Reuse existing keys exactly. Keep it minimal. ${languageRule()}`);
     }
     return parts.join('\n');
 }
@@ -6542,7 +6582,12 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     const s = getSettings();
     // A recheck after the user edited a flagged reply only checks; it does not update the fact sheet again.
     const doCheck = recheck || s.checkContradictions;
-    const doState = !recheck && s.liveStateUpdate;
+    // The scene notes only need to keep up with the story, not follow every reply: update them
+    // once every few replies (one call for several), and sooner when a check runs anyway.
+    const memNow = getMemory(false);
+    const every = Math.max(1, Number(s.liveEvery) || 1);
+    const sinceState = memNow ? repliesSince(stateAt(memNow), messageId) : 0;
+    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && (every <= 1 || doCheck || sinceState >= every);
     // A request that never came back used to leave the check "running" forever, so no later
     // reply was ever checked. Give up on it after the timeout.
     if (turnBusy && Date.now() - turnStartedAt > TURN_TIMEOUT_MS + 10000) turnBusy = false;
@@ -6626,7 +6671,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
             `<new_reply>\n${replyLine}\n</new_reply>`,
         ].filter(Boolean).join('\n\n');
-        const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame)), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
+        const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame), doState ? stateAt(memory) : -1), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
         if (!stillSameChat(chatId) || ctx().chat[messageId] !== msg) return;
         if (doCheck) {
             let issues = (parseJsonLenient(extractTag(out, 'issues') || '') || [])
@@ -6693,7 +6738,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             const ops = (parseJsonLenient(extractTag(out, 'ledger') || '') || []).filter(op => {
                 const kind = String(op?.op || '').toLowerCase();
                 if (kind === 'scene') return true;
-                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item'].includes(String(op.cat || '').toLowerCase());
+                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(String(op.cat || '').toLowerCase());
             });
             const before = ledgerSnapshot(memory, ops);
             if (applyLedgerOps(memory, ops, messageId)) {
@@ -7449,7 +7494,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.92';
+const EXT_VERSION = '1.9.93';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9270,7 +9315,7 @@ function settingsHtml() {
 
       <div class="lm-setup-banner" id="lm_setup_banner"${s.setupDone ? ' hidden' : ''}>
         <span class="lm-setup-ic">${icon('sparkle')}</span>
-        <div class="lm-setup-text"><b>설정은 안 건드려도 돼요</b><span>'추천 설정으로 시작'을 누르면 바로 쓸 수 있게 맞춰요. 자동 압축은 꺼 두고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 아래 <b>압축</b> 버튼을 누를 때만 해요.</span></div>
+        <div class="lm-setup-text"><b>설정은 안 건드려도 돼요</b><span>'추천 설정으로 시작'을 누르면 바로 쓸 수 있게 맞춰요. 자동 압축은 꺼 두고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 <b>압축</b> 버튼을 누를 때만 하고, 장면 메모만 답변 ${defaultSettings.liveEvery}개마다 가볍게 적어요.</span></div>
         <div class="lm-setup-btns">
           <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_setup_recommended">추천 설정으로 시작</button>
           <button type="button" class="menu_button lm-btn" id="lm_setup_open">직접 고르기</button>
@@ -9373,6 +9418,7 @@ function settingsHtml() {
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
+            ${checkRow('quickButton', '입력칸 옆 코끼리 버튼', '채팅 입력칸 왼쪽에 작은 코끼리 버튼을 둬요. 누르면 압축·기억장·묻기·말로 고치기를 바로 열어요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -9388,10 +9434,11 @@ function settingsHtml() {
           ${checkRow('checkCharacter', '캐해 검사', '모순 검사를 할 때 말투·호칭·성격이 캐해와 어긋나는지도 같이 봐요 (추가 호출 없음)')}
           ${checkRow('checkDoubleCheck', '모순 한 번 더 확인', '모순을 찾았을 때만, 최근 대화로 바뀐 내용인지 한 번 더 따져서 잘못된 경고를 걸러요 (그때만 1번 더 호출)')}
           ${numberRow('checkContextTokens', '검사에 보여줄 최근 대화', 2000, 200000, '아직 요약하지 않은 최근 원본을 이 토큰만큼 검사 모델에게 보여줘요. 최근 원본 유지 개수만큼 다 들어가야 정확해요')}
-          ${group('실시간 갱신', '답변마다 기록부를 최신으로')}
-          ${checkRow('liveStateUpdate', '현재 상태 실시간 갱신', '시간·장소·함께 있는 인물·약속을 답변마다 기록부에 반영해요')}
-          ${checkRow('liveStateUndo', '답변을 지우면 그 갱신도 되돌리기', '실시간 갱신한 답변을 지우거나 다른 답변으로 넘기면, 그 답변 때문에 바뀐 기록부를 원래대로 돌려요')}
-          <p class="lm-hint lm-note">모순 검사와 실시간 갱신은 둘 다 켜도 답변마다 요약 모델을 1번만 불러요. 모순을 찾았고 '한 번 더 확인'이 켜져 있을 때만 1번 더 불러요. 요약 모델 프로필을 따로 지정하면 대화와 겹치지 않아요.</p>
+          ${group('가벼운 자동 메모', '답변 몇 개마다 기록부를 최신으로')}
+          ${checkRow('liveStateUpdate', '가벼운 자동 메모', '압축과 별개로, 답변 몇 개마다 지금 장소·함께 있는 인물·끝난 일·새로 알게 된 비밀만 짧게 기록부에 적어요. 그래야 AI가 옛 장면으로 돌아가지 않아요. 한 번에 모델을 1번 불러요')}
+          ${numberRow('liveEvery', '자동 메모 간격 (답변 수)', 1, 50, '추천 4. 1이면 답변마다. 클수록 싸지만 기록이 늦어요')}
+          ${checkRow('liveStateUndo', '답변을 지우면 그 갱신도 되돌리기', '자동 메모를 적은 답변을 지우거나 다른 답변으로 넘기면, 그 답변 때문에 바뀐 기록부를 원래대로 돌려요')}
+          <p class="lm-hint lm-note">모순 검사와 자동 메모는 둘 다 켜도 한 번에 요약 모델을 1번만 불러요. 모순을 찾았고 '한 번 더 확인'이 켜져 있을 때만 1번 더 불러요. 요약 모델 프로필을 따로 지정하면 대화와 겹치지 않아요.</p>
           ${group('답변 속도', '답변이 늦게 올 때')}
           ${checkRow('yieldToReply', '답변 생성 중엔 양보하기', '새 답변을 생성하기 시작하면 아직 돌고 있는 답변 점검과 자동 압축을 멈춰요. API나 프록시가 요청을 한 번에 하나씩만 받으면, 코끼리 작업이 끝날 때까지 답변이 기다리는 걸 막아요. 멈춘 자동 압축은 답변이 온 뒤 다시 해요')}
           ${group('메시지를 지울 때')}
@@ -9418,7 +9465,7 @@ function settingsHtml() {
           ${checkRow('bannedInChat', '최근 대화에서도 빼고 보내기', 'AI에게 보내는 최근 대화에서도 금지어를 빼요. 저장된 채팅은 그대로예요. 이게 없으면 AI가 자기 최근 답변을 보고 같은 말을 또 써요')}
           ${checkRow('bannedTellModel', 'AI에게 금지어 목록 알려주기', '목록을 "쓰지 마"라고 직접 알려줘요. 모델에 따라 오히려 그 단어를 떠올리게 할 수 있어서 기본은 꺼 둬요')}
           ${group('검색 방식', '키워드 검색은 늘 켜져 있어요')}
-          ${checkRow('vectorEnabled', '의미 검색', '같은 뜻을 다른 말로 쓴 장면도 찾아요. 임베딩 설정이 필요해요. 아래 Google 버튼으로 쉽게 켤 수 있어요. 끄면 같은 단어로만 찾아요')}
+          ${checkRow('vectorEnabled', '의미 검색 (선택)', '꺼 둬도 회상은 같은 단어로 찾아서 잘 돼요. 켜면 같은 뜻을 다른 말로 쓴 장면까지 찾지만 임베딩 설정이 필요해요. 아래 Google 버튼으로 쉽게 켤 수 있어요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_google_recall">${icon('search')}<span>Google 키로 의미 검색 켜기</span></button><span class="lm-hint">Gemini를 Google AI Studio로 쓰면 그 키로 바로 켜져요. 다른 말로 표현된 장면도 찾아요</span></div>
           ${checkRow('autoIndex', '자동 색인', '압축하거나 기억이 바뀔 때마다 알아서 색인을 맞춰요. 끄면 "전체 색인" 버튼을 누를 때만 색인해요 (이미 만든 색인으로 검색은 계속돼요)')}
           ${checkRow('indexAllMessages', '숨긴 메시지까지 전부 색인', '요약 여부와 상관없이, 숨김 처리된 메시지까지 모든 원본 대사를 검색 대상에 넣어요 (최근 원본은 빼고)')}
@@ -9491,7 +9538,7 @@ function settingsHtml() {
           ${selectRow('injectPreset', '주입 프리셋', selectOptions(Object.fromEntries(Object.entries(INJECT_PRESETS).map(([k, v]) => [k, v.label])), s.injectPreset), s.injectPreset, '')}
           <div class="lm-preset-row"><span class="lm-hint" id="lm_preset_desc">${esc(INJECT_PRESETS[s.injectPreset]?.desc || '')}</span><button type="button" class="lm-chipbtn" id="lm_apply_preset">${icon('check')}<span>적용</span></button></div>
           ${checkRow('anchorEnabled', '현재 상태 리마인더', '최근 대화 근처에 짧게 넣어 긴 채팅에서도 흐름과 말투를 놓치지 않게 해요')}
-          ${checkRow('stableBlock', '기억 블록 고정 (캐시 아끼기)', '답변마다 바뀌는 장면·실시간 갱신은 리마인더로 보내고, 큰 기억 블록은 요약이 바뀔 때만 바꿔요. 프롬프트 캐싱이 잘 맞아서 빠르고 싸져요. 리마인더가 꺼져 있으면 쓰지 않아요')}
+          ${checkRow('stableBlock', '기억 블록 고정 (캐시 아끼기)', '답변마다 바뀌는 장면·자동 메모는 리마인더로 보내고, 큰 기억 블록은 요약이 바뀔 때만 바꿔요. 프롬프트 캐싱이 잘 맞아서 빠르고 싸져요. 리마인더가 꺼져 있으면 쓰지 않아요')}
           ${numberRow('voiceQuotes', '대사 샘플 (장면 속 인물당)', 0, 10, '캐릭터의 실제 대사를 몇 줄 보여줄지. 0이면 넣지 않아요')}
           ${advanced(`
             ${selectRow('injectPosition', '기억 넣을 위치', selectOptions({ in_prompt: '캐릭터 설정 뒤', before_prompt: '프롬프트 맨 앞', in_chat: '채팅 안 (깊이 지정)' }, s.injectPosition), s.injectPosition, '대부분 캐릭터 설정 뒤가 가장 안정적이에요')}
@@ -9558,7 +9605,7 @@ function settingsHtml() {
 // Kept short on purpose: people who find the settings a burden should see one screen of plain
 // choices. The rest is one click away and the search box finds everything.
 const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
-    'autoCompress', 'autoCompressAt', 'recallEnabled', 'vectorEnabled', 'bannedWords']);
+    'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords']);
 const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
@@ -9974,6 +10021,7 @@ function bindSettings(root) {
             if (key === 'language') suggestAlignLanguage();
             if (key === 'perTaskModels') syncTaskModels(root);
             if (key === 'webFont') loadFont();
+            if (key === 'quickButton' || key === 'enabled') addQuickButton();
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
@@ -10407,7 +10455,7 @@ function renderLive() {
         if (st.stale && st.newer > (Number(s.keepRecent) || 0) + 20) rows.push(liveRow('idle', '현재 상태', `기억은 #${st.at}까지 · 그 뒤 ${st.newer}개는 최근 대화를 따라가요<span class="lm-live-sub">AI가 옛 장면으로 돌아가지 않게 리마인더에서 장면·감정은 빼고 보내요. 압축하면 다시 들어가요</span>`));
     }
 
-    const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && '상태 갱신'].filter(Boolean);
+    const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && `자동 메모(${Math.max(1, Number(s.liveEvery) || 1)}답변마다)`].filter(Boolean);
     if (!checks.length) rows.push(liveRow('off', '답변 점검', '꺼짐'));
     else {
         const ck = activity.last.check;
@@ -10573,6 +10621,7 @@ async function openPeek() {
 let remindedFor = null;
 
 function updateStatus() {
+    try { updateQuickDot(); } catch { /* cosmetic only */ }
     const el = document.getElementById('lm_status');
     if (!el) return;
     if (!hasChat()) {
@@ -11385,6 +11434,10 @@ function managerHtml(memory) {
           ${tool('lm_handoff_save', 'handoff', '새 채팅으로 이어가기', '', '이 기억을 저장해 두고, 같은 캐릭터로 새 채팅을 열 때 이어받아요')}
           ${tool('lm_handoff_load', 'receive', '이전 채팅 기억 이어받기', '', '저장해 둔 이전 채팅의 기억을 이 채팅으로 가져와요')}
           ${tool('lm_merge', 'merge', '다른 채팅 기억 합치기', '', '다른 채팅이나 파일의 기억을 지금 기억에 더해요')}
+          ${tool('lm_import_old', 'import', '예전 요약 가져오기', '', '다른 확장이나 손으로 적어 둔 줄거리 요약을 "지금까지의 이야기"로 넣고 그 뒤부터 이어 요약해요')}
+          ${tool('lm_bible', 'download', '스토리 바이블 (.md)', '', '인물·설정·줄거리·타임라인·기록부를 사람이 읽는 문서 하나로 받아요. API를 쓰지 않아요')}
+          <hr>
+          ${tool('lm_fix_words', 'userpen', '말로 기억 고치기', '', '"지금은 3월이야"처럼 말로 적으면 고칠 곳을 먼저 보여주고, 확인하면 고쳐요')}
           ${tool('lm_cut', 'scissors', '이 지점 이후 기억 지우기', '', '정한 메시지까지의 기억만 남기고 그 뒤를 요약한 기억을 지워요. 분기한 채팅에 원래 채팅의 뒷이야기가 따라왔을 때')}
           ${tool('lm_align_lang', 'sparkle', '기억을 요약 언어로 맞추기', '', '요약 언어와 다른 말로 적힌 기억을 요약 언어로 옮겨요. 다시 요약하지 않아도 돼요')}
           <hr>
@@ -12157,7 +12210,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -12210,6 +12263,19 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
                 break;
             case 'lm_memtest':
                 await saveThen(() => openMemTest());
+                break;
+            case 'lm_import_old':
+                await saveThen(async () => {
+                    if (await importOldSummary()) openManager({ tab: 'timeline' });
+                });
+                break;
+            case 'lm_bible':
+                downloadStoryBible(collectManager(root, memory));
+                break;
+            case 'lm_fix_words':
+                await saveThen(async () => {
+                    if (await fixMemoryByWords()) openManager();
+                });
                 break;
             case 'lm_merge':
                 await saveThen(async () => {
@@ -14312,6 +14378,9 @@ function registerCommands() {
         callback: async (_args, value) => (await fn(String(value ?? '').trim())) ?? '',
         helpString: `<div>코끼리를 생각하지마: ${help}</div>`,
     }));
+    simple('lm-fix', '말로 기억을 고칩니다. 예: <code>/lm-fix 지금은 3월이야</code>. 고칠 곳을 먼저 보여주고 확인하면 고쳐요.', async (v) => { await fixMemoryByWords(v); return ''; });
+    simple('lm-bible', '인물·설정·줄거리·타임라인·기록부를 스토리 바이블(.md)로 내려받습니다.', () => { downloadStoryBible(); return ''; });
+    simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
     simple('lm-relations', '기록부의 관계 항목으로 인물 관계도를 그립니다.', () => { openRelationMap(); return ''; });
@@ -14525,6 +14594,324 @@ function setAutoIndex(on) {
     if (s.autoIndex && hasChat()) syncAfter();
 }
 
+// ---------------------------------------------------------------- fix the memory in words
+// "지금 11월인데 3월로 바꿔줘", "린은 아직 깡을 안 믿어": the model turns a request into a
+// small list of edits, the user sees them first, and nothing changes without a confirm.
+const FIX_KINDS = ['scene', 'set', 'close', 'delete', 'episode', 'saga', 'cast'];
+
+function fixMemoryContext(memory) {
+    const ids = new Map();
+    const tl = memory.timeline.map((n, i) => {
+        const id = `E${i + 1}`;
+        ids.set(id, n);
+        return `[${id}] ${n.title}${n.when ? ` (in-story: ${n.when})` : ''} · ${rangeLabel(n.from, n.to)}\n${n.text}`;
+    });
+    const cast = (memory.cast || []).map(m => `- ${m.name}: ${(m.core || '').slice(0, 400)}${m.speech ? ` | speech: ${m.speech.slice(0, 200)}` : ''}`).join('\n');
+    const text = [
+        memory.saga?.text && `<story_so_far>\n${memory.saga.text}\n</story_so_far>`,
+        tl.length && `<timeline>\n${tl.join('\n\n')}\n</timeline>`,
+        `<ledger>\n${ledgerText(memory.ledger) || '(empty)'}\n</ledger>`,
+        cast && `<cast>\n${cast}\n</cast>`,
+    ].filter(Boolean).join('\n\n');
+    return { text, ids };
+}
+
+function fixSystemPrompt() {
+    return `You correct a story's memory notes on the user's request. Change only what the request asks for, and nothing else.
+Reply with:
+<changes>
+[JSON array]
+</changes>
+<note>one short sentence to the user, in Korean: what you changed, or why nothing was changed</note>
+
+Operations:
+{"op":"scene","time":"...","place":"...","present":"...","mood":"..."} (only the fields that change)
+{"op":"set","cat":"character|relation|thread|item|fact|note","key":"<existing key, or a new one>","value":"<complete corrected fact>","knownBy":["names, for secrets"]}
+{"op":"close","cat":"thread","key":"..."}
+{"op":"delete","cat":"...","key":"..."}
+{"op":"episode","id":"E3","title":"...","when":"...","text":"<the full corrected note>"} (only the fields that change; keep everything the request does not touch)
+{"op":"saga","find":"<exact text from story_so_far>","replace":"<corrected text>"}
+{"op":"cast","name":"...","core":"<full corrected description>","speech":"..."}
+
+Rules:
+- Use keys, ids and names exactly as they appear in the memory.
+- When text is replaced, keep the language and style of the existing notes and every detail the request does not mention.
+- If the request is unclear, asks about something not in the memory, or would need a guess, return [] and say so in <note>.`;
+}
+
+function describeFix(op, memory, ids) {
+    const cut = (t, n = 80) => { t = String(t ?? ''); return t.length > n ? `${t.slice(0, n)}…` : t; };
+    switch (op.op) {
+        case 'scene': {
+            const sc = memory.ledger.scene || {};
+            const names = { time: '시간', place: '장소', present: '함께 있는 인물', mood: '분위기' };
+            return Object.keys(names).filter(k => typeof op[k] === 'string' && op[k].trim()).map(k => `장면 · ${names[k]}: ${cut(sc[k] || '(없음)')} → ${cut(op[k])}`).join('<br>');
+        }
+        case 'set': {
+            const old = memory.ledger.entries.find(e => e.cat === ledgerCat(op.cat) && e.key === op.key);
+            return `기록부 · ${esc(op.key)}: ${old ? `${esc(cut(old.value))} → ` : '(새 항목) '}${esc(cut(op.value))}${op.knownBy?.length ? ` · 아는 사람: ${esc(op.knownBy.join(', '))}` : ''}`;
+        }
+        case 'close': return `기록부 · ${esc(op.key)}: 해결됨으로 표시`;
+        case 'delete': return `기록부 · ${esc(op.key)}: 지우기`;
+        case 'episode': {
+            const n = ids.get(op.id);
+            if (!n) return '';
+            const parts = [];
+            if (op.title) parts.push(`제목 ${esc(cut(n.title, 40))} → ${esc(cut(op.title, 40))}`);
+            if (op.when) parts.push(`작중 시간 ${esc(n.when || '(없음)')} → ${esc(op.when)}`);
+            if (op.text) parts.push(`내용 → ${esc(cut(op.text, 120))}`);
+            return parts.length ? `타임라인 ${esc(op.id)} '${esc(cut(n.title, 30))}' · ${parts.join(' · ')}` : '';
+        }
+        case 'saga':
+            return memory.saga?.text?.includes(op.find || '\u0000') ? `지금까지의 이야기 · "${esc(cut(op.find, 60))}" → "${esc(cut(op.replace, 60))}"` : '';
+        case 'cast': {
+            const m = (memory.cast || []).find(c => normName(c.name) === normName(op.name));
+            if (!m) return '';
+            return `캐릭터 · ${esc(m.name)}: ${op.core ? `설명 → ${esc(cut(op.core, 100))}` : ''}${op.speech ? ` 말투 → ${esc(cut(op.speech, 60))}` : ''}`;
+        }
+        default: return '';
+    }
+}
+
+function applyFix(memory, ops, ids) {
+    let n = 0;
+    const ledgerOps = ops.filter(o => ['scene', 'set', 'close', 'delete'].includes(o.op));
+    if (ledgerOps.length) n += applyLedgerOps(memory, ledgerOps, Math.max(memory.cursor, 0)) || 0;
+    for (const op of ops) {
+        if (op.op === 'episode') {
+            const node = ids.get(op.id);
+            if (!node) continue;
+            if (op.title) node.title = String(op.title).slice(0, 200);
+            if (op.when) node.when = String(op.when).slice(0, 120);
+            if (op.text && String(op.text).trim().length > 10) node.text = String(op.text).trim();
+            n++;
+        } else if (op.op === 'saga' && op.find && memory.saga?.text?.includes(op.find)) {
+            memory.saga.text = memory.saga.text.replace(op.find, String(op.replace ?? ''));
+            n++;
+        } else if (op.op === 'cast') {
+            const m = (memory.cast || []).find(c => normName(c.name) === normName(op.name));
+            if (!m) continue;
+            if (op.core) { m.core = String(op.core).trim(); m.lockCore = true; }
+            if (op.speech) m.speech = String(op.speech).trim();
+            n++;
+        }
+    }
+    return n;
+}
+
+async function fixMemoryByWords(request) {
+    request = String(request || '').trim();
+    if (!hasChat()) { toastr.info('채팅을 먼저 열어 주세요.'); return false; }
+    const memory = getMemory(false);
+    if (!memory || (memory.cursor < 0 && !memory.ledger.entries.length)) { toastr.info('아직 고칠 기억이 없어요. 먼저 압축해 주세요.'); return false; }
+    if (!request) {
+        request = String(await lmInput('말로 기억 고치기', '<p>무엇을 어떻게 고칠지 말로 적어 주세요.</p><p class="lm-hint">예: 지금은 11월이 아니라 3월이야 · 린은 아직 깡을 믿지 않아 · 반지는 깡이 아니라 미루가 갖고 있어</p>', '', { rows: 3 }) || '').trim();
+        if (!request) return;
+    }
+    if (busy) { toastr.info('다른 작업이 끝난 뒤에 다시 해 주세요.'); return false; }
+    const { text, ids } = fixMemoryContext(memory);
+    let out;
+    const toast = toastr.info('고칠 곳을 찾는 중…', APP_NAME, { timeOut: 0, extendedTimeOut: 0 });
+    try {
+        out = await callModel(fixSystemPrompt(), `${text}\n\n<request>\n${request}\n</request>`, { task: 'tidy', retries: 1 });
+    } catch (err) {
+        toastr.clear(toast);
+        { toastr.error(esc(err.message || String(err)), '기억 고치기 실패'); return false; }
+    }
+    toastr.clear(toast);
+    const note = cleanOutput(extractTag(out, 'note') || '').trim();
+    const ops = (parseJsonLenient(extractTag(out, 'changes') || '') || [])
+        .filter(o => o && typeof o === 'object')
+        .map(o => ({ ...o, op: String(o.op || '').toLowerCase() === 'scene' ? 'scene' : (FIX_KINDS.includes(String(o.op || '').toLowerCase()) ? String(o.op).toLowerCase() : ledgerOpKind(o.op)) }))
+        .filter(o => FIX_KINDS.includes(o.op));
+    const lines = ops.map(o => describeFix(o, memory, ids)).filter(Boolean);
+    if (!lines.length) {
+        toastr.info(esc(note || '바꿀 곳을 찾지 못했어요. 이름이나 장면을 더 분명하게 적어 보세요.'), '기억 고치기', { timeOut: 10000 });
+        return false;
+    }
+    const ok = await lmConfirm('이렇게 고칠까요?', `${note ? `<p>${esc(note)}</p>` : ''}<div class="lm-fix-list">${lines.map(l => `<div>${l}</div>`).join('')}</div><p class="lm-hint">적용한 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`, { okButton: '고치기', cancelButton: '그만두기' });
+    if (!ok) return false;
+    const fresh = getMemory(false);
+    if (fresh !== memory) { toastr.warning('그 사이 채팅이 바뀌어서 고치지 않았어요.'); return false; }
+    pushHistory(memory, '말로 기억 고치기');
+    const n = applyFix(memory, ops, ids);
+    await persistChat();
+    refreshInjection();
+    updateStatus();
+    logActivity('edit', `말로 고치기: ${request.slice(0, 60)} · ${n}곳`);
+    toastr.success(`${n}곳을 고쳤어요.`, '기억 고치기');
+    return true;
+}
+
+// ---------------------------------------------------------------- bring in an old summary
+// For people coming from another memory extension or a summary kept by hand: paste it, say
+// which message it covers up to, and the memory carries on from there.
+async function importOldSummary({ text = null, upTo = null } = {}) {
+    if (!hasChat()) { toastr.info('채팅을 먼저 열어 주세요.'); return false; }
+    const memory = getMemory(true);
+    if (memory.cursor >= 0 || memory.timeline.length || memory.saga?.text) {
+        { toastr.warning('이 채팅에는 이미 기억이 있어요. 예전 요약 가져오기는 아직 요약하지 않은 채팅에서만 쓸 수 있어요. 기억장 → 더보기 → 초기화로 비운 뒤에 다시 해 주세요.', '예전 요약 가져오기', { timeOut: 12000 }); return false; }
+    }
+    const last = ctx().chat.length - 1;
+    if (text === null) {
+        text = await lmInput('예전 요약 가져오기', '<p>다른 확장이나 로어북·메모장에 적어 둔 줄거리 요약을 붙여넣어 주세요. "지금까지의 이야기"로 들어가고, 그 다음부터 코끼리가 이어서 요약해요.</p>', '', { rows: 10, wide: true });
+        if (!text || !String(text).trim()) return false;
+    }
+    if (upTo === null) {
+        const v = await lmInput('어디까지의 요약인가요?', `<p>이 요약이 몇 번 메시지까지의 이야기인지 적어 주세요. (0~${last})</p><p class="lm-hint">그 메시지까지는 다시 요약하지 않아요. 잘 모르겠으면 조금 앞 번호를 적는 게 안전해요.</p>`, String(Math.max(0, last - getSettings().keepRecent)));
+        if (v === null || v === false || v === '') return false;
+        upTo = clampInt(v, 0, last, -1);
+        if (upTo < 0) { toastr.warning('번호를 다시 확인해 주세요.'); return false; }
+    }
+    pushHistory(memory, '예전 요약 가져오기');
+    memory.saga = { text: String(text).trim(), coversTo: upTo };
+    memory.cursor = upTo;
+    tagMessages(rangeIndices(0, upTo), SAGA_OWNER);
+    if (getSettings().hideSummarized) {
+        const toHide = rangeIndices(0, upTo).filter(i => ctx().chat[i] && !ctx().chat[i].is_system);
+        setHidden(toHide, true);
+        for (const i of toHide) {
+            memory.hiddenRanges = addRange(memory.hiddenRanges, i, i);
+            ctx().chat[i].extra.lm_hidden = true;
+        }
+    }
+    await persistChat();
+    refreshInjection();
+    updateStatus();
+    logActivity('compress', `예전 요약을 #0~#${upTo}의 "지금까지의 이야기"로 가져왔어요`);
+    toastr.success(`#0~#${upTo}의 지금까지의 이야기로 넣었어요. #${upTo + 1}부터 이어서 요약해요.`, '예전 요약 가져오기', { timeOut: 10000 });
+    return true;
+}
+
+// ---------------------------------------------------------------- story bible
+// Everything in one document people can read, share or paste elsewhere. No model call.
+function storyBibleMarkdown(memory) {
+    const c = ctx();
+    const out = [`# ${c.name2 || 'Story'} · 스토리 바이블`, '', `_${new Date().toLocaleString()} · #0~#${Math.max(memory.cursor, 0)}까지의 기억_`, ''];
+    const ft = frameText(memory.frame);
+    if (ft) out.push('## 작품 설정', '', ft, '');
+    if (memory.cast?.length) {
+        out.push('## 인물', '');
+        for (const m of memory.cast) {
+            out.push(`### ${m.name}${m.aliases?.length ? ` (${m.aliases.join(', ')})` : ''}`, '');
+            if (m.core) out.push(m.core, '');
+            if (m.speech) out.push(`- 말투: ${m.speech}`);
+            for (const q of (m.quotes || []).slice(0, 3)) out.push(`- ❝${typeof q === 'string' ? q : q.text}❞`);
+            out.push('');
+        }
+    }
+    const facts = memory.canon?.facts || [];
+    if (facts.length) out.push('## 핵심 사실', '', ...facts.map(f => `- ${typeof f === 'string' ? f : f.text}`), '');
+    if (memory.saga?.text) out.push('## 지금까지의 이야기', '', memory.saga.text, '');
+    if (memory.timeline.length) {
+        out.push('## 타임라인', '');
+        for (const n of memory.timeline) {
+            out.push(`### ${n.title}`, '', `_${rangeLabel(n.from, n.to)}${n.when ? ` · 작중 ${n.when}` : ''}_`, '', n.text, '');
+        }
+    }
+    const cats = { relation: '관계', character: '인물 상태', thread: '열린 일·약속', fact: '설정·비밀', item: '물건', note: '꼭 기억할 메모', divergence: '원작과 다른 점' };
+    const sc = memory.ledger.scene || {};
+    const scene = [sc.time, sc.place, sc.present && `함께: ${sc.present}`, sc.mood].filter(Boolean).join(' · ');
+    if (scene) out.push('## 마지막 장면', '', scene, '');
+    for (const [cat, label] of Object.entries(cats)) {
+        const list = memory.ledger.entries.filter(e => e.cat === cat && e.status !== 'closed');
+        if (!list.length) continue;
+        out.push(`## ${label}`, '', ...list.map(e => `- **${e.key}**${e.label ? ` [${e.label}]` : ''}: ${e.value}${e.knownBy?.length ? ` _(아는 사람: ${e.knownBy.join(', ')})_` : ''}`), '');
+    }
+    const hooks = (memory.hooks || []).filter(h => h.status === 'open');
+    if (hooks.length) out.push('## 아직 풀리지 않은 복선', '', ...hooks.map(h => `- ${h.text}`), '');
+    if (memory.shifts?.length) out.push('## 관계·감정 변화', '', ...memory.shifts.slice(-40).map(x => `- ${x.who}${x.toward ? ` → ${x.toward}` : ''}: ${x.before ? `${x.before} → ` : ''}${x.after}${x.why ? ` (${x.why})` : ''}`), '');
+    return out.join('\n');
+}
+
+function downloadStoryBible(memory = getMemory(false)) {
+    if (!memory || (memory.cursor < 0 && !memory.ledger.entries.length)) { toastr.info('아직 기억이 없어요.'); return false; }
+    downloadFile(`elephant-bible-${fileSafe(ctx().getCurrentChatId())}.md`, storyBibleMarkdown(memory), 'text/markdown');
+}
+
+// ---------------------------------------------------------------- button by the chat input
+// The extension panel is far away on a phone. A small button next to the input opens the
+// things people use while chatting.
+function quickMenuItems() {
+    const memory = hasChat() ? getMemory(false) : null;
+    const pending = memory ? unsummarizedRange().count : null;
+    return [
+        ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
+        ['manager', 'book', '기억장', () => openManager()],
+        ['ask', 'ask', '기억에 묻기', () => openAsk()],
+        ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
+        ['memtest', 'target', '기억력 시험', () => openMemTest()],
+    ];
+}
+
+function closeQuickMenu() {
+    document.getElementById('lm_quick_menu')?.remove();
+    document.removeEventListener('pointerdown', quickOutside, true);
+}
+
+function quickOutside(event) {
+    if (event.target.closest('#lm_quick_menu, #lm_quick_btn')) return;
+    closeQuickMenu();
+}
+
+function openQuickMenu() {
+    if (document.getElementById('lm_quick_menu')) return closeQuickMenu();
+    const btn = document.getElementById('lm_quick_btn');
+    if (!btn) return;
+    const menu = document.createElement('div');
+    menu.id = 'lm_quick_menu';
+    menu.className = 'lm-root lm-quick-menu';
+    menu.setAttribute('role', 'menu');
+    const items = quickMenuItems();
+    menu.innerHTML = `<div class="lm-quick-head"><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>코끼리</div>${items.map(([id, ic, label]) => `<button type="button" class="lm-quick-item" data-q="${id}" role="menuitem">${icon(ic)}<span>${esc(label)}</span></button>`).join('')}`;
+    applyThemeMode(menu);
+    document.body.appendChild(menu);
+    // <html> may carry a transform, so place it from the top, measured after it is drawn.
+    const r = btn.getBoundingClientRect();
+    const h = menu.offsetHeight;
+    const w = menu.offsetWidth;
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left))}px`;
+    menu.style.top = `${Math.max(8, r.top - h - 8)}px`;
+    menu.addEventListener('click', (event) => {
+        const b = event.target.closest('[data-q]');
+        if (!b) return;
+        const it = items.find(x => x[0] === b.dataset.q);
+        closeQuickMenu();
+        it?.[3]();
+    });
+    setTimeout(() => document.addEventListener('pointerdown', quickOutside, true), 0);
+}
+
+function addQuickButton() {
+    const want = getSettings().quickButton && getSettings().enabled;
+    const old = document.getElementById('lm_quick_btn');
+    if (!want) { old?.remove(); closeQuickMenu(); return; }
+    if (old) return;
+    const host = document.getElementById('leftSendForm');
+    if (!host) return;
+    const btn = document.createElement('div');
+    btn.id = 'lm_quick_btn';
+    btn.className = 'interactable lm-quick-btn';
+    btn.tabIndex = 0;
+    btn.title = '코끼리: 압축 · 기억장 · 묻기';
+    btn.setAttribute('role', 'button');
+    btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span>`;
+    btn.addEventListener('click', openQuickMenu);
+    btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu(); } });
+    host.appendChild(btn);
+    updateQuickDot();
+}
+
+// A dot on the button when there is a lot left to summarize.
+function updateQuickDot() {
+    const dot = document.querySelector('#lm_quick_btn .lm-quick-dot');
+    if (!dot) return;
+    const memory = hasChat() ? getMemory(false) : null;
+    const pending = memory ? unsummarizedRange().count : 0;
+    const s = getSettings();
+    dot.hidden = !(pending >= Math.max(40, (Number(s.autoCompressAt) || 40)));
+}
+
 function addWandMenu() {
     const menu = document.getElementById('extensionsMenu');
     if (!menu || document.getElementById('lm_wand_compress')) return;
@@ -14540,6 +14927,7 @@ function addWandMenu() {
     make('lm_wand_compress', 'fa-feather-pointed', '코끼리: 기억 압축', () => runCompress({ all: false }));
     make('lm_wand_manager', 'fa-book-open', '코끼리: 기억장 열기', () => openManager());
     make('lm_wand_ask', 'fa-circle-question', '코끼리에게 묻기', () => openAsk());
+    make('lm_wand_fix', 'fa-pen-to-square', '코끼리: 말로 기억 고치기', () => fixMemoryByWords());
     make('lm_wand_auto', 'fa-robot', '코끼리: 자동 압축 켜기/끄기', () => setAutoCompress(!getSettings().autoCompress));
 }
 
@@ -14720,6 +15108,7 @@ function guarded(label, fn) {
     eventSource.on(event_types.APP_READY, () => {
         mountPanel();
         addWandMenu();
+        try { addQuickButton(); } catch (err) { console.warn(LOG_PREFIX, 'quick button', err); }
         if (!commandsRegistered) {
             commandsRegistered = true;
             try { registerCommands(); } catch (err) { console.error(LOG_PREFIX, 'slash commands failed', err); }

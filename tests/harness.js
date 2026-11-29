@@ -55,7 +55,7 @@ function load({ chat = makeChat(30), reply = '', profiles = [], sources = {}, ch
     const sandbox = {
         console: { log() {}, debug() {}, warn() {}, error() {}, info() {} },
         SillyTavern: { getContext: () => context, libs: {} },
-        toastr: { success: note('ok'), info: note('info'), warning: note('warn'), error: note('err') },
+        toastr: { success: note('ok'), info: note('info'), warning: note('warn'), error: note('err'), clear: () => {} },
         document: { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, addEventListener() {}, createElement: () => ({}) },
         fetch: fetchImpl || (async () => ({ ok: true, json: async () => [] })),
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },

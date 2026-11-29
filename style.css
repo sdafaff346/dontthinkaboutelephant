@@ -2765,3 +2765,19 @@
   .lm-setup-btns .lm-btn-primary { flex: 1 1 100%; justify-content: center; }
   .lm-setup-btns .lm-btn:not(.lm-btn-primary) { flex: 1 1 auto; justify-content: center; }
 }
+
+/* ---------- button by the chat input ---------- */
+#lm_quick_btn.lm-quick-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--bottomFormIconSize, 1.9em); height: var(--bottomFormIconSize, 1.9em); cursor: pointer; opacity: .8; transition: opacity .15s; }
+#lm_quick_btn.lm-quick-btn:hover, #lm_quick_btn.lm-quick-btn:focus-visible { opacity: 1; }
+#lm_quick_btn .lm-quick-ic { display: flex; width: 1.25em; height: 1.25em; color: var(--SmartThemeBodyColor, currentColor); }
+#lm_quick_btn .lm-quick-ic svg { width: 100%; height: 100%; }
+#lm_quick_btn .lm-quick-dot { position: absolute; top: 3px; right: 2px; width: 7px; height: 7px; border-radius: 50%; background: #E0A03A; box-shadow: 0 0 0 2px var(--SmartThemeBlurTintColor, #222); }
+#lm_quick_btn .lm-quick-dot[hidden] { display: none; }
+.lm-quick-menu { position: fixed; z-index: 30000; min-width: 210px; max-width: calc(100vw - 16px); padding: 6px; border-radius: 14px; background: var(--lm-card, #fff); color: var(--lm-text, #222); box-shadow: 0 10px 30px rgba(20, 24, 40, .28), inset 0 0 0 1px var(--lm-line, rgba(0,0,0,.1)); font-family: var(--lm-font, inherit); }
+.lm-quick-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px 8px; font-size: 13px; font-weight: 700; color: var(--lm-muted, #666); }
+.lm-quick-head .lm-mascot { width: 20px; height: 20px; }
+.lm-quick-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 8px 10px; border: 0; border-radius: 10px; background: transparent; color: inherit; font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.lm-quick-item:hover, .lm-quick-item:focus-visible { background: var(--lm-accent-soft, rgba(0,0,0,.06)); outline: none; }
+.lm-quick-item svg { width: 18px; height: 18px; flex: 0 0 auto; color: var(--lm-accent-ink, currentColor); }
+.lm-fix-list { display: grid; gap: 6px; margin: 10px 0; text-align: left; }
+.lm-fix-list > div { padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, .12); font-size: 13.5px; line-height: 1.5; word-break: break-word; }
