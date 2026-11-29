@@ -528,6 +528,8 @@ function castCard(m) {
     <textarea class="text_pole lm-cast-speech lm-quiet" rows="2" placeholder="예: 반말, 끝을 흐리는 버릇, 화나면 말이 짧아짐">${esc(m.speech)}</textarea></label>
   <div class="lm-cast-field lm-cast-address"><span class="lm-quiet-k">호칭</span><span class="lm-hint">실제 대사에 나온 말만 모아요. 직접 적은 건 요약이 바꾸지 않아요</span>
     <label class="lm-addr-row"><span>자기를 부르는 말</span><input class="text_pole lm-cast-self lm-quiet" value="${esc(m.self || '')}" placeholder="예: 보쿠 · 오레 · 와타시 · 저 · 소인"></label>
+    <label class="lm-addr-row"><span>자주 쓰는 말끝</span><input class="text_pole lm-cast-endings lm-quiet" value="${esc(endingsToText(m))}" placeholder="예: だぜ, でござる, 냥, 하오, 吧"></label>
+    <label class="lm-addr-row lm-addr-calls"><span>존댓말·반말</span><textarea class="text_pole lm-cast-levels lm-quiet" rows="${Math.max(1, Math.min(4, (m.levels || []).length))}" placeholder="한 줄에 하나 · 대상: 반말 또는 존댓말&#10;린: 반말">${esc(levelsToText(m))}</textarea></label>
     <label class="lm-addr-row lm-addr-calls"><span>남을 부르는 말</span><textarea class="text_pole lm-cast-calls lm-quiet" rows="${Math.max(2, Math.min(6, (m.calls || []).length + 1))}" placeholder="한 줄에 하나 · 대상: 호칭 (언제)&#10;깡: 깡 군&#10;깡: 키사마 (화났을 때)&#10;미루: 오마에">${esc(callsToText(m.calls))}</textarea></label>
   </div>
   <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요</span>

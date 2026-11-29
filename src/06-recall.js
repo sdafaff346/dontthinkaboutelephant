@@ -123,18 +123,162 @@ function koStem(word) {
 // unrelated scenes look similar (the "29년 전 긴자 대게" kind of recall).
 const KO_FILLER = new Set(['었다', '였다', '했다', '한다', '하는', '하고', '해서', '에서', '으로', '니다', '습니', '는데', '지만', '있다', '있었', '었고', '였고', '하지', '않았', '않고', '것이', '것을', '에게', '라고', '이라', '이었', '였던', '었던', '하며', '면서', '다는', '다고', '한테', '까지', '부터', '처럼', '보다', '같은', '같이', '하게', '도록', '는지', '어요', '아요', '해요', '네요', '군요', '지요', '그리', '그녀', '그는', '그가', '그의', '했고', '하던', '하다', '되었', '되어', '된다', '있는', '없는', '않는', '하면', '이다', '였어', '었어', '했어', '이야', '거야', '는다', '는거', '고는']);
 
+// Traditional to simplified Chinese, one character at a time (陳遠 = 陈远, 記得 = 记得), so a
+// question in one script finds memories written in the other. Common characters only (the
+// simplified side is in the 3,755 most used). Tables generated from OpenCC, Apache License 2.0.
+const T2S_PAIRS = '丟丢並并乾干亂乱亞亚佈布佔占併并來来侖仑侶侣侷局係系俠侠俬私倆俩倉仓個个們们倖幸倫伦偉伟側侧偵侦偽伪傑杰傘伞備备傢家傭佣傳传債债傷伤傾倾僅仅僑侨僕仆僞伪僥侥僱雇價价儀仪儁俊億亿儈侩儉俭儘尽償偿優优儲储兇凶兌兑兒儿內内兩两冊册冪幂凈净凍冻凜凛凱凯別别刪删則则剋克剎刹剛刚剝剥剮剐創创剷铲劃划劄札劇剧劉刘劊刽劍剑劑剂勁劲動动務务勛勋勝胜勞劳勢势勳勋勵励勸劝勻匀匯汇區区協协卹恤卻却卽即厠厕厤历厭厌厲厉參参叄叁叢丛吳吴吶呐呂吕員员唸念問问啓启啞哑啟启喚唤喪丧喫吃喬乔單单喲哟嗆呛嗎吗嗚呜嘆叹嘔呕嘗尝嘩哗嘯啸噁恶噓嘘噴喷噸吨噹当嚇吓嚐尝嚙啮嚥咽嚨咙嚮向嚴严囂嚣囌苏囑嘱囪囱國国圍围園园圓圆圖图團团垻坝埰采執执堅坚堯尧報报場场塊块塗涂塢坞塵尘塹堑墊垫墜坠墮堕墰坛墳坟墻墙墾垦壇坛壓压壘垒壜坛壞坏壟垄壩坝壯壮壺壶壽寿夠够夢梦夥伙夾夹奧奥奪夺奬奖奮奋妝妆姦奸娛娱婁娄婦妇媽妈嬌娇嬰婴嬸婶孃娘孫孙學学孿孪宮宫寀采寢寝實实寧宁審审寫写寬宽寵宠寶宝將将專专尋寻對对導导屆届屍尸屜屉屢屡層层屬属岡冈峯峰島岛峽峡崑昆崗岗崙仑嵗岁嶄崭嶺岭嶼屿嶽岳巋岿巒峦巖岩帥帅師师帳帐帶带幀帧幟帜幣币幫帮幷并幹干幾几庫库廁厕廂厢廄厩廈厦廕荫廚厨廟庙廠厂廢废廣广廬庐廳厅弔吊張张強强彆别彈弹彌弥彎弯彔录彙汇彥彦彫雕彿佛後后徑径從从復复徵征徹彻恆恒恥耻悅悦悶闷悽凄惡恶惱恼愛爱慄栗態态慘惨慚惭慣惯慫怂慮虑慶庆慼戚慾欲憂忧憊惫憐怜憑凭憚惮憤愤憫悯憲宪憶忆懇恳應应懞蒙懲惩懶懒懷怀懸悬懼惧懾慑戀恋戰战戲戏戶户扞捍拋抛拚拼挾挟捨舍捱挨捲卷掃扫掄抡掙挣掛挂採采揀拣揚扬換换揮挥損损搖摇搗捣搧扇搶抢摟搂摯挚摳抠摺折摻掺撈捞撐撑撓挠撣掸撥拨撫抚撲扑撻挞撾挝撿捡擁拥擄掳擇择擊击擋挡擔担據据擠挤擡抬擣捣擬拟擯摈擰拧擱搁擲掷擴扩擺摆擻擞擾扰攆撵攏拢攔拦攙搀攜携攝摄攢攒攣挛攤摊攪搅攬揽敍叙敎教敗败敘叙敵敌數数斂敛斃毙斬斩斷断於于旂旗旣既昇升時时晉晋晝昼暈晕暢畅暫暂曆历曉晓曏向曠旷曬晒書书會会朮术東东枱台枴拐柵栅柺拐査查桿杆條条棄弃棊棋棗枣棟栋棧栈棲栖楊杨楓枫業业極极榘矩榦干榮荣構构槍枪槓杠槳桨樁桩樂乐樑梁樓楼標标樞枢樣样樸朴樹树橋桥機机橢椭橫横檔档檢检檯台檸柠檻槛櫃柜櫥橱櫻樱欄栏權权欽钦歎叹歐欧歡欢歲岁歷历歸归殘残殭僵殲歼殺杀殻壳殼壳毀毁毆殴氈毡氣气氫氢氾泛汎泛汙污決决沒没沖冲況况泝溯洩泄洶汹涼凉淒凄淚泪淨净淩凌淪沦淵渊淺浅渙涣減减渦涡測测渾浑湊凑湧涌湯汤準准溝沟溫温溼湿滄沧滅灭滌涤滙汇滬沪滯滞滲渗滷卤滾滚滿满漁渔漚沤漢汉漣涟漬渍漲涨漸渐漿浆潑泼潔洁潛潜潤润潰溃澀涩澆浇澇涝澗涧澤泽澱淀濁浊濃浓濕湿濘泞濛蒙濟济濤涛濫滥濰潍濱滨濺溅濾滤瀉泻瀋沈瀕濒瀝沥瀰弥瀾澜灑洒灕漓灘滩灣湾灤滦災灾為为烏乌烴烃無无煉炼煙烟煥焕煩烦熒荧熱热熾炽燈灯燒烧燙烫營营燦灿燬毁燭烛燴烩燻熏燼烬爍烁爐炉爛烂爭争爲为爺爷爾尔牀床牆墙牴抵牽牵犢犊犧牺狀状狹狭狽狈猙狰猶犹獃呆獄狱獅狮獎奖獨独獰狞獲获獵猎獸兽獺獭獻献現现琱雕琺珐瑣琐瑤瑶瑩莹瑪玛環环瓊琼甕瓮產产産产畝亩畢毕畫画異异畵画當当疇畴疊叠痙痉痠酸痺痹瘋疯瘍疡瘓痪瘡疮瘧疟療疗癒愈癟瘪癡痴癢痒癥症癬癣癰痈癱瘫發发皁皂皚皑皺皱盃杯盜盗盞盏盡尽監监盤盘盧卢盪荡眞真眾众睏困睜睁瞞瞒矇蒙矚瞩矯矫硃朱硯砚碩硕確确碼码磚砖礎础礙碍礦矿礫砾礬矾祕秘祿禄禍祸禦御禮礼禱祷禿秃稅税稈秆稜棱種种稱称穀谷積积穎颖穢秽穩稳穫获窩窝窪洼窮穷窯窑窺窥竄窜竅窍竈灶竊窃竪竖競竞筆笔筍笋箇个箋笺箚札節节範范築筑篩筛簍篓簑蓑簡简簽签簾帘籃篮籌筹籠笼籤签籬篱籮箩籲吁粧妆粵粤糞粪糧粮糰团糾纠紀纪約约紅红紉纫紋纹納纳紐纽純纯紗纱紙纸級级紛纷紡纺紮扎細细紳绅紹绍終终絃弦組组絆绊結结絕绝絛绦絞绞絡络絢绚給给絨绒統统絲丝絶绝絹绢綁绑綉绣綏绥綑捆經经綜综綠绿綢绸綫线維维綱纲網网綳绷綴缀綵彩綸纶綻绽綽绰綿绵緊紧緑绿緒绪緘缄線线緝缉緞缎締缔緣缘編编緩缓緬缅緯纬練练緻致縛缚縣县縧绦縫缝縮缩縱纵縴纤縷缕總总績绩繃绷織织繕缮繞绕繡绣繩绳繪绘繫系繭茧繳缴繹绎繼继續续纍累纏缠纓缨纔才纖纤纜缆缽钵罈坛罎坛罰罚罵骂罷罢羅罗羣群羨羡義义習习翫玩翹翘聖圣聞闻聯联聰聪聲声聳耸聶聂職职聽听聾聋肅肃脅胁脈脉脣唇脩修脫脱脹胀腎肾腦脑腫肿腳脚腸肠膚肤膠胶膩腻膽胆膿脓臉脸臍脐臘腊臟脏臥卧臨临臺台與与興兴舉举舊旧舖铺舘馆艙舱艦舰艱艰艷艳茲兹荊荆莊庄莖茎莢荚華华菸烟萊莱萬万葉叶著着葦苇葯药葷荤蒐搜蒼苍蓆席蓋盖蓮莲蔔卜蔘参蔣蒋蔥葱蔭荫蕩荡蕪芜蕭萧薊蓟薑姜薔蔷薦荐薩萨薹苔藍蓝藝艺藥药藴蕴藹蔼蘆芦蘇苏蘊蕴蘋苹蘭兰蘿萝處处虛虚虜虏號号虧亏蛻蜕蝕蚀蝦虾蝨虱蝸蜗螞蚂螢萤蟄蛰蟬蝉蟲虫蟻蚁蠅蝇蠍蝎蠟蜡蠱蛊蠶蚕蠻蛮衆众衊蔑術术衕同衚胡衛卫衝冲衞卫衹只袷夹裏里補补裝装裡里製制複复褲裤襖袄襪袜襬摆襯衬襲袭覈核見见規规覓觅視视親亲覺觉覽览觀观觸触訂订訃讣計计訊讯討讨訓训訖讫託托記记訛讹訝讶訟讼訣诀訪访設设許许訴诉診诊註注証证詐诈評评詛诅詞词詠咏詢询詣诣試试詩诗詫诧詭诡話话該该詳详誅诛誇夸誌志認认誕诞誘诱語语誠诚誡诫誣诬誤误誦诵誨诲說说説说誰谁課课誹诽誼谊調调諄谆談谈請请諒谅論论諜谍諧谐諮咨諱讳諷讽諸诸諺谚諾诺謀谋謂谓謄誊謅诌謊谎謎谜謗谤謙谦講讲謝谢謠谣謡谣謬谬謹谨謾谩譁哗證证譏讥識识譚谭譜谱譟噪譭毁譯译議议譴谴護护譽誉讀读變变讒谗讓让讕谰讚赞谿溪豈岂豎竖豐丰豔艳豬猪貍狸貓猫貝贝貞贞負负財财貢贡貧贫貨货販贩貪贪貫贯責责貯贮貳贰貴贵貶贬買买貸贷費费貼贴貿贸賀贺賂赂賃赁賄贿資资賈贾賊贼賒赊賓宾賜赐賞赏賠赔賢贤賣卖賤贱賦赋質质賬账賭赌賴赖賺赚購购賽赛贅赘贈赠贊赞贍赡贏赢贓赃贖赎贛赣贜赃趕赶趙赵趨趋跡迹踐践踰逾踴踊蹟迹蹤踪躊踌躍跃躥蹿軀躯車车軋轧軌轨軍军軒轩軟软軸轴較较載载輓挽輔辅輕轻輛辆輝辉輥辊輩辈輪轮輯辑輸输輻辐輾辗輿舆轄辖轅辕轉转轍辙轎轿轟轰辦办辭辞辮辫辯辩農农迴回逕径這这連连週周進进遊游運运過过達达違违遙遥遜逊遞递遠远遡溯適适遲迟遶绕遷迁選选遺遗遼辽邁迈還还邊边邏逻郵邮鄉乡鄒邹鄖郧鄧邓鄭郑鄰邻鄲郸醖酝醜丑醞酝醣糖醫医醬酱釀酿釁衅釋释釐厘釘钉針针釣钓釦扣釩钒釺钎鈅钥鈉钠鈍钝鈎钩鈔钞鈕钮鈞钧鈡钟鈣钙鈴铃鈾铀鉀钾鉅巨鉆钻鉑铂鉗钳鉚铆鉛铅鉢钵鉤钩鉸铰鉻铬銀银銅铜銑铣銘铭銜衔銥铱銳锐銷销銹锈銻锑鋁铝鋅锌鋇钡鋒锋鋤锄鋪铺鋭锐鋸锯鋼钢錄录錐锥錘锤錠锭錢钱錦锦錨锚錫锡錯错録录錳锰錶表鍁锨鍊炼鍋锅鍍镀鍘铡鍛锻鍬锹鍵键鍺锗鍼针鍾钟鎂镁鎊镑鎌镰鎖锁鎚锤鎢钨鎬镐鎭镇鎮镇鎳镍鏇旋鏈链鏟铲鏡镜鏽锈鐐镣鐘钟鐮镰鐳镭鐵铁鑄铸鑑鉴鑒鉴鑰钥鑲镶鑷镊鑼锣鑽钻鑿凿長长門门閃闪閉闭開开閏闰閑闲閒闲間间閘闸閡阂閣阁閤合閥阀閨闺閩闽閱阅閲阅閹阉閻阎闆板闇暗闊阔闌阑闖闯關关闡阐闢辟陝陕陞升陣阵陰阴陳陈陸陆陽阳隊队階阶隕陨際际隨随險险隱隐隴陇隸隶隻只雖虽雙双雛雏雜杂雞鸡離离難难雲云電电霑沾霧雾靈灵靜静鞏巩鞦秋韆千韋韦韌韧韓韩韻韵響响頁页頂顶頃顷項项順顺須须頌颂預预頑顽頒颁頓顿頗颇領领頤颐頭头頰颊頸颈頹颓頻频頽颓顆颗題题額额顏颜顔颜願愿顛颠類类顧顾顫颤顯显顱颅顴颧風风颱台颳刮飄飘飛飞飢饥飯饭飲饮飼饲飽饱飾饰餃饺餅饼養养餌饵餒馁餓饿餘余餞饯餡馅館馆餬糊餵喂餾馏饅馒饋馈饑饥饒饶饞馋馬马馭驭馮冯馱驮馳驰馴驯駁驳駐驻駒驹駕驾駛驶駝驼駡骂駭骇駱骆駿骏騁骋騎骑騙骗騰腾騷骚騾骡驅驱驕骄驗验驚惊驟骤驢驴骯肮髒脏體体髮发鬆松鬍胡鬚须鬥斗鬧闹鬨哄鬱郁魚鱼魯鲁鮑鲍鮮鲜鯉鲤鯨鲸鰓鳃鱉鳖鱗鳞鳥鸟鳳凤鳴鸣鴉鸦鴕鸵鴛鸳鴦鸯鴨鸭鴻鸿鴿鸽鵑鹃鵝鹅鵬鹏鵰雕鵲鹊鶴鹤鷄鸡鷗鸥鷹鹰鹵卤鹹咸鹼碱鹽盐麗丽麥麦麪面麫面麯曲麴曲麵面麼么麽么黃黄點点黨党黴霉鼕冬齊齐齋斋齒齿齡龄齣出齧啮齲龋龍龙龐庞龔龚龜龟';
+// Japanese shinjitai to the same simplified character (剣 = 劍 = 剑, 円 = 圓 = 圆, 桜 = 櫻 = 樱),
+// so a name or word written the Japanese way meets its Chinese spelling. Characters that are
+// also ordinary simplified Chinese are left alone.
+const JP2S_PAIRS = '両两乗乘亀龟亜亚仏佛仮假伝传価价倹俭児儿円圆処处剣剑剤剂剰剩労劳効效勧劝勲勋単单厳严収收唖哑営营噛啮団团囲围図图圏圈圧压塁垒塩盐増增壊坏壌壤壱壹売卖変变奨奖嬢娘実实寛宽対对専专尭尧巌岩巣巢巻卷帯带帰归庁厅広广廃废弁辨弐贰弾弹従从徳德徴征応应恵惠悩恼悪恶懐怀戦战戯戏払拂抜拔択择拝拜拠据拡扩挿插捜搜掲揭掻搔揺摇摂摄撃击撹搅斉齐斎斋晩晚暁晓暦历曽曾栄荣桜樱桟栈検检楽乐様样権权歓欢歩步歯齿歳岁歴历毎每気气沢泽浄净浜滨涙泪渇渴済济渉涉渓溪満满焼烧犠牺猟猎獣兽畳叠痩瘦発发県县砕碎稲稻穂穗穏稳竜龙粋粹粛肃糸丝経经絵绘継继続续総总縁缘縄绳縦纵繊纤繍绣缶罐聴听脳脑臓脏艶艳芸艺荘庄蔵藏薬药蛍萤蝋蜡覇霸覚觉覧览観观訳译読读譲让豊丰賛赞転转軽轻辺边逓递遅迟酔醉醤酱醸酿釈释鉄铁銭钱鋳铸錬炼関关陥陷険险隠隐雑杂霊灵頴颖頼赖顕显駆驱騒骚験验髄髓髪发鴎鸥鶏鸡鹸碱麹曲麺面黒黑黙默齢龄';
+let t2sMap = null;
+function toSimplified(word) {
+    if (!/[\u4E00-\u9FFF]/.test(word)) return word;
+    if (!t2sMap) {
+        t2sMap = new Map();
+        for (const pairs of [T2S_PAIRS, JP2S_PAIRS]) for (let i = 0; i < pairs.length; i += 2) t2sMap.set(pairs[i], pairs[i + 1]);
+    }
+    let out = '';
+    for (const ch of word) out += t2sMap.get(ch) || ch;
+    return out;
+}
+
+// English word endings, kept light: rings = ring, studies = study, stopped = stop, making = make,
+// and the common irregular past forms. Both the question and the memories go through it, so a
+// rough stem is fine as long as it is the same on both sides.
+const EN_IRREGULAR = { ran: 'run', hid: 'hide', hidden: 'hide', lent: 'lend', broke: 'break', broken: 'break', took: 'take', taken: 'take', gave: 'give', given: 'give', went: 'go', gone: 'go', saw: 'see', seen: 'see', told: 'tell', said: 'say', found: 'find', left: 'leave', met: 'meet', bought: 'buy', brought: 'bring', thought: 'think', felt: 'feel', kept: 'keep', lost: 'lose', made: 'make', stole: 'steal', stolen: 'steal', wore: 'wear', worn: 'wear', wrote: 'write', written: 'write', knew: 'know', known: 'know', fell: 'fall', fallen: 'fall', held: 'hold', fought: 'fight', caught: 'catch', taught: 'teach', sold: 'sell', sent: 'send', spent: 'spend', built: 'build', ate: 'eat', eaten: 'eat', drank: 'drink', swam: 'swim', sang: 'sing', began: 'begin', begun: 'begin', chose: 'choose', chosen: 'choose', forgot: 'forget', forgotten: 'forget', forgave: 'forgive', froze: 'freeze', frozen: 'freeze', hung: 'hang', rode: 'ride', rose: 'rise', shook: 'shake', slept: 'sleep', spoke: 'speak', spoken: 'speak', stood: 'stand', struck: 'strike', swore: 'swear', threw: 'throw', thrown: 'throw', woke: 'wake', won: 'win', children: 'child', men: 'man', women: 'woman', mice: 'mouse', feet: 'foot', teeth: 'tooth', knives: 'knife', wives: 'wife', lives: 'life', wolves: 'wolf' };
+function enStem(w) {
+    if (!/^[a-z]+$/.test(w) || w.length < 4) return w;
+    if (EN_IRREGULAR[w]) w = EN_IRREGULAR[w];
+    else if (w.endsWith('ies') && w.length > 4) w = w.slice(0, -3) + 'y';
+    else if (w.endsWith('ied') && w.length > 4) w = w.slice(0, -3) + 'y';
+    else if (/(?:ss|ch|sh|x|z)es$/.test(w)) w = w.slice(0, -2);
+    else if (w.endsWith('s') && !/(?:ss|us|is)$/.test(w)) w = w.slice(0, -1);
+    else if (w.endsWith('ing') && w.length > 5) w = w.slice(0, -3);
+    else if (w.endsWith('ed') && w.length > 4) w = w.slice(0, -2);
+    if (/([bdfgklmnprtz])\1$/.test(w) && !/(?:ll|ss)$/.test(w)) w = w.slice(0, -1);
+    if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);
+    return w;
+}
+
+// Kanji right before kana is a verb or adjective stem (隠した / 隠す -> 隠) or a name with a
+// particle (蓮は -> 蓮): searchable on its own.
+const JA_STEM_RE = /([\u4E00-\u9FFF]+)(?=[\u3040-\u309F])/g;
+
+// Korean predicates change their ending, not their stem: 받았다, 받은, 받고, 받으며 all hold 받.
+// Search research on Korean finds that a morphological analyzer beats plain n-grams; a full
+// analyzer is too heavy for a browser extension, so the most common endings are taken off and
+// the stem is kept as one more search word (the bigrams stay as they are).
+const KO_ENDINGS = ['었었다', '았었다', '였었다', '했었다', '습니다', '었는데', '았는데', '였는데', '했는데', '었지만', '았지만', '했지만', '었으며', '았으며', '었다가', '았다가', '했다가', '었다', '았다', '였다', '했다', '겠다', '는다', '었고', '았고', '였고', '했고', '었던', '았던', '였던', '했던', '하던', '하는', '하고', '하며', '하면', '해서', '했어', '었어', '았어', '였어', '어서', '아서', '여서', '지만', '면서', '으며', '으면', '는데', '은데', '려고', '으러', '었', '았', '였', '했', '고', '며', '면', '던', '서'];
+
+const KO_COMMON_STEMS = new Set(['있', '없', '하', '되', '됐', '이', '않', '같', '보', '봤', '주', '줬', '가', '갔', '오', '왔', '말', '알', '그렇', '그랬', '어떻', '싶', '들', '나', '난', '했', '했었', '그']);
+
+function koPredicateStem(word) {
+    return koPredicateStems(word)[0] || '';
+}
+
+// Hangul syllable parts: initial, vowel, final (0 = none).
+const koSplit = (ch) => { const c = ch.codePointAt(0) - 0xAC00; return [Math.floor(c / 588), Math.floor((c % 588) / 28), c % 28]; };
+const koJoin = (i, v, f) => String.fromCodePoint(0xAC00 + i * 588 + v * 28 + f);
+const KO_F = { d: 7, l: 8, b: 17, s: 19, ss: 20 };
+const KO_V = { a: 0, ae: 1, eo: 4, yeo: 6, o: 8, wa: 9, wae: 10, oe: 11, u: 13, wo: 14, eu: 18, i: 20 };
+
+// Irregular verbs change the stem itself, in fixed patterns (표준국어대사전 활용 규칙):
+// ㄷ 걷다 -> 걸어, ㅂ 돕다 -> 도와 / 춥다 -> 추워, ㅅ 짓다 -> 지어, 르 모르다 -> 몰라,
+// 으 쓰다 -> 써, and the past tense folded into the vowel (갔다, 봤다, 줬다, 졌다, 됐다).
+// Without a dictionary the stem cannot be known for sure, so every stem the pattern allows is
+// kept; the question and the memories get the same candidates, so they still meet.
+function koPredicateStems(word) {
+    if (!HANGUL_WORD_RE.test(word) || word.length < 2) return [];
+    let rest = '';
+    let removed = '';
+    for (const e of KO_ENDINGS) {
+        if (word.length > e.length && word.endsWith(e)) { rest = word.slice(0, -e.length); removed = e; break; }
+    }
+    // 갔다, 봤고, 몰랐지만: a short ending after a syllable that carries the past tense.
+    if (!rest) {
+        const m = word.match(/^(.+)(다|고|지|서|도|는데|지만)$/);
+        if (m && koSplit(m[1].slice(-1))[2] === KO_F.ss) { rest = m[1]; removed = m[2]; }
+    }
+    if (!rest) return [];
+    const out = [rest];
+    const lastOf = (t) => koSplit(t.slice(-1));
+    let [i, v, f] = lastOf(rest);
+    let contracted = false;
+    if (f === KO_F.ss) {
+        contracted = true;
+        // 갔 -> 가, 왔 -> 와 / 오, 줬 -> 줘 / 주, 졌 -> 져 / 지, 됐 -> 돼 / 되, 했 -> 하.
+        const open = rest.slice(0, -1) + koJoin(i, v, 0);
+        out.push(open);
+        const back = { [KO_V.wa]: KO_V.o, [KO_V.wo]: KO_V.u, [KO_V.yeo]: KO_V.i, [KO_V.wae]: KO_V.oe }[v];
+        if (back !== undefined) out.push(rest.slice(0, -1) + koJoin(i, back, 0));
+        if (i === 18 && v === KO_V.ae) out.push(rest.slice(0, -1) + '하');
+        rest = open;
+        f = 0;
+        removed = '어' + removed;
+    }
+    const prev = rest.length >= 2 ? rest.slice(-2, -1) : '';
+    const vowelEnding = /^[어아었았으은을]/.test(removed);
+    // ㅂ: 도와 -> 돕, 추워 -> 춥, 고마워 -> 고맙.
+    if (prev && i === 11 && (v === KO_V.wa || v === KO_V.wo) && f === 0) {
+        const [pi, pv, pf] = koSplit(prev);
+        if (pf === 0) out.push(rest.slice(0, -2) + koJoin(pi, pv, KO_F.b));
+    }
+    // 르: 몰라 -> 모르, 불러 -> 부르.
+    if (prev && i === 5 && (v === KO_V.a || v === KO_V.eo) && f === 0) {
+        const [pi, pv, pf] = koSplit(prev);
+        if (pf === KO_F.l) out.push(rest.slice(0, -2) + koJoin(pi, pv, 0) + '르');
+    }
+    // 으: 써 -> 쓰, 바빠 -> 바쁘, 아파 -> 아프.
+    if (f === 0 && (v === KO_V.eo || v === KO_V.a) && i !== 11) out.push(rest.slice(0, -1) + koJoin(i, KO_V.eu, 0));
+    if (vowelEnding) {
+        // ㄷ: 걸어 / 걸었다 -> 걷, 들었다 -> 듣, 물었다 -> 묻.
+        if (f === KO_F.l) out.push(rest.slice(0, -1) + koJoin(i, v, KO_F.d));
+        // ㅅ: 지어 -> 짓, 나아 -> 낫, 부어 -> 붓.
+        if (!contracted && f === 0 && [KO_V.i, KO_V.a, KO_V.u].includes(v)) out.push(rest.slice(0, -1) + koJoin(i, v, KO_F.s));
+    }
+    // Verbs in nearly every line (있다, 없다, 하다, 되다 ...) are not worth a search word.
+    return [...new Set(out)].filter(x => x && x !== word && !KO_COMMON_STEMS.has(x));
+}
+
+// Chinese: research on Chinese retrieval finds words combined with single characters better
+// than either alone. Bigrams stand in for words; single characters are added here, minus the
+// function characters found in almost every sentence.
+const ZH_STOP_CHARS = new Set([...'的了是在我你他她它们这那就也都和与而及之其不没有个上下来去说道着过把被让给对向从到为以于很太又还再吗呢吧啊么哪里什谁怎样何']);
+
+// Japanese writes one word several ways (表記ゆれ): リンゴ / りんご, コンピューター / コンピュータ,
+// ヴァイオリン / バイオリン. Folding katakana to hiragana and dropping the long-vowel mark makes
+// these one word for search, the same on both sides.
+const JA_FOLD = { 'ゔぁ': 'ば', 'ゔぃ': 'び', 'ゔ': 'ぶ', 'ゔぇ': 'べ', 'ゔぉ': 'ぼ' };
+function foldKana(word) {
+    let out = '';
+    for (const ch of word) {
+        const c = ch.codePointAt(0);
+        out += c >= 0x30A1 && c <= 0x30F6 ? String.fromCodePoint(c - 0x60) : ch;
+    }
+    return out.replace(/ー/g, '').replace(/ゔ[ぁぃぇぉ]?/g, m => JA_FOLD[m] || 'ぶ');
+}
+
 function tokenize(text) {
     const tokens = [];
-    const words = String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-    for (const word of words) {
+    const words = String(text || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    for (let word of words) {
         if (CJK_RE.test(word)) {
+            word = toSimplified(word);
+            const kana = /[\u3041-\u30FA]/.test(word);
+            if (kana) word = foldKana(word);
             // Character bigrams make Korean particles and unspaced Japanese/Chinese searchable.
             if (word.length <= 2) tokens.push(word);
             const stem = koStem(word);
             if (stem) tokens.push(stem);
+            for (const pred of koPredicateStems(stem || word)) if (pred !== stem) tokens.push(pred);
             for (let i = 0; i < word.length - 1; i++) tokens.push(word.slice(i, i + 2));
+            if (!kana && !/[\uAC00-\uD7AF]/.test(word)) {
+                for (const ch of word) if (!ZH_STOP_CHARS.has(ch) && /[\u4E00-\u9FFF]/.test(ch) && word.length > 2) tokens.push(ch);
+            }
+            if (/[\u3040-\u309F]/.test(word)) for (const m of word.matchAll(JA_STEM_RE)) if (m[1].length <= 2 && m[1] !== word) tokens.push(m[1]);
         } else if (word.length >= 2 && !STOPWORDS.has(word)) {
-            tokens.push(word);
+            tokens.push(enStem(word));
         }
     }
     return tokens;
@@ -184,7 +328,9 @@ function bm25Search(corpus, query, limit) {
     // A long query matches almost everything a little. Keep what matches clearly: at least a
     // quarter of the best score, and two different words when the query has several.
     const top = scored[0]?.score || 0;
-    const needHits = queryTokens.length >= 4 ? 2 : 1;
+    // Chinese and Japanese questions split into many overlapping pieces, so "two words" is only
+    // asked for when some result does match two; otherwise the one clear match still counts.
+    const needHits = queryTokens.length >= 4 && scored.some(x => x.hits >= 2) ? 2 : 1;
     return scored.filter(x => x.score >= top * 0.25 && x.hits >= needHits).slice(0, limit).map(x => x.item);
 }
 
@@ -636,6 +782,69 @@ function recallCooldown() {
     };
 }
 
+// A person asked about in one script is found in notes written in another: 사쿠라 finds さくら
+// and Sakura, 린쨩 finds 린. Cross-language retrieval research finds named entities are what a
+// translated query most often misses, and transliterating them recovers much of the loss.
+// Every known spelling of each person named in the query is added to it.
+function withNameVariants(memory, query) {
+    const cast = memory?.cast || [];
+    if (!cast.length) return query;
+    const index = nameVariantIndex(cast);
+    const raw = String(query).normalize('NFKC').match(/[\p{L}\p{N}]+/gu) || [];
+    const words = new Set();
+    for (const w of raw) {
+        words.add(w);
+        const st = koStem(w);
+        if (st) words.add(st);
+        if (hasHangul(w)) for (let i = 2; i < w.length; i++) words.add(w.slice(0, i));
+    }
+    const hits = new Set();
+    for (const w of words) {
+        const keys = [normName(w)];
+        if (w.length >= 2) {
+            const jk = jaNameKey(w);
+            if (jk) keys.push(`j:${jk}`);
+            if (hasHangul(w) || isLatinName(w)) { const lk = looseNameKey(w); if (lk) keys.push(`l:${lk}:${hasHangul(w) ? 'h' : 'r'}`); }
+            if (hasHangul(w) && HANGUL_HONORIFIC_RE.test(w)) keys.push(normName(w.replace(HANGUL_HONORIFIC_RE, '')));
+        }
+        for (const k of keys) for (const m of index.get(k) || []) hits.add(m);
+    }
+    if (!hits.size) return query;
+    const extra = [];
+    for (const m of hits) {
+        for (const n of memberNames(m).filter(Boolean)) {
+            if (!raw.some(w => w === n)) extra.push(n);
+            // Spellings the notes may use without having them as aliases: さくら -> sakura, 깡 -> kkang.
+            if (hasKana(n)) extra.push(kanaToRomaji(n));
+            else if (hasHangul(n)) extra.push(romanizeHangul(n));
+        }
+    }
+    return extra.length ? `${query} ${[...new Set(extra)].join(' ')}` : query;
+}
+
+// Every key a name can be met by, built once per cast: the name itself, its kana/Hangul/romaji
+// key, and its loose romanized key for the other script (a Hangul name meets a romanized word
+// and the other way round, as in sameCharacterName).
+let nameIndexCache = { sig: '', index: null };
+function nameVariantIndex(cast) {
+    const sig = cast.map(m => memberNames(m).join('|')).join('\n');
+    if (nameIndexCache.sig === sig) return nameIndexCache.index;
+    const index = new Map();
+    const put = (k, m) => { if (!k) return; if (!index.has(k)) index.set(k, new Set()); index.get(k).add(m); };
+    for (const m of cast) {
+        for (const full of memberNames(m).filter(Boolean)) {
+            for (const n of nameParts(full)) {
+                put(normName(n), m);
+                const jk = jaNameKey(n);
+                if (jk && !/[\u4E00-\u9FFF]/.test(n)) put(`j:${jk}`, m);
+                if (hasHangul(n) || isLatinName(n)) { const lk = looseNameKey(n); if (lk) put(`l:${lk}:${hasHangul(n) ? 'r' : 'h'}`, m); }
+            }
+        }
+    }
+    nameIndexCache = { sig, index };
+    return index;
+}
+
 async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false } = {}) {
     const s = getSettings();
     const maxItems = topK ?? s.recallTopK;
@@ -666,7 +875,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     queries.forEach((q, i) => {
         const items = denseLists[i];
         if (Array.isArray(items) && items.length) lists.push(items);
-        lists.push(bm25Search(searchable, q, pool));
+        lists.push(bm25Search(searchable, withNameVariants(memory, q), pool));
     });
 
     // Reciprocal rank fusion, then rerank by relevance, importance and recency.

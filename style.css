@@ -2804,6 +2804,11 @@
 .lm-addr-card { padding: 11px 13px; border-radius: var(--lm-r); background: var(--lm-card); box-shadow: inset 0 0 0 1px var(--lm-line); }
 .lm-addr-who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 6px; font-size: 14.5px; }
 .lm-addr-who .lm-addr-me { font-size: 12.5px; }
+.lm-addr-end { display: block; font-size: 12px; font-weight: 500; color: var(--lm-muted); margin-top: 2px; }
+.lm-addr-who .lm-addr-end { display: inline; margin-top: 0; }
+.lm-addr-lv { display: inline-block; font-size: 12px; font-weight: 600; line-height: 1.4; padding: 0 6px; border-radius: 6px; margin-bottom: 3px; border: 1px solid currentColor; }
+.lm-addr-lv.polite { color: var(--lm-accent-ink); }
+.lm-addr-lv.casual { color: var(--lm-muted); }
 .lm-addr-line { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 8px; padding: 5px 0; border-top: 1px solid var(--lm-line); font-size: 13.5px; }
 .lm-addr-to { color: var(--lm-muted); overflow-wrap: anywhere; }
 .lm-addr-to::after { content: '에게'; }

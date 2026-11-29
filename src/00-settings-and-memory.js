@@ -13,8 +13,8 @@ const CHAR_CAST_FIELD = 'long_memory_cast';
 const PROMPT_KEY_MAIN = 'long_memory_main';
 const PROMPT_KEY_ANCHOR = 'long_memory_anchor';
 const PROMPT_KEY_RECALL = 'long_memory_recall';
-const LOG_PREFIX = '[코끼리를 생각하지마]';
-const APP_NAME = '코끼리를 생각하지마';
+const LOG_PREFIX = '[코끼리를 생각하지마 2]';
+const APP_NAME = '코끼리를 생각하지마 2';
 const ELEPHANT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 14 64 40" aria-hidden="true" focusable="false"><ellipse cx="12" cy="31" rx="11" ry="13" fill="#9AA4B9"/><ellipse cx="52" cy="31" rx="11" ry="13" fill="#9AA4B9"/><ellipse cx="12.5" cy="31.5" rx="6.5" ry="8.5" fill="#F7C5CF"/><ellipse cx="51.5" cy="31.5" rx="6.5" ry="8.5" fill="#F7C5CF"/><ellipse cx="32" cy="33" rx="18" ry="17" fill="#B4BCCD"/><path d="M32 41 Q31.6 47 35.5 48.2 Q38.6 48.8 39 46" stroke="#939DB3" stroke-width="7.5" fill="none" stroke-linecap="round"/><ellipse cx="25.5" cy="33.5" rx="2.1" ry="2.5" fill="#3D3A4B"/><ellipse cx="38.5" cy="33.5" rx="2.1" ry="2.5" fill="#3D3A4B"/></svg>';
 
 // Verified against ST source: extension_prompt_types / extension_prompt_roles
@@ -191,6 +191,7 @@ const defaultSettings = Object.freeze({
     voiceEnabled: true,
     voiceQuotes: 3,
     addressEnabled: true,
+    cjkHint: true,
     voiceKeep: 12,
     checkCharacter: true,
     checkContextTokens: 12000,

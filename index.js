@@ -13,8 +13,8 @@ const CHAR_CAST_FIELD = 'long_memory_cast';
 const PROMPT_KEY_MAIN = 'long_memory_main';
 const PROMPT_KEY_ANCHOR = 'long_memory_anchor';
 const PROMPT_KEY_RECALL = 'long_memory_recall';
-const LOG_PREFIX = '[코끼리를 생각하지마]';
-const APP_NAME = '코끼리를 생각하지마';
+const LOG_PREFIX = '[코끼리를 생각하지마 2]';
+const APP_NAME = '코끼리를 생각하지마 2';
 const ELEPHANT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 14 64 40" aria-hidden="true" focusable="false"><ellipse cx="12" cy="31" rx="11" ry="13" fill="#9AA4B9"/><ellipse cx="52" cy="31" rx="11" ry="13" fill="#9AA4B9"/><ellipse cx="12.5" cy="31.5" rx="6.5" ry="8.5" fill="#F7C5CF"/><ellipse cx="51.5" cy="31.5" rx="6.5" ry="8.5" fill="#F7C5CF"/><ellipse cx="32" cy="33" rx="18" ry="17" fill="#B4BCCD"/><path d="M32 41 Q31.6 47 35.5 48.2 Q38.6 48.8 39 46" stroke="#939DB3" stroke-width="7.5" fill="none" stroke-linecap="round"/><ellipse cx="25.5" cy="33.5" rx="2.1" ry="2.5" fill="#3D3A4B"/><ellipse cx="38.5" cy="33.5" rx="2.1" ry="2.5" fill="#3D3A4B"/></svg>';
 
 // Verified against ST source: extension_prompt_types / extension_prompt_roles
@@ -191,6 +191,7 @@ const defaultSettings = Object.freeze({
     voiceEnabled: true,
     voiceQuotes: 3,
     addressEnabled: true,
+    cjkHint: true,
     voiceKeep: 12,
     checkCharacter: true,
     checkContextTokens: 12000,
@@ -1906,8 +1907,9 @@ function emptyCastMember(name) {
     return { id: newId(), name: String(name || '').trim(), core: '', speech: '', growth: [], quotes: [], lockSpeech: false };
 }
 
+// ｱﾘｱ = アリア, Ｅｌｅｎａ = Elena, 陳遠 = 陈远: width and script variants are one name.
 function normName(name) {
-    return String(name || '').toLowerCase().replace(/\s+/g, '');
+    return toSimplified(String(name || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
 }
 
 // Summaries written in English often romanize Korean names ("깡" -> "Kkang"), which used to
@@ -1954,6 +1956,7 @@ function sameCharacterName(a, b) {
     for (const x of nameParts(a)) {
         for (const y of nameParts(b)) {
             if (normName(x) && normName(x) === normName(y)) return true;
+            if (sameJapaneseName(x, y)) return true;
             const cross = (hasHangul(x) && isLatinName(y)) || (hasHangul(y) && isLatinName(x));
             if (!cross) continue;
             const kx = looseNameKey(x);
@@ -1976,7 +1979,7 @@ function castFind(memory, name) {
     if (loose) {
         loose.aliases = [...new Set([...(loose.aliases || []), String(name).trim()])].slice(0, 8);
     }
-    return loose || null;
+    return loose || castFindByHonorific(memory, name) || null;
 }
 
 function castGet(memory, name) {
@@ -2022,6 +2025,8 @@ function mergeCastMembers(a, b) {
     const calls = [...(a.calls || [])];
     for (const c of b.calls || []) if (!calls.some(x => normName(x.to) === normName(c.to) && normName(x.term) === normName(c.term))) calls.push(c);
     if (calls.length) a.calls = calls;
+    if (b.endings?.length) addEndings(a, b.endings.map(x => ({ end: x.end, n: x.n })));
+    for (const lv of b.levels || []) if (!(a.levels || []).some(x => normName(x.to) === normName(lv.to))) (a.levels = a.levels || []).push(lv);
 }
 
 // Folds existing duplicates (same character under a Korean and a romanized name) into one.
@@ -2090,9 +2095,15 @@ function cleanTerm(t) {
 }
 
 function termShown(text, term) {
-    const a = String(text || '').toLowerCase();
-    const b = String(term || '').toLowerCase();
-    return !!b && (a.includes(b) || a.replace(/\s+/g, '').includes(b.replace(/\s+/g, '')));
+    const a = String(text || '').normalize('NFKC').toLowerCase();
+    const b = String(term || '').normalize('NFKC').toLowerCase();
+    if (!b) return false;
+    // Latin words must be whole words: "kid" is not in "kidding", "sir" is not in "desire".
+    if (/^[a-z][a-z' .-]*$/.test(b)) {
+        const ew = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+        return new RegExp(`(?<![a-z])${ew}(?![a-z])`).test(a);
+    }
+    return a.includes(b) || a.replace(/\s+/g, '').includes(b.replace(/\s+/g, ''));
 }
 
 function addressTarget(memory, to) {
@@ -2151,8 +2162,21 @@ function applyAddress(memory, member, v, ownText, at) {
 // ---- what a character actually said, for checking address words
 // A card that plays several people sends all their lines under the card's name, so "the lines
 // of 깡" are the quotes next to 깡's name: 깡이 말했다 "…", "…" 깡이 웃었다, 깡: …, 깡「…」.
-const SPEECH_VERB_RE = /말했|말하|외쳤|외치|소리쳤|중얼|물었|묻|대답|속삭|웃었|웃으|덧붙|투덜|쏘아|내뱉|言っ|言う|答え|叫ん|呟い|笑っ|said|asked|shouted|whispered/;
-const QUOTE_RE = /「([^」]{1,400})」|『([^』]{1,400})』|"([^"\n]{1,400})"|“([^”]{1,400})”/g;
+// Speech verbs, Korean / Japanese / Chinese / English. In novels most quotes are tagged by a
+// speaker name next to one of these (the first sieve of quote attribution research).
+const SPEECH_VERB_RE = new RegExp([
+    '말했|말하|외쳤|외치|소리쳤|중얼|물었|묻|대답|속삭|웃었|웃으|덧붙|투덜|쏘아|내뱉|대꾸|되물|재촉|다그|타일|빈정|불렀|부르',
+    '言っ|言う|言い|答え|叫ん|叫ぶ|呟い|呟く|つぶや|笑っ|笑う|尋ね|訊ね|聞い|囁い|ささや|怒鳴|告げ|続け|返し|返す|促し|口を開',
+    '说|說|道|问|問|喊|叫|答|笑|嘟囔|喃喃|低声|低聲|开口|開口|吼|骂|罵|叹|嘆|插嘴|追问|追問',
+    '\\b(?:said|says|say|asked|asks|ask|shouted|whispered|replied|replies|muttered|murmured|yelled|cried|called|answered|added|snapped|sighed|laughed|growled|hissed|told|continued|began|exclaimed)\\b',
+].join('|'), 'i');
+// 「…」 『…』 "…" “…” ‘…’ and 'single quotes' that open after a space and close before
+// punctuation (so don't / the boys' bags are not quotes).
+const QUOTE_RE = /「([^」]{1,400})」|『([^』]{1,400})』|"([^"\n]{1,400})"|“([^”]{1,400})”|‘([^’\n]{1,400})’|(?<=^|[\s(—])'([^'\n]{2,400}?)'(?=[\s,.!?;:)—]|$)/g;
+// After a name: it is the subject (깡이 말했다 / 健が言った / 林说) or someone else (린에게 / 美奈に / 对林说).
+const SUBJECT_AFTER_RE = /^(?:은|는|이|가|께서|は|が|も|\s*[，,]?\s*(?:说|說|道|问|問|笑|喊|低声|低聲))/;
+const OTHER_AFTER_RE = /^(?:을|를|에게|한테|께|와|과|랑|하고|의|を|に|へ|と|の)/;
+const OTHER_BEFORE_RE = /(?:对|對|向|跟|朝|冲|衝|和|给|給|to|at|toward|towards)\s*$/i;
 
 function lineBody(line) {
     return String(line || '').replace(/^\[#\d+[^\]]*\]\s*[^:]{1,60}:\s*/, '');
@@ -2163,35 +2187,112 @@ function lineSpeaker(line) {
     return m ? m[1].replace(/\s*\((?:messenger|in-person scene)\)$/, '').trim() : '';
 }
 
-function attributedSpeech(lines, name, allNames) {
-    const target = normName(name);
+// The person a quote is said to (named at its start or end: "린아, …" / "…, Rin." / 「美奈、…」)
+// is not its speaker.
+const VOCATIVE_CACHE = new Map();
+function vocativeIn(text, n) {
+    const t = String(text || '').trim();
+    let res = VOCATIVE_CACHE.get(n);
+    if (!res) {
+        const e = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const tail = '(?:\\s?(?:아|야|씨|님|군|양|선배님?|ちゃん|さん|くん|君|様|さま|先輩|啊|呀))?';
+        res = [new RegExp(`^${e}${tail}\\s*[,，、!！~…]`, 'i'), new RegExp(`[,，、]\\s*${e}${tail}\\s*[.。!！?？~…]*$`, 'i')];
+        if (VOCATIVE_CACHE.size > 2000) VOCATIVE_CACHE.clear();
+        VOCATIVE_CACHE.set(n, res);
+    }
+    return res[0].test(t) || res[1].test(t);
+}
+
+// Picks the speaker of one quote from the names around it. Lower score wins: the distance to
+// the quote, less for a name marked as the subject, more for one marked as the person spoken to.
+function quoteSpeaker(text, before, after, names) {
+    let best = null;
+    let score = Infinity;
+    const tagged = /^\s*(?:라고|하고|며|면서|と|って|[,，]?\s*(?:他|她)?\s*(?:说|說|道))/.test(after);
+    for (const n of names) {
+        if (vocativeIn(text, n)) continue;
+        const ib = before.lastIndexOf(n);
+        if (ib >= 0) {
+            const rest = before.slice(ib + n.length);
+            let s = rest.length;
+            if (OTHER_AFTER_RE.test(rest) || OTHER_BEFORE_RE.test(before.slice(0, ib))) s += 60;
+            else if (SUBJECT_AFTER_RE.test(rest)) s -= 30;
+            if (s < score) { score = s; best = n; }
+        }
+        // A name after the quote is the speaker in "…"라고 깡이 말했다 / 「…」と健が言った /
+        // "…," Kang said / "…," said Kang.
+        const ia = after.indexOf(n);
+        if (ia >= 0) {
+            const gap = after.slice(0, ia);
+            // 苏晴低声道：“…” / 健は言った「…」: a verb that opens the next quote is not this one's tag.
+            const tail = after.slice(ia + n.length, ia + n.length + 16);
+            // "…" 미루가 말했다. "…": the verb leads into 미루's next line. Only a quote ending in a
+            // comma ("Hi," Kang said. "Bye.") keeps a tag that is followed by another quote.
+            const opensNext = /[:：]\s*$|[:：]\s*[「『"“‘]|^[^。.!?！？]*[「『"“‘]/.test(tail)
+                || (!/[,，、]\s*$/.test(text) && /[.。!?！？]\s*[「『"“‘]/.test(after.slice(ia + n.length, ia + n.length + 24)));
+            const verbAfter = SPEECH_VERB_RE.test(tail) && !opensNext;
+            // "…," said Kang: only a verb between the quote and the name, not another quote or
+            // sentence (「…」と健が言った。桜が来た has 桜 after 言った, but 健 said it).
+            const verbBefore = ia <= 20 && SPEECH_VERB_RE.test(gap) && !/[「」『』"“”‘’。.!?！？]/.test(gap.replace(/^[\s,，、]+/, '')) && !names.some(o => o !== n && gap.includes(o));
+            if ((tagged || verbAfter || verbBefore) && !OTHER_AFTER_RE.test(after.slice(ia + n.length))) {
+                // A tag (라고 / と / said Kang) is sure; "…" 린이 웃었다 may be a new sentence.
+                const s = ia - (tagged || verbBefore ? 40 : 10);
+                if (s < score) { score = s; best = n; }
+            }
+        }
+    }
+    return best;
+}
+
+// Simulation and RPG replies carry status windows: "깡: HP 80/100 | 호감도 45 (+5)",
+// "【ステータス】美奈: Lv.12", fenced ``` panels and tables. A "name: value" line there is a
+// record about the person, not something they said.
+const STAT_VALUE_RE = /\d+\s*[\/／]\s*\d+|\d+\s*%|[+＋-]\s*\d+\s*\)|\b(?:HP|MP|SP|EXP|XP|Lv|LV|ATK|DEF|STR|DEX|INT|AGI|LUK)\b|레벨|체력|마나|호감도|好感|好感度|ステータス|状态|狀態|[|│┃┆]/;
+function isStatusValue(v) {
+    const t = String(v || '').trim();
+    return !t || STAT_VALUE_RE.test(t) || /^[\d\s.,:/+\-%()]+$/.test(t);
+}
+
+// The text a character could have said in: without fenced panels and HTML-ish tables.
+function speechBody(body) {
+    return String(body || '').replace(/```[\s\S]*?```/g, '\n').replace(/^\s*[|│┃].*$/gm, '');
+}
+
+// Who said each line in a stretch, worked out once and shared by every character looked up in
+// it (an RPG with a hundred NPCs used to repeat this a hundred times).
+const ATTRIBUTION_CACHE = new WeakMap();
+function quoteAttribution(lines, allNames) {
     const names = [...new Set(allNames.map(n => String(n || '').trim()).filter(n => n.length >= 1))].sort((a, b) => b.length - a.length);
+    const sig = names.join('\u0001');
+    let per = ATTRIBUTION_CACHE.get(lines);
+    if (!per) { per = new Map(); ATTRIBUTION_CACHE.set(lines, per); }
+    if (per.has(sig)) return per.get(sig);
     const out = [];
     for (const line of lines) {
-        const body = lineBody(line);
+        const body = speechBody(lineBody(line));
+        const at = Number((String(line).match(/^\[#(\d+)/) || [])[1] ?? -1);
+        const items = [];
         for (const seg of body.split(/\n| \/ /)) {
             const m = seg.match(/^\s*\**\[?([^:：*\[\]\n]{1,24})\]?\**\s*[:：]\s*(.+)$/);
-            if (m && normName(m[1]) === target) out.push(m[2]);
+            if (m && !isStatusValue(m[2])) items.push({ who: m[1].trim(), text: m[2] });
         }
         QUOTE_RE.lastIndex = 0;
         let q;
         while ((q = QUOTE_RE.exec(body))) {
-            const text = q[1] || q[2] || q[3] || q[4];
-            const before = body.slice(Math.max(0, q.index - 50), q.index);
+            const text = q[1] || q[2] || q[3] || q[4] || q[5] || q[6];
+            const before = body.slice(Math.max(0, q.index - 60), q.index);
             const after = body.slice(q.index + q[0].length, q.index + q[0].length + 40);
-            let best = null;
-            let dist = Infinity;
-            for (const n of names) {
-                const ib = before.lastIndexOf(n);
-                if (ib >= 0 && before.length - ib - n.length < dist) { dist = before.length - ib - n.length; best = n; }
-                // A name after the quote is the speaker only in "…"라고 깡이 말했다 / 「…」と깡が言った.
-                const ia = after.indexOf(n);
-                if (ia >= 0 && ia < dist && (/^\s*(라고|하고|며|면서|と|って)/.test(after) || SPEECH_VERB_RE.test(after.slice(ia + n.length, ia + n.length + 16)))) { dist = ia; best = n; }
-            }
-            if (best && normName(best) === target) out.push(text);
+            items.push({ who: quoteSpeaker(text, before, after, names) || '', text });
         }
+        out.push({ at, items });
     }
-    return out.join('\n');
+    per.set(sig, out);
+    return out;
+}
+
+function attributedSpeech(lines, name, allNames) {
+    const target = normName(name);
+    return quoteAttribution(lines, allNames).flatMap(l => l.items.filter(x => x.who && normName(x.who) === target).map(x => x.text)).join('\n');
 }
 
 // The text an address word for `name` has to appear in: their own messages, the quotes next to
@@ -2223,11 +2324,36 @@ function speechOf(memory, lines, name) {
 // ---- address words found without the model
 // The model sometimes leaves "self" and "calls" out. Common first- and second-person words are
 // easy to count in a character's own lines, so a word used again and again is kept even then.
-const SELF_WORDS = ['わたくし', 'ワタクシ', '俺', 'オレ', 'おれ', '僕', 'ボク', 'ぼく', 'わたし', 'ワタシ', '私', 'あたし', 'アタシ', '儂', 'わし', 'ワシ', '拙者', '吾輩', '我輩', 'わらわ', '妾',
-    '와타쿠시', '와타시', '오레', '보쿠', '아타시', '와시', '셋샤', '와가하이', '와라와', '소인', '본좌', '이몸', '본왕', '소생', '본녀'];
-const YOU_WORDS = ['お前', 'おまえ', 'オマエ', '貴様', 'きさま', 'キサマ', 'てめえ', 'てめぇ', 'テメエ', 'テメェ', 'あなた', 'アナタ', '貴方', '貴女', 'あんた', 'アンタ', 'きみ', 'キミ', 'お主', 'おぬし', 'そなた', '汝',
-    '오마에', '키사마', '테메에', '테메', '아나타', '키미', '오누시', '당신', '자네', '그대', '네놈', '너'];
+// Words differ by language, and some kanji mean something else in Chinese (私 "private", 卿 a
+// title in Japanese), so the Japanese list is used on text with kana and the Chinese list on
+// Han text without kana. Plain 我 / 你 / I / you say nothing about a character and are not kept;
+// marked forms are (role language: 拙者 a samurai, 儂 an old man, 本座 a sect master, 哀家 a
+// dowager, 오레 / 보쿠 written in Hangul).
+const JA_SELF = ['わたくし', 'ワタクシ', '俺様', 'オレ様', 'おれ様', '俺', 'オレ', 'おれ', '僕', 'ボク', 'ぼく', 'わたし', 'ワタシ', '私', 'あたし', 'アタシ', 'あたい', 'アタイ',
+    '儂', 'わし', 'ワシ', '拙者', '拙僧', '小生', 'それがし', '吾輩', '我輩', 'わらわ', '妾', 'おいら', 'オイラ', 'わて', 'ワテ', 'オラ', '朕'];
+const JA_YOU = ['お前', 'おまえ', 'オマエ', 'おめえ', 'オメエ', 'おめー', '貴様', 'きさま', 'キサマ', 'てめえ', 'てめぇ', 'てめー', 'テメエ', 'テメェ', 'テメー',
+    'あなた', 'アナタ', '貴方', '貴女', 'あんた', 'アンタ', 'あんさん', '君', 'きみ', 'キミ', 'お主', 'おぬし', 'そなた', '其方', 'そち', '汝', 'なんじ'];
+const ZH_SELF = ['本座', '本尊', '在下', '老夫', '老子', '朕', '寡人', '本宫', '本宮', '哀家', '本王', '本官', '本公子', '本小姐', '本姑娘', '小的', '奴婢', '奴家', '妾身',
+    '贫道', '貧道', '贫僧', '貧僧', '老衲', '晚辈', '晚輩', '小弟', '小女子', '鄙人', '洒家', '微臣', '末将', '末將', '属下', '屬下', '俺', '吾'];
+const ZH_YOU = ['您', '阁下', '閣下', '足下', '尊驾', '尊駕', '汝', '卿', '爱卿', '愛卿', '施主', '道友', '丫头', '丫頭'];
+const KO_SELF = ['와타쿠시', '와타시', '오레사마', '오레', '보쿠', '아타시', '아타이', '와시', '셋샤', '와가하이', '와라와', '오이라',
+    '소인', '본좌', '이몸', '본왕', '본궁', '과인', '소신', '신첩', '노부', '소생', '본녀'];
+const KO_YOU = ['오마에', '키사마', '테메에', '테메', '아나타', '키미', '오누시', '당신', '자네', '그대', '귀하', '네놈', '너'];
+const SELF_WORDS = [...JA_SELF, ...ZH_SELF, ...KO_SELF];
+const YOU_WORDS = [...JA_YOU, ...ZH_YOU, ...KO_YOU];
+
+function addressWords(text, kind) {
+    const t = String(text || '');
+    const kana = /[\u3040-\u30FF]/.test(t);
+    const han = /[\u4E00-\u9FFF]/.test(t);
+    const ko = kind === 'self' ? KO_SELF : KO_YOU;
+    if (kana) return [...(kind === 'self' ? JA_SELF : JA_YOU), ...ko];
+    if (han) return [...(kind === 'self' ? ZH_SELF : ZH_YOU), ...ko];
+    return ko;
+}
 const KO_TAIL = '(?=$|[\\s,.!?…~"\'」』”)\\]]|은|는|이|가|을|를|도|의|에게|한테|랑|하고|과|와|만|께|야|아|여|이여|라고|말이야|따위|같은|씨)';
+
+const JA_PARTICLE_RE = /[はがをにともでへやよねさ]/;
 
 function countWord(text, w) {
     if (!text) return 0;
@@ -2235,21 +2361,35 @@ function countWord(text, w) {
     const ew = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = hangul ? new RegExp(`(?<![\\uAC00-\\uD7AFA-Za-z])${ew}${KO_TAIL}`, 'g') : new RegExp(ew, 'g');
     let n = 0;
+    const hira = /^[\u3040-\u309F]+$/.test(w);
     for (const m of text.matchAll(re)) {
-        // 君 after a name is "-kun", a name form, not "you".
-        if (w === '君' && /[\u3040-\u30FF\u4E00-\u9FFF]/.test(text[m.index - 1] || '')) continue;
+        const prev = text[m.index - 1] || '';
+        // 君 after a name is "-kun", a name form, not "you" (but 「それは君の」 is "you").
+        if (w === '君' && /[\u3040-\u30FF\u4E00-\u9FFF]/.test(prev) && !JA_PARTICLE_RE.test(prev)) continue;
+        // A hiragana word inside a longer one is not that word: くわしい is not わし.
+        if (hira && /[\u3040-\u309F]/.test(prev) && !JA_PARTICLE_RE.test(prev)) continue;
         n++;
     }
     return n;
 }
 
 function topWord(text, words, min = 2) {
+    const counts = new Map(words.map(w => [w, countWord(text, w)]));
+    // 俺 inside 俺様, 오레 inside 오레사마: count each use once, as the longer word.
+    for (const [w, n] of counts) {
+        if (!n) continue;
+        let inLonger = 0;
+        for (const [l, m] of counts) if (l !== w && m && l.includes(w)) inLonger += m;
+        counts.set(w, Math.max(0, n - inLonger));
+    }
+    // 您 only when it is used as much as plain 你: a few polite turns do not make a habit.
+    if (counts.get('您')) {
+        const plain = (String(text).match(/你/g) || []).length;
+        if (counts.get('您') * 2 < plain) counts.set('您', 0);
+    }
     let best = '';
     let max = 0;
-    for (const w of words) {
-        const n = countWord(text, w);
-        if (n > max) { max = n; best = w; }
-    }
+    for (const [w, n] of counts) if (n > max) { max = n; best = w; }
     return max >= min ? best : '';
 }
 
@@ -2258,9 +2398,9 @@ function topWord(text, words, min = 2) {
 function localAddress(memory, member, text, at, { toUser = false } = {}) {
     if (!member || member.lockSpeech || !text) return { added: [], replaced: [] };
     const v = {};
-    if (!member.self) v.self = topWord(text, SELF_WORDS);
+    if (!member.self) v.self = topWord(text, addressWords(text, 'self'));
     if (toUser) {
-        const you = topWord(text, YOU_WORDS);
+        const you = topWord(text, addressWords(text, 'you'));
         const name1 = ctx().name1;
         if (you && !(member.calls || []).some(c => normName(c.to) === normName(name1))) v.calls = [{ to: name1, term: you }];
     }
@@ -2288,6 +2428,8 @@ function addressLine(member, { names = null } = {}) {
         ];
         parts.push(`calls ${to} "${main.term}"${main.note && main === noted[0] && !plain.length ? ` (${main.note})` : ''}${extra.length ? ` (${extra.join('; ')})` : ''}`);
     }
+    const style = speechStyleLine(member, { names });
+    if (style) parts.push(style);
     return parts.join('; ');
 }
 
@@ -2297,7 +2439,7 @@ function addressNowText(memory) {
     if (!getSettings().addressEnabled || !getSettings().voiceEnabled) return '';
     const present = new Set(presentNames(memory));
     const { name1 } = ctx();
-    let members = (memory.cast || []).filter(m => m.self || m.calls?.length);
+    let members = (memory.cast || []).filter(m => m.self || m.calls?.length || endingsShown(m).length || m.levels?.length);
     if (!members.length) return '';
     if (present.size) {
         const here = members.filter(m => memberNames(m).some(n => present.has(normName(n))));
@@ -2309,7 +2451,7 @@ function addressNowText(memory) {
         return line ? `${m.name}: ${line}` : '';
     }).filter(Boolean);
     if (!lines.length) return '';
-    return `Forms of address (use exactly these words, in this script; they change only when the story changes them): ${lines.join(' | ')}`;
+    return `Forms of address and speech (use exactly these words, in this script, and keep each speech level; they change only when the story changes them): ${lines.join(' | ')}`;
 }
 
 function applyVoices(memory, voices, batch, episodeId = '') {
@@ -2350,6 +2492,7 @@ function applyVoices(memory, voices, batch, episodeId = '') {
             changed++;
         }
     }
+    changed += learnReadings(memory, batch.lines.join('\n'));
     if (getSettings().addressEnabled) changed += localAddressPass(memory, batch, episodeId);
     return changed;
 }
@@ -2370,6 +2513,9 @@ function localAddressPass(memory, batch, episodeId = '') {
         const text = ensemble ? attributedSpeech(batch.lines, member.name, [name1, ...(memory.cast || []).flatMap(memberNames)]) : speechOf(memory, batch.lines, member.name);
         const res = localAddress(memory, member, text, batch.to, { toUser: oneOnOne });
         changed += res.added.length;
+        const styled = speechStylePass(memory, member, speechUnitsOf(memory, batch.lines, member, { ensemble, toUser: oneOnOne }), batch, episodeId);
+        changed += styled;
+        if (styled && !res.added.length && !memory.cast.includes(member)) memory.cast.push(member);
         // A speaker without a card gets one only when something was found.
         if (res.added.length && !memory.cast.includes(member)) memory.cast.push(member);
         for (const r of res.replaced) {
@@ -2536,6 +2682,408 @@ function buildMemoryTextRaw(memory) {
     ].join('\n');
 }
 
+// ---------------------------------------------------------------- names, endings and speech levels across languages
+// Three things a Korean user writing about Japanese or Chinese characters runs into:
+// 1. One person written three ways: さくら in the card, 사쿠라 in the chat, Sakura in an English
+//    summary. And Japanese honorifics written in Hangul (린쨩, 미나상, 깡 군) are a name form,
+//    not a new person.
+// 2. A character's habitual sentence endings (~だぜ, ~でござる, ~냥, ~하오, ~吧) carry the voice
+//    as much as the first-person word, and drift away in long chats.
+// 3. Polite or casual speech toward each person (요 / 습니다 vs 반말, です・ます vs タメ口,
+//    您 vs 你) and the moment it changes (말을 놓다) are story events.
+// All of it is counted from the characters' own lines; nothing here calls the model.
+
+// ---- 1. names across scripts
+const KANA_TABLE = 'あa いi うu えe おo かka きki くku けke こko がga ぎgi ぐgu げge ごgo さsa しshi すsu せse そso ざza じji ずzu ぜze ぞzo たta ちchi つtsu てte とto だda ぢji づzu でde どdo なna にni ぬnu ねne のno はha ひhi ふfu へhe ほho ばba びbi ぶbu べbe ぼbo ぱpa ぴpi ぷpu ぺpe ぽpo まma みmi むmu めme もmo やya ゆyu よyo らra りri るru れre ろro わwa ゐi ゑe をo んn ゔvu';
+let kanaMap = null;
+const hasKana = (t) => /[ぁ-ヺ]/.test(t);
+
+function kanaToRomaji(text) {
+    if (!kanaMap) {
+        kanaMap = new Map();
+        for (const pair of KANA_TABLE.split(' ')) kanaMap.set(pair[0], pair.slice(1));
+    }
+    let out = '';
+    let double = false;
+    for (const raw of String(text || '')) {
+        const code = raw.codePointAt(0);
+        const ch = code >= 0x30A1 && code <= 0x30F6 ? String.fromCodePoint(code - 0x60) : raw;
+        if (ch === 'っ') { double = true; continue; }
+        if (ch === 'ー') { const v = out.match(/[aeiou]$/); if (v) out += v[0]; continue; }
+        const small = { 'ゃ': 'a', 'ゅ': 'u', 'ょ': 'o' }[ch];
+        if (small && /i$/.test(out)) {
+            out = /(sh|ch|j)i$/.test(out) ? out.slice(0, -1) + small : out.slice(0, -1) + 'y' + small;
+            continue;
+        }
+        const smallVowel = { 'ぁ': 'a', 'ぃ': 'i', 'ぅ': 'u', 'ぇ': 'e', 'ぉ': 'o' }[ch];
+        if (smallVowel && /[aeiou]$/.test(out)) { out = out.slice(0, -1) + smallVowel; continue; }
+        const r = kanaMap.get(ch);
+        if (r === undefined) { out += raw; double = false; continue; }
+        out += double && /^[a-z]/.test(r) && !/^[aeiou]/.test(r) ? r[0] + r : r;
+        double = false;
+    }
+    return out;
+}
+
+// Hangul spellings of Japanese sounds that the Korean romanization writes differently.
+const HANGUL_JA = { '츠': 'tsu', '쓰': 'tsu', '쯔': 'tsu', '즈': 'zu', '시': 'shi', '치': 'chi', '지': 'ji', '후': 'fu', '샤': 'sha', '슈': 'shu', '쇼': 'sho', '챠': 'cha', '츄': 'chu', '쵸': 'cho', '쟈': 'ja', '쥬': 'ju', '죠': 'jo' };
+
+// A key for comparing a Japanese name in kana, Hangul and romaji: さくら = 사쿠라 = Sakura,
+// つばさ = 츠바사 = Tsubasa, りょう = 료 = Ryou. Voiced and unvoiced stops are merged (Korean
+// writes か as 가 or 카) and long vowels are shortened.
+function jaNameKey(name) {
+    let t = String(name || '').normalize('NFKC').toLowerCase();
+    t = [...t].map(ch => HANGUL_JA[ch] || ch).join('');
+    t = romanizeHangul(kanaToRomaji(t)).replace(/[^a-z]/g, '');
+    t = t.replace(/eu/g, 'u').replace(/eo/g, 'o').replace(/ae/g, 'e').replace(/wo/g, 'o')
+        .replace(/shi/g, 'si').replace(/chi/g, 'ti').replace(/tsu/g, 'tu').replace(/fu/g, 'hu')
+        .replace(/sh/g, 's').replace(/ch/g, 't').replace(/ts/g, 't').replace(/j/g, 'z').replace(/v/g, 'b')
+        .replace(/[gk]/g, 'k').replace(/[dt]/g, 't').replace(/[bp]/g, 'p').replace(/l/g, 'r')
+        .replace(/ng/g, 'n').replace(/m(?=[pb])/g, 'n')
+        .replace(/ou/g, 'o').replace(/ei/g, 'e').replace(/([aeiou])\1+/g, '$1')
+        .replace(/([^aeiou])\1+/g, '$1');
+    return t.length >= 3 ? t : '';
+}
+
+function sameJapaneseName(a, b) {
+    const x = String(a || '');
+    const y = String(b || '');
+    if (!(hasKana(x) || hasKana(y) || (hasHangul(x) && isLatinName(y)) || (hasHangul(y) && isLatinName(x)))) return false;
+    if (/[一-鿿]/.test(x + y)) return false;
+    const kx = jaNameKey(x);
+    return !!kx && kx === jaNameKey(y);
+}
+
+// Japanese honorifics written in Hangul, and Korean ones: 린쨩, 미나상, 깡 군, 사쿠라 센빠이, 린 씨.
+// Only taken off when what is left is someone already known.
+const HANGUL_HONORIFIC_RE = /\s*(?:쨩|짱|찡|상|사마|군|쿤|센빠이|센파이|센세|선배님?|선생님?|씨|님|양|공|경|오빠|언니|누나|형)$/;
+
+function castFindByHonorific(memory, name) {
+    const raw = String(name || '').trim();
+    if (!hasHangul(raw)) return null;
+    const bare = raw.replace(HANGUL_HONORIFIC_RE, '').trim();
+    if (!bare || bare === raw) return null;
+    const n = normName(bare);
+    return (memory.cast || []).find(m => memberNames(m).some(x => normName(x) === n || sameJapaneseName(x, bare))) || null;
+}
+
+// ---- 2 and 3. what a character says, one quote at a time, with who it is said to
+function speechLang(text) {
+    if (/[가-힯]/.test(text)) return 'ko';
+    if (/[ぁ-ヺ]/.test(text)) return 'ja';
+    if (/[一-鿿]/.test(text)) return 'zh';
+    return '';
+}
+
+function quoteUnits(body) {
+    const out = [];
+    QUOTE_RE.lastIndex = 0;
+    let q;
+    while ((q = QUOTE_RE.exec(body))) out.push({ text: q[1] || q[2] || q[3] || q[4] || q[5] || q[6], index: q.index, end: q.index + q[0].length });
+    return out;
+}
+
+// [{ text, to }] for one character in this stretch. "to" is the person named as the one spoken
+// to in the quote, or the user's character in a one-on-one chat, or '' when unknown.
+function speechUnitsOf(memory, lines, member, { ensemble = false, toUser = false } = {}) {
+    const { name1 } = ctx();
+    const names = [...new Set([name1, ...(memory.cast || []).flatMap(memberNames)].filter(Boolean))].sort((a, b) => b.length - a.length);
+    const mine = new Set(memberNames(member).map(normName));
+    const listener = (text) => names.find(n => !mine.has(normName(n)) && vocativeIn(text, n)) || (toUser ? name1 : '');
+    const units = [];
+    for (const line of lines) {
+        if (ensemble || !mine.has(normName(lineSpeaker(line)))) continue;
+        const body = speechBody(lineBody(line));
+        const at = Number((String(line).match(/^\[#(\d+)/) || [])[1] ?? -1);
+        const qs = quoteUnits(body);
+        // No quotes: a chat-style reply is all speech, minus its status lines.
+        const plain = body.split('\n').filter(l => !(/[:：]/.test(l) && isStatusValue(l.split(/[:：]/).slice(1).join(':'))) && !/^\s*[\[【〔].*[\]】〕]\s*$/.test(l)).join('\n');
+        for (const t of qs.length ? qs.map(x => x.text) : [plain]) units.push({ text: t, to: listener(t), at });
+    }
+    if (ensemble) {
+        for (const l of quoteAttribution(lines, names)) {
+            for (const x of l.items) if (x.who && mine.has(normName(x.who))) units.push({ text: x.text, to: listener(x.text), at: l.at });
+        }
+    }
+    return units;
+}
+
+// ---- 2. sentence endings
+// Endings nearly everyone uses say nothing about a character; what is left is the voice:
+// ~냥, ~하오, ~구먼, ~노라, ~당께 / ~だぜ, ~でござる, ~ですわ, ~のじゃ, ~っす / ~喵, ~嘛, ~哒, ~罢了.
+const COMMON_ENDINGS = {
+    ko: new Set(['다', '요', '어', '아', '야', '지', '네', '니', '까', '고', '게', '해', '냐', '죠', '걸', '데', '래', '자', '라', '나', '가', '서', '면', '는데', '어요', '아요', '해요', '했어', '했다', '니다', '습니다', '세요', '거야', '이야', '잖아', '할게', '없어', '있어', '했지', '이다', '한다', '는다', '줘', '돼', '거든', '구나', '군', '네요', '죠', '래요', '나요', '가요', '까요', '이에요', '예요', '에요', '거예요', '어서', '는', '을', '를', '이', '은', '도', '만', '에', '로', '와', '과', '의']),
+    ja: new Set(['た', 'だ', 'る', 'い', 'ね', 'よ', 'か', 'の', 'す', 'う', 'て', 'で', 'な', 'に', 'は', 'を', 'が', 'も', 'と', 'ます', 'です', 'よね', 'だよ', 'かな', 'ない', 'った', 'てる', 'だね', 'のよ', 'した', 'ました', 'ません', 'でした', 'ですか', 'ますか', 'たい', 'から', 'けど', 'って', 'ている', 'てた', 'んだ', 'のか', 'かい', 'しい', 'さい', 'ださい', 'ください', 'よう', 'ろう', 'だろう', 'でしょう', 'ましょう', 'ている', 'ちゃう', 'だった', 'じゃない', 'ないか', 'なの', 'なんだ', 'るの', 'いる', 'ある', 'する', 'なる', 'くる', 'れる', 'せる']),
+    zh: new Set(['了', '的', '吗', '嗎', '呢', '啊', '吧', '是', '我', '你', '他', '她', '么', '麼', '好', '人', '去', '来', '來', '说', '說', '在', '有', '不', '看', '个', '個', '要', '会', '會', '对', '對']),
+};
+
+function sentenceEndings(text, lang) {
+    const out = [];
+    const sentences = String(text || '').split(/[.!?。！？…~～♡♥☆★\n"“”「」『』()（）]+/).map(s => s.trim()).filter(Boolean);
+    for (const s of sentences) {
+        const tail = s.replace(/[\s,，、ㅋㅎㅠㅜ^;:\-—*]+$/u, '');
+        let word = '';
+        if (lang === 'ko') word = (tail.match(/[가-힯]+$/) || [''])[0];
+        else if (lang === 'ja') word = (tail.match(/[ぁ-ヺー]+$/) || [''])[0];
+        else if (lang === 'zh') word = (tail.match(/[一-鿿]+$/) || [''])[0];
+        if (!word) continue;
+        const max = lang === 'ja' ? 4 : lang === 'zh' ? 2 : 3;
+        // Every suffix length, with what comes before it: an ending is a suffix that follows
+        // different words (가자냥, 먹었다냥), a word is one that does not.
+        // Korean words end in their stem, so the whole word is never an ending; a Japanese or
+        // Chinese tail can be one on its own (、だぜ).
+        const limit = Math.max(1, Math.min(max, lang === 'ko' ? word.length - 1 : word.length));
+        for (let n = 1; n <= limit; n++) {
+            out.push({ end: word.slice(-n), before: word.slice(Math.max(0, word.length - n - 2), word.length - n) });
+        }
+    }
+    return out;
+}
+
+function endingsFromUnits(units) {
+    const byLang = new Map();
+    for (const u of units) {
+        const lang = speechLang(u.text);
+        if (!lang) continue;
+        for (const e of sentenceEndings(u.text, lang)) {
+            const k = `${lang}\u0000${e.end}`;
+            if (!byLang.has(k)) byLang.set(k, { lang, end: e.end, n: 0, before: new Set() });
+            const x = byLang.get(k);
+            x.n++;
+            x.before.add(e.before);
+        }
+    }
+    const found = [...byLang.values()].filter(x => x.n >= 2 && x.before.size >= 2 && !COMMON_ENDINGS[x.lang].has(x.end));
+    // A longer ending that covers almost every use of a shorter one replaces it (だぜ over ぜ).
+    return found.filter(x => !found.some(y => y !== x && y.lang === x.lang && y.end.length > x.end.length && y.end.endsWith(x.end) && y.n >= x.n * 0.7))
+        .map(x => ({ end: x.end, n: x.n }));
+}
+
+function addEndings(member, found) {
+    if (!found.length || member.lockSpeech) return 0;
+    const list = Array.isArray(member.endings) ? member.endings : [];
+    let added = 0;
+    for (const f of found) {
+        const same = list.find(x => x.end === f.end);
+        if (same) same.n += f.n;
+        else { list.push({ end: f.end, n: f.n }); added++; }
+    }
+    // Old habits fade: halve the counts when they grow large, drop what falls to nothing.
+    const total = list.reduce((s, x) => s + x.n, 0);
+    if (total > 200) for (const x of list) x.n = Math.floor(x.n / 2);
+    member.endings = list.filter(x => x.n > 0 || x.manual).sort((a, b) => (Number(!!b.manual) - Number(!!a.manual)) || b.n - a.n).slice(0, 8);
+    return added;
+}
+
+function endingsShown(member) {
+    return (member.endings || []).filter(x => x.manual || x.n >= 3).slice(0, 4).map(x => x.end);
+}
+
+// ---- 3. polite or casual speech toward each person
+const KO_POLITE_RE = /(?:요|니다|니까|세요|죠|시오|소서|옵니다|십시오|습죠)$/;
+const KO_CASUAL_RE = /(?:다|어|아|야|지|냐|니|자|라|래|게|네|걸|까|군|구나|거든|잖아|해|돼|줘|마|봐|와|가|냥)$/;
+const JA_POLITE_RE = /(?:です|ます|でした|ました|ません|ください|ましょう|でしょう|ございます|ござる|ませ|でございます)(?:か|ね|よ|わ|の)?$/;
+const JA_CASUAL_RE = /(?:だ|よ|ね|ぞ|ぜ|さ|な|か|の|る|た|い|う|ろ|れ|じゃん|じゃ|って|わ|もん)$/;
+
+// 고마워, 해, 줘, 봐, 가: a verb ending in a bare -아/-어 vowel with no final consonant.
+function koContracted(t) {
+    const word = (t.match(/[\uAC00-\uD7AF]+$/) || [''])[0];
+    if (word.length < 2) return false;
+    const c = word.codePointAt(word.length - 1) - 0xAC00;
+    return c % 28 === 0 && [0, 1, 4, 6, 9, 10, 14].includes(Math.floor((c % 588) / 28));
+}
+
+function speechLevel(text) {
+    const lang = speechLang(text);
+    let p = 0;
+    let c = 0;
+    if (lang === 'zh') {
+        p = (text.match(/您/g) || []).length;
+        c = (text.match(/你/g) || []).length;
+    } else if (lang === 'ko' || lang === 'ja') {
+        for (const s of String(text).split(/[.!?。！？…~～\n]+/)) {
+            const t = s.replace(/[\s,，、ㅋㅎㅠㅜ♡♥^]+$/u, '');
+            if (!t) continue;
+            if (lang === 'ko' ? KO_POLITE_RE.test(t) : JA_POLITE_RE.test(t)) p++;
+            else if (lang === 'ko' ? KO_CASUAL_RE.test(t) || koContracted(t) : JA_CASUAL_RE.test(t)) c++;
+        }
+    }
+    if (p > c) return 'polite';
+    if (c > p) return 'casual';
+    return '';
+}
+
+const LEVEL_KO = { polite: '존댓말', casual: '반말' };
+
+const levelOf = (p, c) => (p >= c * 2 && p > 0 ? 'polite' : c >= p * 2 && c > 0 ? 'casual' : '');
+
+// One summarized stretch can hold the moment someone drops formality (a status window in every
+// reply makes stretches long), so the lines toward each person are read in order and split
+// where the level changes: polite before, casual after, each side clear on its own.
+function levelRun(seq) {
+    const total = { polite: 0, casual: 0 };
+    for (const x of seq) total[x.lv]++;
+    let best = null;
+    const left = { polite: 0, casual: 0 };
+    for (let i = 0; i < seq.length - 1; i++) {
+        left[seq[i].lv]++;
+        if (seq[i].at === seq[i + 1].at) continue;
+        const a = levelOf(left.polite, left.casual);
+        const b = levelOf(total.polite - left.polite, total.casual - left.casual);
+        const n = i + 1;
+        if (a && b && a !== b && n >= 2 && seq.length - n >= 2) {
+            const clean = (a === 'polite' ? left.polite : left.casual) + (b === 'polite' ? total.polite - left.polite : total.casual - left.casual);
+            if (!best || clean > best.clean) best = { from: a, to: b, at: seq[i + 1].at, clean };
+        }
+    }
+    return { all: levelOf(total.polite, total.casual), split: best, n: seq.length };
+}
+
+function updateLevels(memory, member, units, batch, episodeId) {
+    if (member.lockSpeech) return 0;
+    const byTo = new Map();
+    for (const u of units) {
+        if (!u.to) continue;
+        const lv = speechLevel(u.text);
+        if (!lv) continue;
+        const k = normName(u.to);
+        if (!byTo.has(k)) byTo.set(k, { to: u.to, seq: [] });
+        byTo.get(k).seq.push({ lv, at: u.at ?? -1 });
+    }
+    let changed = 0;
+    member.levels = Array.isArray(member.levels) ? member.levels : [];
+    const shift = (rec, now, at) => {
+        memory.shifts = memory.shifts || [];
+        memory.shifts.push({ id: newId(), kind: 'change', who: member.name, toward: rec.to, before: LEVEL_KO[rec.level], after: LEVEL_KO[now], why: '말씨', start: at >= 0 ? at : batch.from, end: batch.to, episodeId });
+        rec.level = now;
+        rec.since = at >= 0 ? at : batch.from;
+        changed++;
+    };
+    for (const [k, t] of byTo) {
+        if (t.seq.length < 2) continue;
+        t.seq.sort((x, y) => x.at - y.at);
+        const run = levelRun(t.seq);
+        const first = run.split ? run.split.from : run.all;
+        const last = run.split ? run.split.to : run.all;
+        if (!last) continue;
+        let rec = member.levels.find(x => normName(x.to) === k);
+        if (!rec) {
+            rec = { to: t.to, level: first || last, since: batch.from, n: run.n };
+            member.levels.push(rec);
+            changed++;
+        } else {
+            rec.n = (rec.n || 0) + run.n;
+        }
+        if (rec.manual) continue;
+        if (run.split && rec.level === run.split.from) shift(rec, run.split.to, run.split.at);
+        else if (rec.level !== last) shift(rec, last, run.split ? run.split.at : batch.from);
+    }
+    return changed;
+}
+
+function speechStylePass(memory, member, units, batch, episodeId = '') {
+    if (!units.length || member.lockSpeech) return 0;
+    return addEndings(member, endingsFromUnits(units)) + updateLevels(memory, member, units, batch, episodeId);
+}
+
+// For the note to the model: "usual sentence endings ~だぜ, ~じゃねえ" and the level per person.
+function speechStyleLine(member, { names = null } = {}) {
+    const parts = [];
+    const ends = endingsShown(member);
+    if (ends.length) parts.push(`usual sentence endings ${ends.map(e => `"~${e}"`).join(', ')}`);
+    const lv = (member.levels || []).filter(x => !names || names.has(normName(x.to)));
+    if (lv.length) parts.push(lv.slice(0, 4).map(x => `${x.level === 'polite' ? 'polite' : 'casual'} speech to ${x.to}`).join(', '));
+    return parts.join('; ');
+}
+
+function endingsToText(member) {
+    return (member.endings || []).filter(x => x.manual || x.n >= 3).map(x => x.end).join(', ');
+}
+
+function textToEndings(text, old = []) {
+    const words = String(text || '').split(/[,，、\n]/).map(x => x.replace(/^[\s~～]+|\s+$/g, '')).filter(x => x && x.length <= 8).slice(0, 6);
+    return words.map(end => ({ end, n: (old.find(x => x.end === end)?.n) || 3, manual: true }));
+}
+
+function levelsToText(member) {
+    return (member.levels || []).map(x => `${x.to}: ${LEVEL_KO[x.level]}`).join('\n');
+}
+
+function textToLevels(text, old = []) {
+    const out = [];
+    for (const line of String(text || '').split('\n')) {
+        const m = line.match(/^\s*(.+?)\s*[:：]\s*(존댓말|반말|polite|casual)\s*$/i);
+        if (!m) continue;
+        const level = /존댓말|polite/i.test(m[2]) ? 'polite' : 'casual';
+        const prev = old.find(x => normName(x.to) === normName(m[1]));
+        out.push({ ...(prev || {}), to: m[1], level, manual: !prev || prev.level !== level || !!prev.manual });
+    }
+    return out;
+}
+
+// ---- kanji names and their readings
+// 桜 is read さくら, but nothing in the characters says so, and a full kanji dictionary is
+// several megabytes. Japanese text often shows the reading itself (furigana): 桜(さくら),
+// 桜《さくら》, |桜《さくら》, <ruby>桜<rt>さくら</rt></ruby>. Those pairs are collected from the
+// chat and the character card, and a person's kanji name gets its reading as another spelling,
+// so 사쿠라 and Sakura find 桜.
+const RUBY_RES = [
+    /\|?([\u4E00-\u9FFF々〆ヶ]{1,6})[（(《]([\u3041-\u3096\u30A1-\u30FAー・ ]{1,16})[）)》]/g,
+    /<ruby>\s*([\u4E00-\u9FFF々〆ヶ]{1,6})\s*(?:<rp>[^<]*<\/rp>)?\s*<rt>([\u3041-\u3096\u30A1-\u30FAー・ ]{1,16})<\/rt>/g,
+];
+
+function harvestReadings(text) {
+    const out = [];
+    for (const re of RUBY_RES) {
+        re.lastIndex = 0;
+        for (const m of String(text || '').matchAll(re)) out.push([m[1], m[2].replace(/[・ ]/g, '')]);
+    }
+    return out;
+}
+
+function cardReadingText() {
+    const c = ctx();
+    const ch = c.characters?.[c.characterId];
+    return ch ? [ch.name, ch.description, ch.personality, ch.scenario, ch.first_mes].filter(Boolean).join('\n') : '';
+}
+
+function learnReadings(memory, text) {
+    const pairs = harvestReadings(`${text || ''}\n${cardReadingText()}`);
+    if (!pairs.length) return 0;
+    memory.readings = memory.readings && typeof memory.readings === 'object' ? memory.readings : {};
+    let changed = 0;
+    for (const [kanji, kana] of pairs) {
+        if (memory.readings[kanji] === kana) continue;
+        memory.readings[kanji] = kana;
+        changed++;
+    }
+    const keys = Object.keys(memory.readings);
+    if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete memory.readings[k];
+    return changed + applyReadings(memory);
+}
+
+// "佐藤 健" is read from its parts when only the parts were shown: 佐藤(さとう) 健(けん).
+function nameReading(memory, name) {
+    const r = memory.readings || {};
+    if (r[name]) return r[name];
+    const parts = String(name).split(/[\s・]+/).filter(Boolean);
+    if (parts.length > 1 && parts.every(p => r[p])) return parts.map(p => r[p]).join(' ');
+    return '';
+}
+
+function applyReadings(memory) {
+    let changed = 0;
+    for (const m of memory.cast || []) {
+        for (const n of memberNames(m)) {
+            if (!/[\u4E00-\u9FFF]/.test(n || '')) continue;
+            const reading = nameReading(memory, n);
+            if (!reading || memberNames(m).some(x => normName(x) === normName(reading))) continue;
+            m.aliases = [...new Set([...(m.aliases || []), reading])].slice(0, 10);
+            changed++;
+        }
+    }
+    return changed;
+}
 // ---------------------------------------------------------------- established facts (canon)
 // A short list of the facts the rest of the story cannot be understood without. Instead of
 // asking the model to rate every note (it calls everything important), it is asked to pick
@@ -3070,18 +3618,162 @@ function koStem(word) {
 // unrelated scenes look similar (the "29년 전 긴자 대게" kind of recall).
 const KO_FILLER = new Set(['었다', '였다', '했다', '한다', '하는', '하고', '해서', '에서', '으로', '니다', '습니', '는데', '지만', '있다', '있었', '었고', '였고', '하지', '않았', '않고', '것이', '것을', '에게', '라고', '이라', '이었', '였던', '었던', '하며', '면서', '다는', '다고', '한테', '까지', '부터', '처럼', '보다', '같은', '같이', '하게', '도록', '는지', '어요', '아요', '해요', '네요', '군요', '지요', '그리', '그녀', '그는', '그가', '그의', '했고', '하던', '하다', '되었', '되어', '된다', '있는', '없는', '않는', '하면', '이다', '였어', '었어', '했어', '이야', '거야', '는다', '는거', '고는']);
 
+// Traditional to simplified Chinese, one character at a time (陳遠 = 陈远, 記得 = 记得), so a
+// question in one script finds memories written in the other. Common characters only (the
+// simplified side is in the 3,755 most used). Tables generated from OpenCC, Apache License 2.0.
+const T2S_PAIRS = '丟丢並并乾干亂乱亞亚佈布佔占併并來来侖仑侶侣侷局係系俠侠俬私倆俩倉仓個个們们倖幸倫伦偉伟側侧偵侦偽伪傑杰傘伞備备傢家傭佣傳传債债傷伤傾倾僅仅僑侨僕仆僞伪僥侥僱雇價价儀仪儁俊億亿儈侩儉俭儘尽償偿優优儲储兇凶兌兑兒儿內内兩两冊册冪幂凈净凍冻凜凛凱凯別别刪删則则剋克剎刹剛刚剝剥剮剐創创剷铲劃划劄札劇剧劉刘劊刽劍剑劑剂勁劲動动務务勛勋勝胜勞劳勢势勳勋勵励勸劝勻匀匯汇區区協协卹恤卻却卽即厠厕厤历厭厌厲厉參参叄叁叢丛吳吴吶呐呂吕員员唸念問问啓启啞哑啟启喚唤喪丧喫吃喬乔單单喲哟嗆呛嗎吗嗚呜嘆叹嘔呕嘗尝嘩哗嘯啸噁恶噓嘘噴喷噸吨噹当嚇吓嚐尝嚙啮嚥咽嚨咙嚮向嚴严囂嚣囌苏囑嘱囪囱國国圍围園园圓圆圖图團团垻坝埰采執执堅坚堯尧報报場场塊块塗涂塢坞塵尘塹堑墊垫墜坠墮堕墰坛墳坟墻墙墾垦壇坛壓压壘垒壜坛壞坏壟垄壩坝壯壮壺壶壽寿夠够夢梦夥伙夾夹奧奥奪夺奬奖奮奋妝妆姦奸娛娱婁娄婦妇媽妈嬌娇嬰婴嬸婶孃娘孫孙學学孿孪宮宫寀采寢寝實实寧宁審审寫写寬宽寵宠寶宝將将專专尋寻對对導导屆届屍尸屜屉屢屡層层屬属岡冈峯峰島岛峽峡崑昆崗岗崙仑嵗岁嶄崭嶺岭嶼屿嶽岳巋岿巒峦巖岩帥帅師师帳帐帶带幀帧幟帜幣币幫帮幷并幹干幾几庫库廁厕廂厢廄厩廈厦廕荫廚厨廟庙廠厂廢废廣广廬庐廳厅弔吊張张強强彆别彈弹彌弥彎弯彔录彙汇彥彦彫雕彿佛後后徑径從从復复徵征徹彻恆恒恥耻悅悦悶闷悽凄惡恶惱恼愛爱慄栗態态慘惨慚惭慣惯慫怂慮虑慶庆慼戚慾欲憂忧憊惫憐怜憑凭憚惮憤愤憫悯憲宪憶忆懇恳應应懞蒙懲惩懶懒懷怀懸悬懼惧懾慑戀恋戰战戲戏戶户扞捍拋抛拚拼挾挟捨舍捱挨捲卷掃扫掄抡掙挣掛挂採采揀拣揚扬換换揮挥損损搖摇搗捣搧扇搶抢摟搂摯挚摳抠摺折摻掺撈捞撐撑撓挠撣掸撥拨撫抚撲扑撻挞撾挝撿捡擁拥擄掳擇择擊击擋挡擔担據据擠挤擡抬擣捣擬拟擯摈擰拧擱搁擲掷擴扩擺摆擻擞擾扰攆撵攏拢攔拦攙搀攜携攝摄攢攒攣挛攤摊攪搅攬揽敍叙敎教敗败敘叙敵敌數数斂敛斃毙斬斩斷断於于旂旗旣既昇升時时晉晋晝昼暈晕暢畅暫暂曆历曉晓曏向曠旷曬晒書书會会朮术東东枱台枴拐柵栅柺拐査查桿杆條条棄弃棊棋棗枣棟栋棧栈棲栖楊杨楓枫業业極极榘矩榦干榮荣構构槍枪槓杠槳桨樁桩樂乐樑梁樓楼標标樞枢樣样樸朴樹树橋桥機机橢椭橫横檔档檢检檯台檸柠檻槛櫃柜櫥橱櫻樱欄栏權权欽钦歎叹歐欧歡欢歲岁歷历歸归殘残殭僵殲歼殺杀殻壳殼壳毀毁毆殴氈毡氣气氫氢氾泛汎泛汙污決决沒没沖冲況况泝溯洩泄洶汹涼凉淒凄淚泪淨净淩凌淪沦淵渊淺浅渙涣減减渦涡測测渾浑湊凑湧涌湯汤準准溝沟溫温溼湿滄沧滅灭滌涤滙汇滬沪滯滞滲渗滷卤滾滚滿满漁渔漚沤漢汉漣涟漬渍漲涨漸渐漿浆潑泼潔洁潛潜潤润潰溃澀涩澆浇澇涝澗涧澤泽澱淀濁浊濃浓濕湿濘泞濛蒙濟济濤涛濫滥濰潍濱滨濺溅濾滤瀉泻瀋沈瀕濒瀝沥瀰弥瀾澜灑洒灕漓灘滩灣湾灤滦災灾為为烏乌烴烃無无煉炼煙烟煥焕煩烦熒荧熱热熾炽燈灯燒烧燙烫營营燦灿燬毁燭烛燴烩燻熏燼烬爍烁爐炉爛烂爭争爲为爺爷爾尔牀床牆墙牴抵牽牵犢犊犧牺狀状狹狭狽狈猙狰猶犹獃呆獄狱獅狮獎奖獨独獰狞獲获獵猎獸兽獺獭獻献現现琱雕琺珐瑣琐瑤瑶瑩莹瑪玛環环瓊琼甕瓮產产産产畝亩畢毕畫画異异畵画當当疇畴疊叠痙痉痠酸痺痹瘋疯瘍疡瘓痪瘡疮瘧疟療疗癒愈癟瘪癡痴癢痒癥症癬癣癰痈癱瘫發发皁皂皚皑皺皱盃杯盜盗盞盏盡尽監监盤盘盧卢盪荡眞真眾众睏困睜睁瞞瞒矇蒙矚瞩矯矫硃朱硯砚碩硕確确碼码磚砖礎础礙碍礦矿礫砾礬矾祕秘祿禄禍祸禦御禮礼禱祷禿秃稅税稈秆稜棱種种稱称穀谷積积穎颖穢秽穩稳穫获窩窝窪洼窮穷窯窑窺窥竄窜竅窍竈灶竊窃竪竖競竞筆笔筍笋箇个箋笺箚札節节範范築筑篩筛簍篓簑蓑簡简簽签簾帘籃篮籌筹籠笼籤签籬篱籮箩籲吁粧妆粵粤糞粪糧粮糰团糾纠紀纪約约紅红紉纫紋纹納纳紐纽純纯紗纱紙纸級级紛纷紡纺紮扎細细紳绅紹绍終终絃弦組组絆绊結结絕绝絛绦絞绞絡络絢绚給给絨绒統统絲丝絶绝絹绢綁绑綉绣綏绥綑捆經经綜综綠绿綢绸綫线維维綱纲網网綳绷綴缀綵彩綸纶綻绽綽绰綿绵緊紧緑绿緒绪緘缄線线緝缉緞缎締缔緣缘編编緩缓緬缅緯纬練练緻致縛缚縣县縧绦縫缝縮缩縱纵縴纤縷缕總总績绩繃绷織织繕缮繞绕繡绣繩绳繪绘繫系繭茧繳缴繹绎繼继續续纍累纏缠纓缨纔才纖纤纜缆缽钵罈坛罎坛罰罚罵骂罷罢羅罗羣群羨羡義义習习翫玩翹翘聖圣聞闻聯联聰聪聲声聳耸聶聂職职聽听聾聋肅肃脅胁脈脉脣唇脩修脫脱脹胀腎肾腦脑腫肿腳脚腸肠膚肤膠胶膩腻膽胆膿脓臉脸臍脐臘腊臟脏臥卧臨临臺台與与興兴舉举舊旧舖铺舘馆艙舱艦舰艱艰艷艳茲兹荊荆莊庄莖茎莢荚華华菸烟萊莱萬万葉叶著着葦苇葯药葷荤蒐搜蒼苍蓆席蓋盖蓮莲蔔卜蔘参蔣蒋蔥葱蔭荫蕩荡蕪芜蕭萧薊蓟薑姜薔蔷薦荐薩萨薹苔藍蓝藝艺藥药藴蕴藹蔼蘆芦蘇苏蘊蕴蘋苹蘭兰蘿萝處处虛虚虜虏號号虧亏蛻蜕蝕蚀蝦虾蝨虱蝸蜗螞蚂螢萤蟄蛰蟬蝉蟲虫蟻蚁蠅蝇蠍蝎蠟蜡蠱蛊蠶蚕蠻蛮衆众衊蔑術术衕同衚胡衛卫衝冲衞卫衹只袷夹裏里補补裝装裡里製制複复褲裤襖袄襪袜襬摆襯衬襲袭覈核見见規规覓觅視视親亲覺觉覽览觀观觸触訂订訃讣計计訊讯討讨訓训訖讫託托記记訛讹訝讶訟讼訣诀訪访設设許许訴诉診诊註注証证詐诈評评詛诅詞词詠咏詢询詣诣試试詩诗詫诧詭诡話话該该詳详誅诛誇夸誌志認认誕诞誘诱語语誠诚誡诫誣诬誤误誦诵誨诲說说説说誰谁課课誹诽誼谊調调諄谆談谈請请諒谅論论諜谍諧谐諮咨諱讳諷讽諸诸諺谚諾诺謀谋謂谓謄誊謅诌謊谎謎谜謗谤謙谦講讲謝谢謠谣謡谣謬谬謹谨謾谩譁哗證证譏讥識识譚谭譜谱譟噪譭毁譯译議议譴谴護护譽誉讀读變变讒谗讓让讕谰讚赞谿溪豈岂豎竖豐丰豔艳豬猪貍狸貓猫貝贝貞贞負负財财貢贡貧贫貨货販贩貪贪貫贯責责貯贮貳贰貴贵貶贬買买貸贷費费貼贴貿贸賀贺賂赂賃赁賄贿資资賈贾賊贼賒赊賓宾賜赐賞赏賠赔賢贤賣卖賤贱賦赋質质賬账賭赌賴赖賺赚購购賽赛贅赘贈赠贊赞贍赡贏赢贓赃贖赎贛赣贜赃趕赶趙赵趨趋跡迹踐践踰逾踴踊蹟迹蹤踪躊踌躍跃躥蹿軀躯車车軋轧軌轨軍军軒轩軟软軸轴較较載载輓挽輔辅輕轻輛辆輝辉輥辊輩辈輪轮輯辑輸输輻辐輾辗輿舆轄辖轅辕轉转轍辙轎轿轟轰辦办辭辞辮辫辯辩農农迴回逕径這这連连週周進进遊游運运過过達达違违遙遥遜逊遞递遠远遡溯適适遲迟遶绕遷迁選选遺遗遼辽邁迈還还邊边邏逻郵邮鄉乡鄒邹鄖郧鄧邓鄭郑鄰邻鄲郸醖酝醜丑醞酝醣糖醫医醬酱釀酿釁衅釋释釐厘釘钉針针釣钓釦扣釩钒釺钎鈅钥鈉钠鈍钝鈎钩鈔钞鈕钮鈞钧鈡钟鈣钙鈴铃鈾铀鉀钾鉅巨鉆钻鉑铂鉗钳鉚铆鉛铅鉢钵鉤钩鉸铰鉻铬銀银銅铜銑铣銘铭銜衔銥铱銳锐銷销銹锈銻锑鋁铝鋅锌鋇钡鋒锋鋤锄鋪铺鋭锐鋸锯鋼钢錄录錐锥錘锤錠锭錢钱錦锦錨锚錫锡錯错録录錳锰錶表鍁锨鍊炼鍋锅鍍镀鍘铡鍛锻鍬锹鍵键鍺锗鍼针鍾钟鎂镁鎊镑鎌镰鎖锁鎚锤鎢钨鎬镐鎭镇鎮镇鎳镍鏇旋鏈链鏟铲鏡镜鏽锈鐐镣鐘钟鐮镰鐳镭鐵铁鑄铸鑑鉴鑒鉴鑰钥鑲镶鑷镊鑼锣鑽钻鑿凿長长門门閃闪閉闭開开閏闰閑闲閒闲間间閘闸閡阂閣阁閤合閥阀閨闺閩闽閱阅閲阅閹阉閻阎闆板闇暗闊阔闌阑闖闯關关闡阐闢辟陝陕陞升陣阵陰阴陳陈陸陆陽阳隊队階阶隕陨際际隨随險险隱隐隴陇隸隶隻只雖虽雙双雛雏雜杂雞鸡離离難难雲云電电霑沾霧雾靈灵靜静鞏巩鞦秋韆千韋韦韌韧韓韩韻韵響响頁页頂顶頃顷項项順顺須须頌颂預预頑顽頒颁頓顿頗颇領领頤颐頭头頰颊頸颈頹颓頻频頽颓顆颗題题額额顏颜顔颜願愿顛颠類类顧顾顫颤顯显顱颅顴颧風风颱台颳刮飄飘飛飞飢饥飯饭飲饮飼饲飽饱飾饰餃饺餅饼養养餌饵餒馁餓饿餘余餞饯餡馅館馆餬糊餵喂餾馏饅馒饋馈饑饥饒饶饞馋馬马馭驭馮冯馱驮馳驰馴驯駁驳駐驻駒驹駕驾駛驶駝驼駡骂駭骇駱骆駿骏騁骋騎骑騙骗騰腾騷骚騾骡驅驱驕骄驗验驚惊驟骤驢驴骯肮髒脏體体髮发鬆松鬍胡鬚须鬥斗鬧闹鬨哄鬱郁魚鱼魯鲁鮑鲍鮮鲜鯉鲤鯨鲸鰓鳃鱉鳖鱗鳞鳥鸟鳳凤鳴鸣鴉鸦鴕鸵鴛鸳鴦鸯鴨鸭鴻鸿鴿鸽鵑鹃鵝鹅鵬鹏鵰雕鵲鹊鶴鹤鷄鸡鷗鸥鷹鹰鹵卤鹹咸鹼碱鹽盐麗丽麥麦麪面麫面麯曲麴曲麵面麼么麽么黃黄點点黨党黴霉鼕冬齊齐齋斋齒齿齡龄齣出齧啮齲龋龍龙龐庞龔龚龜龟';
+// Japanese shinjitai to the same simplified character (剣 = 劍 = 剑, 円 = 圓 = 圆, 桜 = 櫻 = 樱),
+// so a name or word written the Japanese way meets its Chinese spelling. Characters that are
+// also ordinary simplified Chinese are left alone.
+const JP2S_PAIRS = '両两乗乘亀龟亜亚仏佛仮假伝传価价倹俭児儿円圆処处剣剑剤剂剰剩労劳効效勧劝勲勋単单厳严収收唖哑営营噛啮団团囲围図图圏圈圧压塁垒塩盐増增壊坏壌壤壱壹売卖変变奨奖嬢娘実实寛宽対对専专尭尧巌岩巣巢巻卷帯带帰归庁厅広广廃废弁辨弐贰弾弹従从徳德徴征応应恵惠悩恼悪恶懐怀戦战戯戏払拂抜拔択择拝拜拠据拡扩挿插捜搜掲揭掻搔揺摇摂摄撃击撹搅斉齐斎斋晩晚暁晓暦历曽曾栄荣桜樱桟栈検检楽乐様样権权歓欢歩步歯齿歳岁歴历毎每気气沢泽浄净浜滨涙泪渇渴済济渉涉渓溪満满焼烧犠牺猟猎獣兽畳叠痩瘦発发県县砕碎稲稻穂穗穏稳竜龙粋粹粛肃糸丝経经絵绘継继続续総总縁缘縄绳縦纵繊纤繍绣缶罐聴听脳脑臓脏艶艳芸艺荘庄蔵藏薬药蛍萤蝋蜡覇霸覚觉覧览観观訳译読读譲让豊丰賛赞転转軽轻辺边逓递遅迟酔醉醤酱醸酿釈释鉄铁銭钱鋳铸錬炼関关陥陷険险隠隐雑杂霊灵頴颖頼赖顕显駆驱騒骚験验髄髓髪发鴎鸥鶏鸡鹸碱麹曲麺面黒黑黙默齢龄';
+let t2sMap = null;
+function toSimplified(word) {
+    if (!/[\u4E00-\u9FFF]/.test(word)) return word;
+    if (!t2sMap) {
+        t2sMap = new Map();
+        for (const pairs of [T2S_PAIRS, JP2S_PAIRS]) for (let i = 0; i < pairs.length; i += 2) t2sMap.set(pairs[i], pairs[i + 1]);
+    }
+    let out = '';
+    for (const ch of word) out += t2sMap.get(ch) || ch;
+    return out;
+}
+
+// English word endings, kept light: rings = ring, studies = study, stopped = stop, making = make,
+// and the common irregular past forms. Both the question and the memories go through it, so a
+// rough stem is fine as long as it is the same on both sides.
+const EN_IRREGULAR = { ran: 'run', hid: 'hide', hidden: 'hide', lent: 'lend', broke: 'break', broken: 'break', took: 'take', taken: 'take', gave: 'give', given: 'give', went: 'go', gone: 'go', saw: 'see', seen: 'see', told: 'tell', said: 'say', found: 'find', left: 'leave', met: 'meet', bought: 'buy', brought: 'bring', thought: 'think', felt: 'feel', kept: 'keep', lost: 'lose', made: 'make', stole: 'steal', stolen: 'steal', wore: 'wear', worn: 'wear', wrote: 'write', written: 'write', knew: 'know', known: 'know', fell: 'fall', fallen: 'fall', held: 'hold', fought: 'fight', caught: 'catch', taught: 'teach', sold: 'sell', sent: 'send', spent: 'spend', built: 'build', ate: 'eat', eaten: 'eat', drank: 'drink', swam: 'swim', sang: 'sing', began: 'begin', begun: 'begin', chose: 'choose', chosen: 'choose', forgot: 'forget', forgotten: 'forget', forgave: 'forgive', froze: 'freeze', frozen: 'freeze', hung: 'hang', rode: 'ride', rose: 'rise', shook: 'shake', slept: 'sleep', spoke: 'speak', spoken: 'speak', stood: 'stand', struck: 'strike', swore: 'swear', threw: 'throw', thrown: 'throw', woke: 'wake', won: 'win', children: 'child', men: 'man', women: 'woman', mice: 'mouse', feet: 'foot', teeth: 'tooth', knives: 'knife', wives: 'wife', lives: 'life', wolves: 'wolf' };
+function enStem(w) {
+    if (!/^[a-z]+$/.test(w) || w.length < 4) return w;
+    if (EN_IRREGULAR[w]) w = EN_IRREGULAR[w];
+    else if (w.endsWith('ies') && w.length > 4) w = w.slice(0, -3) + 'y';
+    else if (w.endsWith('ied') && w.length > 4) w = w.slice(0, -3) + 'y';
+    else if (/(?:ss|ch|sh|x|z)es$/.test(w)) w = w.slice(0, -2);
+    else if (w.endsWith('s') && !/(?:ss|us|is)$/.test(w)) w = w.slice(0, -1);
+    else if (w.endsWith('ing') && w.length > 5) w = w.slice(0, -3);
+    else if (w.endsWith('ed') && w.length > 4) w = w.slice(0, -2);
+    if (/([bdfgklmnprtz])\1$/.test(w) && !/(?:ll|ss)$/.test(w)) w = w.slice(0, -1);
+    if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);
+    return w;
+}
+
+// Kanji right before kana is a verb or adjective stem (隠した / 隠す -> 隠) or a name with a
+// particle (蓮は -> 蓮): searchable on its own.
+const JA_STEM_RE = /([\u4E00-\u9FFF]+)(?=[\u3040-\u309F])/g;
+
+// Korean predicates change their ending, not their stem: 받았다, 받은, 받고, 받으며 all hold 받.
+// Search research on Korean finds that a morphological analyzer beats plain n-grams; a full
+// analyzer is too heavy for a browser extension, so the most common endings are taken off and
+// the stem is kept as one more search word (the bigrams stay as they are).
+const KO_ENDINGS = ['었었다', '았었다', '였었다', '했었다', '습니다', '었는데', '았는데', '였는데', '했는데', '었지만', '았지만', '했지만', '었으며', '았으며', '었다가', '았다가', '했다가', '었다', '았다', '였다', '했다', '겠다', '는다', '었고', '았고', '였고', '했고', '었던', '았던', '였던', '했던', '하던', '하는', '하고', '하며', '하면', '해서', '했어', '었어', '았어', '였어', '어서', '아서', '여서', '지만', '면서', '으며', '으면', '는데', '은데', '려고', '으러', '었', '았', '였', '했', '고', '며', '면', '던', '서'];
+
+const KO_COMMON_STEMS = new Set(['있', '없', '하', '되', '됐', '이', '않', '같', '보', '봤', '주', '줬', '가', '갔', '오', '왔', '말', '알', '그렇', '그랬', '어떻', '싶', '들', '나', '난', '했', '했었', '그']);
+
+function koPredicateStem(word) {
+    return koPredicateStems(word)[0] || '';
+}
+
+// Hangul syllable parts: initial, vowel, final (0 = none).
+const koSplit = (ch) => { const c = ch.codePointAt(0) - 0xAC00; return [Math.floor(c / 588), Math.floor((c % 588) / 28), c % 28]; };
+const koJoin = (i, v, f) => String.fromCodePoint(0xAC00 + i * 588 + v * 28 + f);
+const KO_F = { d: 7, l: 8, b: 17, s: 19, ss: 20 };
+const KO_V = { a: 0, ae: 1, eo: 4, yeo: 6, o: 8, wa: 9, wae: 10, oe: 11, u: 13, wo: 14, eu: 18, i: 20 };
+
+// Irregular verbs change the stem itself, in fixed patterns (표준국어대사전 활용 규칙):
+// ㄷ 걷다 -> 걸어, ㅂ 돕다 -> 도와 / 춥다 -> 추워, ㅅ 짓다 -> 지어, 르 모르다 -> 몰라,
+// 으 쓰다 -> 써, and the past tense folded into the vowel (갔다, 봤다, 줬다, 졌다, 됐다).
+// Without a dictionary the stem cannot be known for sure, so every stem the pattern allows is
+// kept; the question and the memories get the same candidates, so they still meet.
+function koPredicateStems(word) {
+    if (!HANGUL_WORD_RE.test(word) || word.length < 2) return [];
+    let rest = '';
+    let removed = '';
+    for (const e of KO_ENDINGS) {
+        if (word.length > e.length && word.endsWith(e)) { rest = word.slice(0, -e.length); removed = e; break; }
+    }
+    // 갔다, 봤고, 몰랐지만: a short ending after a syllable that carries the past tense.
+    if (!rest) {
+        const m = word.match(/^(.+)(다|고|지|서|도|는데|지만)$/);
+        if (m && koSplit(m[1].slice(-1))[2] === KO_F.ss) { rest = m[1]; removed = m[2]; }
+    }
+    if (!rest) return [];
+    const out = [rest];
+    const lastOf = (t) => koSplit(t.slice(-1));
+    let [i, v, f] = lastOf(rest);
+    let contracted = false;
+    if (f === KO_F.ss) {
+        contracted = true;
+        // 갔 -> 가, 왔 -> 와 / 오, 줬 -> 줘 / 주, 졌 -> 져 / 지, 됐 -> 돼 / 되, 했 -> 하.
+        const open = rest.slice(0, -1) + koJoin(i, v, 0);
+        out.push(open);
+        const back = { [KO_V.wa]: KO_V.o, [KO_V.wo]: KO_V.u, [KO_V.yeo]: KO_V.i, [KO_V.wae]: KO_V.oe }[v];
+        if (back !== undefined) out.push(rest.slice(0, -1) + koJoin(i, back, 0));
+        if (i === 18 && v === KO_V.ae) out.push(rest.slice(0, -1) + '하');
+        rest = open;
+        f = 0;
+        removed = '어' + removed;
+    }
+    const prev = rest.length >= 2 ? rest.slice(-2, -1) : '';
+    const vowelEnding = /^[어아었았으은을]/.test(removed);
+    // ㅂ: 도와 -> 돕, 추워 -> 춥, 고마워 -> 고맙.
+    if (prev && i === 11 && (v === KO_V.wa || v === KO_V.wo) && f === 0) {
+        const [pi, pv, pf] = koSplit(prev);
+        if (pf === 0) out.push(rest.slice(0, -2) + koJoin(pi, pv, KO_F.b));
+    }
+    // 르: 몰라 -> 모르, 불러 -> 부르.
+    if (prev && i === 5 && (v === KO_V.a || v === KO_V.eo) && f === 0) {
+        const [pi, pv, pf] = koSplit(prev);
+        if (pf === KO_F.l) out.push(rest.slice(0, -2) + koJoin(pi, pv, 0) + '르');
+    }
+    // 으: 써 -> 쓰, 바빠 -> 바쁘, 아파 -> 아프.
+    if (f === 0 && (v === KO_V.eo || v === KO_V.a) && i !== 11) out.push(rest.slice(0, -1) + koJoin(i, KO_V.eu, 0));
+    if (vowelEnding) {
+        // ㄷ: 걸어 / 걸었다 -> 걷, 들었다 -> 듣, 물었다 -> 묻.
+        if (f === KO_F.l) out.push(rest.slice(0, -1) + koJoin(i, v, KO_F.d));
+        // ㅅ: 지어 -> 짓, 나아 -> 낫, 부어 -> 붓.
+        if (!contracted && f === 0 && [KO_V.i, KO_V.a, KO_V.u].includes(v)) out.push(rest.slice(0, -1) + koJoin(i, v, KO_F.s));
+    }
+    // Verbs in nearly every line (있다, 없다, 하다, 되다 ...) are not worth a search word.
+    return [...new Set(out)].filter(x => x && x !== word && !KO_COMMON_STEMS.has(x));
+}
+
+// Chinese: research on Chinese retrieval finds words combined with single characters better
+// than either alone. Bigrams stand in for words; single characters are added here, minus the
+// function characters found in almost every sentence.
+const ZH_STOP_CHARS = new Set([...'的了是在我你他她它们这那就也都和与而及之其不没有个上下来去说道着过把被让给对向从到为以于很太又还再吗呢吧啊么哪里什谁怎样何']);
+
+// Japanese writes one word several ways (表記ゆれ): リンゴ / りんご, コンピューター / コンピュータ,
+// ヴァイオリン / バイオリン. Folding katakana to hiragana and dropping the long-vowel mark makes
+// these one word for search, the same on both sides.
+const JA_FOLD = { 'ゔぁ': 'ば', 'ゔぃ': 'び', 'ゔ': 'ぶ', 'ゔぇ': 'べ', 'ゔぉ': 'ぼ' };
+function foldKana(word) {
+    let out = '';
+    for (const ch of word) {
+        const c = ch.codePointAt(0);
+        out += c >= 0x30A1 && c <= 0x30F6 ? String.fromCodePoint(c - 0x60) : ch;
+    }
+    return out.replace(/ー/g, '').replace(/ゔ[ぁぃぇぉ]?/g, m => JA_FOLD[m] || 'ぶ');
+}
+
 function tokenize(text) {
     const tokens = [];
-    const words = String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-    for (const word of words) {
+    const words = String(text || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    for (let word of words) {
         if (CJK_RE.test(word)) {
+            word = toSimplified(word);
+            const kana = /[\u3041-\u30FA]/.test(word);
+            if (kana) word = foldKana(word);
             // Character bigrams make Korean particles and unspaced Japanese/Chinese searchable.
             if (word.length <= 2) tokens.push(word);
             const stem = koStem(word);
             if (stem) tokens.push(stem);
+            for (const pred of koPredicateStems(stem || word)) if (pred !== stem) tokens.push(pred);
             for (let i = 0; i < word.length - 1; i++) tokens.push(word.slice(i, i + 2));
+            if (!kana && !/[\uAC00-\uD7AF]/.test(word)) {
+                for (const ch of word) if (!ZH_STOP_CHARS.has(ch) && /[\u4E00-\u9FFF]/.test(ch) && word.length > 2) tokens.push(ch);
+            }
+            if (/[\u3040-\u309F]/.test(word)) for (const m of word.matchAll(JA_STEM_RE)) if (m[1].length <= 2 && m[1] !== word) tokens.push(m[1]);
         } else if (word.length >= 2 && !STOPWORDS.has(word)) {
-            tokens.push(word);
+            tokens.push(enStem(word));
         }
     }
     return tokens;
@@ -3131,7 +3823,9 @@ function bm25Search(corpus, query, limit) {
     // A long query matches almost everything a little. Keep what matches clearly: at least a
     // quarter of the best score, and two different words when the query has several.
     const top = scored[0]?.score || 0;
-    const needHits = queryTokens.length >= 4 ? 2 : 1;
+    // Chinese and Japanese questions split into many overlapping pieces, so "two words" is only
+    // asked for when some result does match two; otherwise the one clear match still counts.
+    const needHits = queryTokens.length >= 4 && scored.some(x => x.hits >= 2) ? 2 : 1;
     return scored.filter(x => x.score >= top * 0.25 && x.hits >= needHits).slice(0, limit).map(x => x.item);
 }
 
@@ -3583,6 +4277,69 @@ function recallCooldown() {
     };
 }
 
+// A person asked about in one script is found in notes written in another: 사쿠라 finds さくら
+// and Sakura, 린쨩 finds 린. Cross-language retrieval research finds named entities are what a
+// translated query most often misses, and transliterating them recovers much of the loss.
+// Every known spelling of each person named in the query is added to it.
+function withNameVariants(memory, query) {
+    const cast = memory?.cast || [];
+    if (!cast.length) return query;
+    const index = nameVariantIndex(cast);
+    const raw = String(query).normalize('NFKC').match(/[\p{L}\p{N}]+/gu) || [];
+    const words = new Set();
+    for (const w of raw) {
+        words.add(w);
+        const st = koStem(w);
+        if (st) words.add(st);
+        if (hasHangul(w)) for (let i = 2; i < w.length; i++) words.add(w.slice(0, i));
+    }
+    const hits = new Set();
+    for (const w of words) {
+        const keys = [normName(w)];
+        if (w.length >= 2) {
+            const jk = jaNameKey(w);
+            if (jk) keys.push(`j:${jk}`);
+            if (hasHangul(w) || isLatinName(w)) { const lk = looseNameKey(w); if (lk) keys.push(`l:${lk}:${hasHangul(w) ? 'h' : 'r'}`); }
+            if (hasHangul(w) && HANGUL_HONORIFIC_RE.test(w)) keys.push(normName(w.replace(HANGUL_HONORIFIC_RE, '')));
+        }
+        for (const k of keys) for (const m of index.get(k) || []) hits.add(m);
+    }
+    if (!hits.size) return query;
+    const extra = [];
+    for (const m of hits) {
+        for (const n of memberNames(m).filter(Boolean)) {
+            if (!raw.some(w => w === n)) extra.push(n);
+            // Spellings the notes may use without having them as aliases: さくら -> sakura, 깡 -> kkang.
+            if (hasKana(n)) extra.push(kanaToRomaji(n));
+            else if (hasHangul(n)) extra.push(romanizeHangul(n));
+        }
+    }
+    return extra.length ? `${query} ${[...new Set(extra)].join(' ')}` : query;
+}
+
+// Every key a name can be met by, built once per cast: the name itself, its kana/Hangul/romaji
+// key, and its loose romanized key for the other script (a Hangul name meets a romanized word
+// and the other way round, as in sameCharacterName).
+let nameIndexCache = { sig: '', index: null };
+function nameVariantIndex(cast) {
+    const sig = cast.map(m => memberNames(m).join('|')).join('\n');
+    if (nameIndexCache.sig === sig) return nameIndexCache.index;
+    const index = new Map();
+    const put = (k, m) => { if (!k) return; if (!index.has(k)) index.set(k, new Set()); index.get(k).add(m); };
+    for (const m of cast) {
+        for (const full of memberNames(m).filter(Boolean)) {
+            for (const n of nameParts(full)) {
+                put(normName(n), m);
+                const jk = jaNameKey(n);
+                if (jk && !/[\u4E00-\u9FFF]/.test(n)) put(`j:${jk}`, m);
+                if (hasHangul(n) || isLatinName(n)) { const lk = looseNameKey(n); if (lk) put(`l:${lk}:${hasHangul(n) ? 'r' : 'h'}`, m); }
+            }
+        }
+    }
+    nameIndexCache = { sig, index };
+    return index;
+}
+
 async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false } = {}) {
     const s = getSettings();
     const maxItems = topK ?? s.recallTopK;
@@ -3613,7 +4370,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     queries.forEach((q, i) => {
         const items = denseLists[i];
         if (Array.isArray(items) && items.length) lists.push(items);
-        lists.push(bm25Search(searchable, q, pool));
+        lists.push(bm25Search(searchable, withNameVariants(memory, q), pool));
     });
 
     // Reciprocal rank fusion, then rerank by relevance, importance and recency.
@@ -4163,9 +4920,9 @@ function taskProfile(task) {
 async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '' } = {}) {
     const s = getSettings();
     // Calls that write memory notes end with the summary-language reminder.
-    const reminder = writesMemory ? languageReminder(writesMemory === 'ledger' ? 'ledger' : 'all') : '';
-    if (reminder) userText = `${userText}\n\n${reminder}`;
     const primary = profileId === undefined ? taskProfile(task) : profileId;
+    const reminder = writesMemory ? [cjkNote(userText, primary), languageReminder(writesMemory === 'ledger' ? 'ledger' : 'all')].filter(Boolean).join('\n') : '';
+    if (reminder) userText = `${userText}\n\n${reminder}`;
     try {
         const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
         noteUsage(task, systemText.length + userText.length, String(out || '').length);
@@ -4549,6 +5306,43 @@ function languageReminder(scope = 'all') {
     if (scope === 'ledger') return `Language: write every ledger value in ${lang}, even where the story is in another language: translate, never copy sentences over. Names stay in the original, and "quote" and "evidence" stay exact copies.`;
     const labels = getSettings().relLabelKorean && getSettings().changesEnabled && !/korean/i.test(lang) ? ' Exception: relation "label" values are in Korean.' : '';
     return `Language: write everything in ${lang}, even where the transcript or earlier notes are in another language: translate, never copy sentences over.${labels} Only names and short exact quotes of dialogue stay in the original.`;
+}
+
+// Korean, Japanese and Chinese leave subjects and objects unsaid ("밥 먹었어?", 「行くぞ」,
+// "走吧"), and models resolving these zero pronouns tend to pick the nearest named person even
+// when it is someone else (research on Chinese zero pronouns: telling large models the omission
+// is there helps; it is the most common way "who did what" goes wrong in Korean summaries too).
+// Honorifics and speech levels carry rank and closeness that a translation into English drops,
+// so when the notes are written in another language they are kept as written.
+// Research on zero pronouns: telling the model about them helps large models and slightly hurts
+// small ones, so it is left out for models whose name says they are small.
+const SMALL_MODEL_RE = /(?:^|[-_/:. ])(?:mini|nano|lite|tiny|small|haiku|[0-9]{1,2}(?:\.[0-9])?b)(?:$|[-_/:. ])/i;
+
+function summaryModelName(profileId) {
+    try {
+        if (profileId) return String(findProfile(profileId)?.model || '');
+        return String(ctx().getChatCompletionModel?.() || '');
+    } catch { return ''; }
+}
+
+function cjkNote(text, profileId = '') {
+    if (!getSettings().cjkHint || SMALL_MODEL_RE.test(summaryModelName(profileId))) return '';
+    const sample = String(text || '').slice(-20000);
+    const ko = (sample.match(/[\uAC00-\uD7AF]/g) || []).length;
+    const ja = (sample.match(/[\u3041-\u30FA]/g) || []).length;
+    const han = (sample.match(/[\u4E00-\u9FFF]/g) || []).length;
+    const total = sample.replace(/\s/g, '').length || 1;
+    // The request also carries English instructions and notes, so the story text is judged by
+    // how much CJK there is, not by its share alone (a CJK character holds a word's worth).
+    const cjk = ko + ja + han;
+    if (cjk < 150 || cjk / total < 0.08) return '';
+    const parts = ['Subjects and objects are often left unstated in Korean, Japanese and Chinese lines. Work out from the context (who is speaking, to whom, what just happened) who did and said each thing, and write that name in the note. Do not assume the nearest name mentioned is the one acting; if it cannot be told, leave it open instead of guessing.'];
+    const lang = fixedSummaryLanguage();
+    const chatLang = ko > ja + han ? 'Korean' : ja > 0 ? 'Japanese' : 'Chinese';
+    if (lang && !lang.includes(chatLang)) {
+        parts.push('Keep forms of address, honorifics and kinship terms exactly as written (선배, 오빠, 형, 씨, 先輩, さん, ちゃん, お兄ちゃん, 师兄, 哥, 您): do not translate them, because they carry rank and closeness. Note when someone switches between polite and casual speech toward a person.');
+    }
+    return parts.join(' ');
 }
 
 // "Keep the language of the text" for steps that rewrite notes, unless a summary language is set.
@@ -5460,8 +6254,8 @@ Reply with only:
 <voice>
 {"speech":"...","quotes":["..."]${s_addr}}
 </voice>${s_addr ? `
-"self": the first-person word ${sp.name} uses for themself in these lines, copied exactly in its script (俺 or 오레, 僕 or 보쿠, 私 or 와타시, 저, 나, 소인 ...); omit if not shown.
-"calls": what ${sp.name} calls each other person in these lines, one object per person and term: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, 너, 당신, 자네), a name with its honorific, a title, a nickname or a pet name. "to" is the person's name (use ${ctx().name1} for the user's character). Add "note" only for a term that is not the usual one (when angry, in private, teasing). Copy the words from the lines; never guess or translate them.` : ''}`;
+"self": the first-person word ${sp.name} uses for themself in these lines, copied exactly in its script (俺 or 오레, 僕 or 보쿠, 私 or 와타시, 拙者, 本座, 在下, 저, 소인 ..., or their own name or a kinship word when they talk about themselves that way: 언니가, お姉ちゃん, 姐姐); omit if not shown or only a plain I / 我 / 나.
+"calls": what ${sp.name} calls each other person in these lines, one object per person and term: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, 您, 阁下, 너, 당신, 자네), a name with its honorific or vocative ending (-씨, -아/-야, -さん, -ちゃん, 小-, 阿-), a kinship word for a non-relative (오빠, 언니, お兄ちゃん, 哥哥), a title (선배, 先輩, 师兄, my lord), a nickname or a pet name. "to" is the person's name (use ${ctx().name1} for the user's character). Add "note" only for a term that is not the usual one (when angry, in private, teasing). Copy the words from the lines; never guess or translate them.` : ''}`;
             const user = `<samples character="${esc(sp.name)}"${sp.total ? ` note="${sp.items.length} of ${sp.total} messages, spread across the whole story"` : ''}>
 ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
 </samples>`;
@@ -5813,7 +6607,7 @@ function voicesFormat() {
 [JSON array, one object per AI-played character who speaks in this transcript; [] if none]
 </voices>
 
-Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 저, 나, 소인, 본좌); omit when not shown or nothing but a plain 'I'>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 너, 당신, 자네, 그대), a name form with its honorific (-씨, -님, -さん, -ちゃん, -君, 선배, 오빠, 형, 언니), a title, a nickname or a pet name>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
+Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
 Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
 "self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
 `;
@@ -7912,7 +8706,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.97';
+const EXT_VERSION = '2.0.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9712,7 +10506,7 @@ function settingsHtml() {
 <div id="lm_settings" class="extension_settings lm-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>🐘 코끼리를 생각하지마</b>
+      <b>🐘 코끼리를 생각하지마 2</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -9820,6 +10614,7 @@ function settingsHtml() {
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
           ${group('함께 챙길 것', '캐해·검수·복선')}
           ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
+          ${checkRow('cjkHint', '주어 생략 안내 (한·중·일)', '한국어·일본어·중국어는 주어를 자주 빼요. 요약할 때 누가 했는지 앞뒤로 따져 이름을 적으라고 알려줘요. 작은 모델(mini·lite·8B 등)에서는 연구상 오히려 헷갈릴 수 있어 저절로 빼요')}
           ${checkRow('addressEnabled', '호칭 기억', '캐릭터가 자기를 부르는 말(보쿠·오레·와타시·저…)과 남을 부르는 말(오마에·키미·○○ 군·애칭·별명)을 대사에서 모아 지키게 해요. 캐해 보존이 켜져 있어야 해요')}
           ${checkRow('previewBeforeSave', '저장 전에 미리보기', '직접 압축할 때마다 결과를 보고 고치거나 다시 요약해요. 자동 압축은 대화가 끊기지 않게 바로 저장해요')}
           ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약을 원본과 한 번 더 대조해서 지어낸 내용이나 빠진 중요 장면을 찾아요. 구간마다 API를 한 번 더 써요')}
@@ -11249,6 +12044,8 @@ function castCard(m) {
     <textarea class="text_pole lm-cast-speech lm-quiet" rows="2" placeholder="예: 반말, 끝을 흐리는 버릇, 화나면 말이 짧아짐">${esc(m.speech)}</textarea></label>
   <div class="lm-cast-field lm-cast-address"><span class="lm-quiet-k">호칭</span><span class="lm-hint">실제 대사에 나온 말만 모아요. 직접 적은 건 요약이 바꾸지 않아요</span>
     <label class="lm-addr-row"><span>자기를 부르는 말</span><input class="text_pole lm-cast-self lm-quiet" value="${esc(m.self || '')}" placeholder="예: 보쿠 · 오레 · 와타시 · 저 · 소인"></label>
+    <label class="lm-addr-row"><span>자주 쓰는 말끝</span><input class="text_pole lm-cast-endings lm-quiet" value="${esc(endingsToText(m))}" placeholder="예: だぜ, でござる, 냥, 하오, 吧"></label>
+    <label class="lm-addr-row lm-addr-calls"><span>존댓말·반말</span><textarea class="text_pole lm-cast-levels lm-quiet" rows="${Math.max(1, Math.min(4, (m.levels || []).length))}" placeholder="한 줄에 하나 · 대상: 반말 또는 존댓말&#10;린: 반말">${esc(levelsToText(m))}</textarea></label>
     <label class="lm-addr-row lm-addr-calls"><span>남을 부르는 말</span><textarea class="text_pole lm-cast-calls lm-quiet" rows="${Math.max(2, Math.min(6, (m.calls || []).length + 1))}" placeholder="한 줄에 하나 · 대상: 호칭 (언제)&#10;깡: 깡 군&#10;깡: 키사마 (화났을 때)&#10;미루: 오마에">${esc(callsToText(m.calls))}</textarea></label>
   </div>
   <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요</span>
@@ -12165,6 +12962,10 @@ function collectManager(root, memory) {
                 speech: card.querySelector('.lm-cast-speech').value.trim(),
                 self: (card.querySelector('.lm-cast-self')?.value ?? original.self ?? '').trim(),
                 calls: card.querySelector('.lm-cast-calls') ? textToCalls(card.querySelector('.lm-cast-calls').value, original.calls || []) : (original.calls || []),
+                endings: card.querySelector('.lm-cast-endings') && card.querySelector('.lm-cast-endings').value.trim() !== endingsToText(original)
+                    ? textToEndings(card.querySelector('.lm-cast-endings').value, original.endings || []) : (original.endings || []),
+                levels: card.querySelector('.lm-cast-levels') && card.querySelector('.lm-cast-levels').value.trim() !== levelsToText(original).trim()
+                    ? textToLevels(card.querySelector('.lm-cast-levels').value, original.levels || []) : (original.levels || []),
                 lockSpeech: card.querySelector('.lm-lock').checked,
                 growth: card.querySelector('.lm-cast-growth').value.split('\n').map(t => t.trim()).filter(Boolean)
                     .map(text => ({ text, at: oldGrowth.get(text) ?? memory.cursor })),
@@ -13862,7 +14663,7 @@ function needsTranslation(memory) {
 // Who calls whom what, as one table: speakers down the side, the people they address across.
 function addressTableHtml(memory) {
     const { name1 } = ctx();
-    const members = (memory.cast || []).filter(m => m.name && (m.self || m.calls?.length));
+    const members = (memory.cast || []).filter(m => m.name && (m.self || m.calls?.length || endingsShown(m).length || m.levels?.length));
     if (!members.length) return '<div class="lm-empty">아직 모인 호칭이 없어요. 압축하면 대사에서 저절로 모이고, 캐릭터 탭의 "원본에서 말투 다시 모으기"로 지난 대화에서 한 번에 모을 수도 있어요.</div>';
     const targets = [];
     const seen = new Set();
@@ -13870,23 +14671,26 @@ function addressTableHtml(memory) {
     if (members.some(m => (m.calls || []).some(c => normName(c.to) === normName(name1)))) add(name1);
     for (const m of memory.cast || []) if (members.some(x => (x.calls || []).some(c => normName(c.to) === normName(m.name)))) add(m.name);
     for (const m of members) for (const c of m.calls || []) add(c.to);
+    for (const m of members) for (const x of m.levels || []) add(x.to);
     const cell = (m, to) => {
         if (normName(m.name) === normName(to)) return '<td class="lm-addr-self">·</td>';
         const list = (m.calls || []).filter(c => normName(c.to) === normName(to))
             .sort((a, b) => (Number(!!a.note) - Number(!!b.note)) || ((b.last ?? -1) - (a.last ?? -1)));
-        if (!list.length) return '<td class="lm-addr-none"></td>';
-        return `<td>${list.map((c, i) => `<span class="lm-addr-term${i ? ' sub' : ''}">${esc(c.term)}${c.note ? `<em>${esc(c.note)}</em>` : ''}</span>`).join('')}</td>`;
+        const lv = (m.levels || []).find(x => normName(x.to) === normName(to));
+        const lvTag = lv ? `<span class="lm-addr-lv ${lv.level}">${LEVEL_KO[lv.level]}</span>` : '';
+        if (!list.length) return lvTag ? `<td>${lvTag}</td>` : '<td class="lm-addr-none"></td>';
+        return `<td>${lvTag}${list.map((c, i) => `<span class="lm-addr-term${i ? ' sub' : ''}">${esc(c.term)}${c.note ? `<em>${esc(c.note)}</em>` : ''}</span>`).join('')}</td>`;
     };
     const cards = members.map(m => {
-        const rows = targets.filter(t => (m.calls || []).some(c => normName(c.to) === normName(t)))
+        const rows = targets.filter(t => (m.calls || []).some(c => normName(c.to) === normName(t)) || (m.levels || []).some(x => normName(x.to) === normName(t)))
             .map(t => `<div class="lm-addr-line"><span class="lm-addr-to">${esc(t)}</span><div class="lm-addr-terms">${cell(m, t).replace(/^<td[^>]*>|<\/td>$/g, '')}</div></div>`).join('');
-        return `<div class="lm-addr-card"><div class="lm-addr-who"><b>${esc(m.name)}</b>${m.self ? `<span class="lm-addr-me">자기: ${esc(m.self)}</span>` : ''}</div>${rows || '<span class="lm-hint">남을 부르는 말은 아직 없어요</span>'}</div>`;
+        return `<div class="lm-addr-card"><div class="lm-addr-who"><b>${esc(m.name)}</b>${m.self ? `<span class="lm-addr-me">자기: ${esc(m.self)}</span>` : ''}${endingsShown(m).length ? `<span class="lm-addr-end">말끝: ${esc(endingsShown(m).map(e => '~' + e).join(' '))}</span>` : ''}</div>${rows || '<span class="lm-hint">남을 부르는 말은 아직 없어요</span>'}</div>`;
     }).join('');
     return `
 <div class="lm-addr-wrap">
   <table class="lm-addr-table">
     <thead><tr><th>말하는 사람</th><th>자기</th>${targets.map(t => `<th>${esc(t)}에게</th>`).join('')}</tr></thead>
-    <tbody>${members.map(m => `<tr><th>${esc(m.name)}</th><td class="lm-addr-me">${esc(m.self || '')}</td>${targets.map(t => cell(m, t)).join('')}</tr>`).join('')}</tbody>
+    <tbody>${members.map(m => `<tr><th>${esc(m.name)}</th><td class="lm-addr-me">${esc(m.self || '')}${endingsShown(m).length ? `<span class="lm-addr-end">말끝 ${esc(endingsShown(m).map(e => '~' + e).join(' '))}</span>` : ''}</td>${targets.map(t => cell(m, t)).join('')}</tr>`).join('')}</tbody>
   </table>
 </div>
 <div class="lm-addr-cards">${cards}</div>`;
@@ -13897,7 +14701,7 @@ async function openAddressTable(memory = getMemory(false)) {
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-addr">
   <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>호칭표</h3></div>
-  <p class="lm-hint lm-pane-intro">가로줄의 인물이 세로줄의 인물을 부르는 말이에요. 작은 글씨는 그 말을 쓰는 때예요. 고치려면 캐릭터 탭의 '호칭' 칸에서 바꾸세요.</p>
+  <p class="lm-hint lm-pane-intro">가로줄의 인물이 세로줄의 인물을 부르는 말이에요. 작은 글씨는 그 말을 쓰는 때, 색깔 표시는 그 사람에게 쓰는 존댓말·반말이에요. 고치려면 캐릭터 탭의 '호칭' 칸에서 바꾸세요.</p>
   ${addressTableHtml(memory)}
 </div>`;
     applyThemeMode(wrap.firstElementChild);

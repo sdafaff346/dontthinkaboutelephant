@@ -392,8 +392,8 @@ Reply with only:
 <voice>
 {"speech":"...","quotes":["..."]${s_addr}}
 </voice>${s_addr ? `
-"self": the first-person word ${sp.name} uses for themself in these lines, copied exactly in its script (俺 or 오레, 僕 or 보쿠, 私 or 와타시, 저, 나, 소인 ...); omit if not shown.
-"calls": what ${sp.name} calls each other person in these lines, one object per person and term: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, 너, 당신, 자네), a name with its honorific, a title, a nickname or a pet name. "to" is the person's name (use ${ctx().name1} for the user's character). Add "note" only for a term that is not the usual one (when angry, in private, teasing). Copy the words from the lines; never guess or translate them.` : ''}`;
+"self": the first-person word ${sp.name} uses for themself in these lines, copied exactly in its script (俺 or 오레, 僕 or 보쿠, 私 or 와타시, 拙者, 本座, 在下, 저, 소인 ..., or their own name or a kinship word when they talk about themselves that way: 언니가, お姉ちゃん, 姐姐); omit if not shown or only a plain I / 我 / 나.
+"calls": what ${sp.name} calls each other person in these lines, one object per person and term: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, 您, 阁下, 너, 당신, 자네), a name with its honorific or vocative ending (-씨, -아/-야, -さん, -ちゃん, 小-, 阿-), a kinship word for a non-relative (오빠, 언니, お兄ちゃん, 哥哥), a title (선배, 先輩, 师兄, my lord), a nickname or a pet name. "to" is the person's name (use ${ctx().name1} for the user's character). Add "note" only for a term that is not the usual one (when angry, in private, teasing). Copy the words from the lines; never guess or translate them.` : ''}`;
             const user = `<samples character="${esc(sp.name)}"${sp.total ? ` note="${sp.items.length} of ${sp.total} messages, spread across the whole story"` : ''}>
 ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
 </samples>`;
