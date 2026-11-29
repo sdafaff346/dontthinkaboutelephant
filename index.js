@@ -101,7 +101,7 @@ const defaultSettings = Object.freeze({
     retries: 2,
     stripHtml: true,
     hideSummarized: true,
-    memoryBudget: 12000,
+    memoryBudget: 8000,
     autoCompact: true,
     protectRecent: 4,
     maxEpisodes: 12,
@@ -129,7 +129,7 @@ const defaultSettings = Object.freeze({
     embedModel: '',
     embedApiUrl: '',
     vectorThreshold: 20,
-    queryTimeoutMs: 8000,
+    queryTimeoutMs: 4000,
     indexRawMessages: true,
     rawChunkMessages: 2,
     rawChunkChars: 1500,
@@ -170,7 +170,7 @@ const defaultSettings = Object.freeze({
     bannedWords: '',
     bannedInChat: true,
     bannedTellModel: false,
-    recallMaxWaitMs: 5000,
+    recallMaxWaitMs: 3000,
     qrMessages: 'aside',
     statusMode: 'auto',
     statusPattern: '',
@@ -2188,7 +2188,38 @@ function timelineText(memory, { lastN = null } = {}) {
         .join('\n\n');
 }
 
+// The memory block is kept near the size limit by tidying when summaries are made, but a big
+// memory (imported, merged, or tidying switched off) used to be sent whole with every reply.
+// Over the limit, send a lighter view: details that matter least go first. The memory itself
+// is not changed.
+function fitMemoryView(memory, budget, build = buildMemoryTextRaw) {
+    const cut = (t, n) => { t = String(t || ''); if (t.length <= n) return t; const i = t.slice(0, n).search(/[.!?。…][^.!?。…]*$/); return `${t.slice(0, i > n * 0.5 ? i + 1 : n)}…`; };
+    const steps = [
+        (v) => ({ ...v, ledger: { ...v.ledger, entries: v.ledger.entries.filter(e => e.pinned || e.importance >= 3 || ['thread', 'relation', 'note'].includes(e.cat)) } }),
+        (v) => ({ ...v, timeline: v.timeline.map((n, i, all) => i < all.length - 6 && (n.importance || 3) <= 3 ? { ...n, text: cut(n.text, 240) } : n) }),
+        (v) => ({ ...v, timeline: v.timeline.map((n, i, all) => i < all.length - 4 ? { ...n, text: cut(n.text, 200) } : n) }),
+        (v) => ({ ...v, ledger: { ...v.ledger, entries: v.ledger.entries.filter(e => e.pinned || e.importance >= 4 || e.cat === 'thread') } }),
+        (v) => ({ ...v, timeline: v.timeline.map((n, i, all) => i < all.length - 4 ? { ...n, text: cut(n.text, 100) } : n) }),
+        (v) => ({ ...v, ledger: { ...v.ledger, entries: [...v.ledger.entries].sort((x, y) => (y.pinned - x.pinned) || (y.importance - x.importance)).slice(0, 60) } }),
+        (v) => ({ ...v, timeline: v.timeline.map((n, i, all) => i < all.length - 8 && (n.importance || 3) < 5 ? { ...n, text: '' } : n) }),
+    ];
+    let view = memory;
+    for (const step of steps) {
+        if (estTokens(build(view)) <= budget) break;
+        view = step(view);
+    }
+    return view;
+}
+
 function buildMemoryText(memory) {
+    if (!memory) return '';
+    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const full = buildMemoryTextRaw(memory);
+    if (estTokens(full) <= budget * 1.1) return full;
+    return buildMemoryTextRaw(fitMemoryView(memory, budget));
+}
+
+function buildMemoryTextRaw(memory) {
     if (!memory) return '';
     const sections = [];
     const frame = frameText(memory.frame);
@@ -2424,6 +2455,15 @@ function canonText(memory) {
 function buildStableMemoryText(memory) {
     if (!memory) return '';
     ensureCheckpoint(memory);
+    // The stable block shows the ledger as of the checkpoint.
+    const base = { ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } };
+    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const full = buildStableMemoryTextRaw(base);
+    if (estTokens(full) <= budget * 1.1) return full;
+    return buildStableMemoryTextRaw(fitMemoryView(base, budget, buildStableMemoryTextRaw));
+}
+
+function buildStableMemoryTextRaw(memory) {
     const sections = [];
     const frame = frameText(memory.frame);
     if (frame) sections.push(`[Story frame]\n${frame}`);
@@ -2433,7 +2473,7 @@ function buildStableMemoryText(memory) {
     if (canon) sections.push(canon);
     if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
     if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText({ scene: {}, entries: memory.checkpoint?.entries || [] });
+    const ledger = ledgerText(memory.ledger);
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
@@ -2444,7 +2484,7 @@ function buildStableMemoryText(memory) {
         cast || promptTemplate('header') !== PROMPT_DEFS.header.text
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
-        'The current scene and anything that changed since this record was written are in the [Now] note near the latest messages; where they differ, [Now] is right.',
+        'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
         '',
         sections.join('\n\n'),
         '</story_memory>',
@@ -6631,11 +6671,14 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         const recent = [];
         let recentTokens = 0;
         let firstShown = messageId;
-        const gapStart = Math.max(0, memory.cursor + 1);
-        const budget = Math.max(2000, Number(s.checkContextTokens) || 12000);
+        // A memo alone only needs what happened since the last memo; it does not need the whole
+        // stretch after the summary, the lorebook or a search.
+        const memoOnly = doState && !doCheck;
+        const gapStart = Math.max(0, (memoOnly ? stateAt(memory) : memory.cursor) + 1);
+        const budget = memoOnly ? 4000 : Math.max(2000, Number(s.checkContextTokens) || 12000);
         let omittedFrom = -1;
         for (let i = messageId - 1; i >= 0; i--) {
-            if (i < gapStart && recent.length >= 12) break;
+            if (i < gapStart && recent.length >= (memoOnly ? 2 : 12)) break;
             if (!chat[i] || isQrMessage(chat[i]) || (chat[i].is_system && !chat[i].extra?.lm_hidden && i >= gapStart)) continue;
             if (i < gapStart && chat[i].is_system) continue;
             const line = messageLine(chat[i], i);
@@ -6649,10 +6692,10 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             firstShown = i;
         }
         const replyLine = messageLine(msg, messageId);
-        const lore = await loreFor(`${recent.slice(-2).join('\n')}\n${replyLine}`, 1200);
+        const lore = memoOnly ? '' : await loreFor(`${recent.slice(-2).join('\n')}\n${replyLine}`, 1200);
         // Earlier moments related to the new reply, from the same search used for recall.
         let past = '';
-        if (memory.cursor >= 0) {
+        if (memory.cursor >= 0 && !memoOnly) {
             try {
                 const { results } = await withTimeout(hybridRecall(memory, [replyLine.slice(0, 1200), recent.slice(-1)[0] || ''], { topK: 6, budget: 1500 }), s.queryTimeoutMs);
                 past = results.map(({ item }) => `- [${rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2)}] ${item.display.replace(/\n+/g, ' / ')}`).join('\n');
@@ -6665,7 +6708,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         const user = [
             frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
             lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
-            `<established_memory>\nSummary of the story up to message #${memory.cursor}. It is older than the recent messages below; where they differ, the recent messages are right.\n${scene ? `Last recorded scene: ${scene}\n\n` : ''}${ledgerText(memory.ledger) || '(empty)'}\n\n${timelineText(memory, { lastN: 2 })}\n</established_memory>`,
+            `<established_memory>\nSummary of the story up to message #${memory.cursor}. It is older than the recent messages below; where they differ, the recent messages are right.\n${scene ? `Last recorded scene: ${scene}\n\n` : ''}${(memoOnly ? ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, `${recent.join('\n')}\n${replyLine}`) }) : ledgerText(memory.ledger)) || '(empty)'}\n\n${timelineText(memory, { lastN: memoOnly ? 1 : 2 })}\n</established_memory>`,
             past && `<related_earlier_moments>\nOlder excerpts found by search, for background only. Anything later overrides them.\n${past}\n</related_earlier_moments>`,
             doVoice && `<cast>\n${castText(memory, { quotes: true })}\n</cast>`,
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
@@ -7494,7 +7537,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.93';
+const EXT_VERSION = '1.9.94';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -8637,7 +8680,7 @@ Reply with one block per entry, using the same id, and nothing else:
 function sectionLimits(memory) {
     const s = getSettings();
     const b = memoryBreakdown(memory);
-    const excess = Math.max(0, estTokens(buildMemoryText(memory)) - s.memoryBudget);
+    const excess = Math.max(0, estTokens(buildMemoryTextRaw(memory)) - s.memoryBudget);
     const floors = { saga: 600, timeline: 0, ledger: Math.floor(s.memoryBudget * 0.15), cast: Math.floor(s.memoryBudget * 0.08) };
     const room = {};
     let sum = 0;
@@ -8769,7 +8812,7 @@ async function compactInternalImpl(chatId, { force }) {
     for (let iteration = 0; iteration < (force ? 60 : 25); iteration++) {
         if (abortController?.signal.aborted || !stillSameChat(chatId)) break;
         const memory = getMemory(true);
-        const overBudget = estTokens(buildMemoryText(memory)) > s.memoryBudget;
+        const overBudget = estTokens(buildMemoryTextRaw(memory)) > s.memoryBudget;
         const forceThisRound = force && iteration === 0;
         let step = null;
         const structural = memory.timeline.filter(n => n.tier === 'episode').length > s.maxEpisodes
