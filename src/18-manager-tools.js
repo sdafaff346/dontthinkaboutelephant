@@ -717,6 +717,10 @@ function collectManager(root, memory) {
                 speech: card.querySelector('.lm-cast-speech').value.trim(),
                 self: (card.querySelector('.lm-cast-self')?.value ?? original.self ?? '').trim(),
                 calls: card.querySelector('.lm-cast-calls') ? textToCalls(card.querySelector('.lm-cast-calls').value, original.calls || []) : (original.calls || []),
+                endings: card.querySelector('.lm-cast-endings') && card.querySelector('.lm-cast-endings').value.trim() !== endingsToText(original)
+                    ? textToEndings(card.querySelector('.lm-cast-endings').value, original.endings || []) : (original.endings || []),
+                levels: card.querySelector('.lm-cast-levels') && card.querySelector('.lm-cast-levels').value.trim() !== levelsToText(original).trim()
+                    ? textToLevels(card.querySelector('.lm-cast-levels').value, original.levels || []) : (original.levels || []),
                 lockSpeech: card.querySelector('.lm-lock').checked,
                 growth: card.querySelector('.lm-cast-growth').value.split('\n').map(t => t.trim()).filter(Boolean)
                     .map(text => ({ text, at: oldGrowth.get(text) ?? memory.cursor })),

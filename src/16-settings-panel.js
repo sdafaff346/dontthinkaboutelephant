@@ -202,7 +202,7 @@ function settingsHtml() {
 <div id="lm_settings" class="extension_settings lm-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>🐘 코끼리를 생각하지마</b>
+      <b>🐘 코끼리를 생각하지마 2</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -310,6 +310,7 @@ function settingsHtml() {
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
           ${group('함께 챙길 것', '캐해·검수·복선')}
           ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
+          ${checkRow('cjkHint', '주어 생략 안내 (한·중·일)', '한국어·일본어·중국어는 주어를 자주 빼요. 요약할 때 누가 했는지 앞뒤로 따져 이름을 적으라고 알려줘요. 작은 모델(mini·lite·8B 등)에서는 연구상 오히려 헷갈릴 수 있어 저절로 빼요')}
           ${checkRow('addressEnabled', '호칭 기억', '캐릭터가 자기를 부르는 말(보쿠·오레·와타시·저…)과 남을 부르는 말(오마에·키미·○○ 군·애칭·별명)을 대사에서 모아 지키게 해요. 캐해 보존이 켜져 있어야 해요')}
           ${checkRow('previewBeforeSave', '저장 전에 미리보기', '직접 압축할 때마다 결과를 보고 고치거나 다시 요약해요. 자동 압축은 대화가 끊기지 않게 바로 저장해요')}
           ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약을 원본과 한 번 더 대조해서 지어낸 내용이나 빠진 중요 장면을 찾아요. 구간마다 API를 한 번 더 써요')}

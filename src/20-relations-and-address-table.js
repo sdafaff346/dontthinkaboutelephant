@@ -602,7 +602,7 @@ function needsTranslation(memory) {
 // Who calls whom what, as one table: speakers down the side, the people they address across.
 function addressTableHtml(memory) {
     const { name1 } = ctx();
-    const members = (memory.cast || []).filter(m => m.name && (m.self || m.calls?.length));
+    const members = (memory.cast || []).filter(m => m.name && (m.self || m.calls?.length || endingsShown(m).length || m.levels?.length));
     if (!members.length) return '<div class="lm-empty">아직 모인 호칭이 없어요. 압축하면 대사에서 저절로 모이고, 캐릭터 탭의 "원본에서 말투 다시 모으기"로 지난 대화에서 한 번에 모을 수도 있어요.</div>';
     const targets = [];
     const seen = new Set();
@@ -610,23 +610,26 @@ function addressTableHtml(memory) {
     if (members.some(m => (m.calls || []).some(c => normName(c.to) === normName(name1)))) add(name1);
     for (const m of memory.cast || []) if (members.some(x => (x.calls || []).some(c => normName(c.to) === normName(m.name)))) add(m.name);
     for (const m of members) for (const c of m.calls || []) add(c.to);
+    for (const m of members) for (const x of m.levels || []) add(x.to);
     const cell = (m, to) => {
         if (normName(m.name) === normName(to)) return '<td class="lm-addr-self">·</td>';
         const list = (m.calls || []).filter(c => normName(c.to) === normName(to))
             .sort((a, b) => (Number(!!a.note) - Number(!!b.note)) || ((b.last ?? -1) - (a.last ?? -1)));
-        if (!list.length) return '<td class="lm-addr-none"></td>';
-        return `<td>${list.map((c, i) => `<span class="lm-addr-term${i ? ' sub' : ''}">${esc(c.term)}${c.note ? `<em>${esc(c.note)}</em>` : ''}</span>`).join('')}</td>`;
+        const lv = (m.levels || []).find(x => normName(x.to) === normName(to));
+        const lvTag = lv ? `<span class="lm-addr-lv ${lv.level}">${LEVEL_KO[lv.level]}</span>` : '';
+        if (!list.length) return lvTag ? `<td>${lvTag}</td>` : '<td class="lm-addr-none"></td>';
+        return `<td>${lvTag}${list.map((c, i) => `<span class="lm-addr-term${i ? ' sub' : ''}">${esc(c.term)}${c.note ? `<em>${esc(c.note)}</em>` : ''}</span>`).join('')}</td>`;
     };
     const cards = members.map(m => {
-        const rows = targets.filter(t => (m.calls || []).some(c => normName(c.to) === normName(t)))
+        const rows = targets.filter(t => (m.calls || []).some(c => normName(c.to) === normName(t)) || (m.levels || []).some(x => normName(x.to) === normName(t)))
             .map(t => `<div class="lm-addr-line"><span class="lm-addr-to">${esc(t)}</span><div class="lm-addr-terms">${cell(m, t).replace(/^<td[^>]*>|<\/td>$/g, '')}</div></div>`).join('');
-        return `<div class="lm-addr-card"><div class="lm-addr-who"><b>${esc(m.name)}</b>${m.self ? `<span class="lm-addr-me">자기: ${esc(m.self)}</span>` : ''}</div>${rows || '<span class="lm-hint">남을 부르는 말은 아직 없어요</span>'}</div>`;
+        return `<div class="lm-addr-card"><div class="lm-addr-who"><b>${esc(m.name)}</b>${m.self ? `<span class="lm-addr-me">자기: ${esc(m.self)}</span>` : ''}${endingsShown(m).length ? `<span class="lm-addr-end">말끝: ${esc(endingsShown(m).map(e => '~' + e).join(' '))}</span>` : ''}</div>${rows || '<span class="lm-hint">남을 부르는 말은 아직 없어요</span>'}</div>`;
     }).join('');
     return `
 <div class="lm-addr-wrap">
   <table class="lm-addr-table">
     <thead><tr><th>말하는 사람</th><th>자기</th>${targets.map(t => `<th>${esc(t)}에게</th>`).join('')}</tr></thead>
-    <tbody>${members.map(m => `<tr><th>${esc(m.name)}</th><td class="lm-addr-me">${esc(m.self || '')}</td>${targets.map(t => cell(m, t)).join('')}</tr>`).join('')}</tbody>
+    <tbody>${members.map(m => `<tr><th>${esc(m.name)}</th><td class="lm-addr-me">${esc(m.self || '')}${endingsShown(m).length ? `<span class="lm-addr-end">말끝 ${esc(endingsShown(m).map(e => '~' + e).join(' '))}</span>` : ''}</td>${targets.map(t => cell(m, t)).join('')}</tr>`).join('')}</tbody>
   </table>
 </div>
 <div class="lm-addr-cards">${cards}</div>`;
@@ -637,7 +640,7 @@ async function openAddressTable(memory = getMemory(false)) {
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-addr">
   <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>호칭표</h3></div>
-  <p class="lm-hint lm-pane-intro">가로줄의 인물이 세로줄의 인물을 부르는 말이에요. 작은 글씨는 그 말을 쓰는 때예요. 고치려면 캐릭터 탭의 '호칭' 칸에서 바꾸세요.</p>
+  <p class="lm-hint lm-pane-intro">가로줄의 인물이 세로줄의 인물을 부르는 말이에요. 작은 글씨는 그 말을 쓰는 때, 색깔 표시는 그 사람에게 쓰는 존댓말·반말이에요. 고치려면 캐릭터 탭의 '호칭' 칸에서 바꾸세요.</p>
   ${addressTableHtml(memory)}
 </div>`;
     applyThemeMode(wrap.firstElementChild);

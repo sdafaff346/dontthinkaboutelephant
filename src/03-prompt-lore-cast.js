@@ -138,8 +138,9 @@ function emptyCastMember(name) {
     return { id: newId(), name: String(name || '').trim(), core: '', speech: '', growth: [], quotes: [], lockSpeech: false };
 }
 
+// ｱﾘｱ = アリア, Ｅｌｅｎａ = Elena, 陳遠 = 陈远: width and script variants are one name.
 function normName(name) {
-    return String(name || '').toLowerCase().replace(/\s+/g, '');
+    return toSimplified(String(name || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
 }
 
 // Summaries written in English often romanize Korean names ("깡" -> "Kkang"), which used to
@@ -186,6 +187,7 @@ function sameCharacterName(a, b) {
     for (const x of nameParts(a)) {
         for (const y of nameParts(b)) {
             if (normName(x) && normName(x) === normName(y)) return true;
+            if (sameJapaneseName(x, y)) return true;
             const cross = (hasHangul(x) && isLatinName(y)) || (hasHangul(y) && isLatinName(x));
             if (!cross) continue;
             const kx = looseNameKey(x);
@@ -208,7 +210,7 @@ function castFind(memory, name) {
     if (loose) {
         loose.aliases = [...new Set([...(loose.aliases || []), String(name).trim()])].slice(0, 8);
     }
-    return loose || null;
+    return loose || castFindByHonorific(memory, name) || null;
 }
 
 function castGet(memory, name) {
@@ -254,6 +256,8 @@ function mergeCastMembers(a, b) {
     const calls = [...(a.calls || [])];
     for (const c of b.calls || []) if (!calls.some(x => normName(x.to) === normName(c.to) && normName(x.term) === normName(c.term))) calls.push(c);
     if (calls.length) a.calls = calls;
+    if (b.endings?.length) addEndings(a, b.endings.map(x => ({ end: x.end, n: x.n })));
+    for (const lv of b.levels || []) if (!(a.levels || []).some(x => normName(x.to) === normName(lv.to))) (a.levels = a.levels || []).push(lv);
 }
 
 // Folds existing duplicates (same character under a Korean and a romanized name) into one.

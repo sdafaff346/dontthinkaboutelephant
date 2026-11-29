@@ -68,9 +68,9 @@ function taskProfile(task) {
 async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '' } = {}) {
     const s = getSettings();
     // Calls that write memory notes end with the summary-language reminder.
-    const reminder = writesMemory ? languageReminder(writesMemory === 'ledger' ? 'ledger' : 'all') : '';
-    if (reminder) userText = `${userText}\n\n${reminder}`;
     const primary = profileId === undefined ? taskProfile(task) : profileId;
+    const reminder = writesMemory ? [cjkNote(userText, primary), languageReminder(writesMemory === 'ledger' ? 'ledger' : 'all')].filter(Boolean).join('\n') : '';
+    if (reminder) userText = `${userText}\n\n${reminder}`;
     try {
         const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
         noteUsage(task, systemText.length + userText.length, String(out || '').length);
@@ -454,6 +454,43 @@ function languageReminder(scope = 'all') {
     if (scope === 'ledger') return `Language: write every ledger value in ${lang}, even where the story is in another language: translate, never copy sentences over. Names stay in the original, and "quote" and "evidence" stay exact copies.`;
     const labels = getSettings().relLabelKorean && getSettings().changesEnabled && !/korean/i.test(lang) ? ' Exception: relation "label" values are in Korean.' : '';
     return `Language: write everything in ${lang}, even where the transcript or earlier notes are in another language: translate, never copy sentences over.${labels} Only names and short exact quotes of dialogue stay in the original.`;
+}
+
+// Korean, Japanese and Chinese leave subjects and objects unsaid ("밥 먹었어?", 「行くぞ」,
+// "走吧"), and models resolving these zero pronouns tend to pick the nearest named person even
+// when it is someone else (research on Chinese zero pronouns: telling large models the omission
+// is there helps; it is the most common way "who did what" goes wrong in Korean summaries too).
+// Honorifics and speech levels carry rank and closeness that a translation into English drops,
+// so when the notes are written in another language they are kept as written.
+// Research on zero pronouns: telling the model about them helps large models and slightly hurts
+// small ones, so it is left out for models whose name says they are small.
+const SMALL_MODEL_RE = /(?:^|[-_/:. ])(?:mini|nano|lite|tiny|small|haiku|[0-9]{1,2}(?:\.[0-9])?b)(?:$|[-_/:. ])/i;
+
+function summaryModelName(profileId) {
+    try {
+        if (profileId) return String(findProfile(profileId)?.model || '');
+        return String(ctx().getChatCompletionModel?.() || '');
+    } catch { return ''; }
+}
+
+function cjkNote(text, profileId = '') {
+    if (!getSettings().cjkHint || SMALL_MODEL_RE.test(summaryModelName(profileId))) return '';
+    const sample = String(text || '').slice(-20000);
+    const ko = (sample.match(/[\uAC00-\uD7AF]/g) || []).length;
+    const ja = (sample.match(/[\u3041-\u30FA]/g) || []).length;
+    const han = (sample.match(/[\u4E00-\u9FFF]/g) || []).length;
+    const total = sample.replace(/\s/g, '').length || 1;
+    // The request also carries English instructions and notes, so the story text is judged by
+    // how much CJK there is, not by its share alone (a CJK character holds a word's worth).
+    const cjk = ko + ja + han;
+    if (cjk < 150 || cjk / total < 0.08) return '';
+    const parts = ['Subjects and objects are often left unstated in Korean, Japanese and Chinese lines. Work out from the context (who is speaking, to whom, what just happened) who did and said each thing, and write that name in the note. Do not assume the nearest name mentioned is the one acting; if it cannot be told, leave it open instead of guessing.'];
+    const lang = fixedSummaryLanguage();
+    const chatLang = ko > ja + han ? 'Korean' : ja > 0 ? 'Japanese' : 'Chinese';
+    if (lang && !lang.includes(chatLang)) {
+        parts.push('Keep forms of address, honorifics and kinship terms exactly as written (선배, 오빠, 형, 씨, 先輩, さん, ちゃん, お兄ちゃん, 师兄, 哥, 您): do not translate them, because they carry rank and closeness. Note when someone switches between polite and casual speech toward a person.');
+    }
+    return parts.join(' ');
 }
 
 // "Keep the language of the text" for steps that rewrite notes, unless a summary language is set.
