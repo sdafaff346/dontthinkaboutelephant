@@ -1,0 +1,31 @@
+// 1.9.92: one click to the recommended setup, and a simple view that really is short.
+'use strict';
+const assert = require('assert');
+const { load } = require('./harness');
+(async () => {
+    const h = load();
+    const T = h.get('({ getSettings, applyRecommended, recommendedChanges, settingsHtml, defaultSettings, ESSENTIAL_SETTINGS })');
+    const s = T.getSettings();
+    assert.strictEqual(T.defaultSettings.autoCompress, false, 'no automatic summaries by default');
+    assert.ok(T.defaultSettings.keepRecent >= 20 && T.defaultSettings.keepRecent <= 30, 'newest 20-30 kept');
+    Object.assign(s, { autoCompress: true, keepRecent: 3, checkContradictions: true, detail: 'concise', profileId: 'p1', language: 'en', bannedWords: '깡', prompts: { rules: 'mine' }, uiShowAll: true });
+    assert.ok(T.recommendedChanges(s).includes('autoCompress'));
+    await T.applyRecommended({ ask: false });
+    assert.strictEqual(s.autoCompress, false);
+    assert.strictEqual(s.keepRecent, T.defaultSettings.keepRecent);
+    assert.strictEqual(s.checkContradictions, false);
+    assert.strictEqual(s.detail, 'detailed');
+    assert.strictEqual(s.profileId, 'p1', 'model kept');
+    assert.strictEqual(s.language, 'en', 'language kept');
+    assert.strictEqual(s.bannedWords, '깡');
+    assert.strictEqual(s.prompts.rules, 'mine', 'prompts kept');
+    assert.strictEqual(s.uiShowAll, false, 'simple view');
+    assert.strictEqual(s.setupDone, true);
+    assert.strictEqual(T.recommendedChanges(s).length, 0);
+    assert.ok(T.ESSENTIAL_SETTINGS.size <= 10, 'short basic list');
+    s.setupDone = false;
+    const html = T.settingsHtml();
+    assert.ok(html.includes('lm_setup_recommended') && html.includes('추천 설정으로 시작'));
+    assert.ok(html.includes('lm_setup_reco_again'));
+    console.log('recommended ok');
+})().catch(e => { console.error(e); process.exit(1); });

@@ -2758,3 +2758,10 @@
 .lm-setup-opt span, .lm-setup-check span { display: grid; gap: 2px; min-width: 0; }
 .lm-setup-opt b, .lm-setup-check b { font-size: 13.5px; color: var(--lm-text); }
 .lm-setup-opt small, .lm-setup-check small { font-size: 12px; line-height: 1.45; color: var(--lm-muted); }
+.lm-showall-links { display: inline-flex; flex-wrap: wrap; gap: 2px 12px; }
+.lm-setup-btns { flex-wrap: wrap; }
+@media (max-width: 520px) {
+  .lm-setup-btns { width: 100%; margin-left: 0; }
+  .lm-setup-btns .lm-btn-primary { flex: 1 1 100%; justify-content: center; }
+  .lm-setup-btns .lm-btn:not(.lm-btn-primary) { flex: 1 1 auto; justify-content: center; }
+}

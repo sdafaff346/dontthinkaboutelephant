@@ -94,7 +94,7 @@ const defaultSettings = Object.freeze({
     systemAsUser: false,
     language: 'chat',
     detail: 'detailed',
-    keepRecent: 20,
+    keepRecent: 24,
     batchMessages: 40,
     batchTokens: 24000,
     maxOutputTokens: 4096,
@@ -4694,7 +4694,7 @@ function reportError(title, err) {
 const COST_LEVELS = {
     save: { label: '아끼기', hint: '요약만 해요. 검수·점검·검색어 늘리기는 꺼요. 무료 키나 한도가 빠듯할 때',
         set: { detail: 'standard', verifySummaries: 'off', liveStateUpdate: false, checkContradictions: false, queryExpansion: false } },
-    normal: { label: '기본', hint: '자세한 요약, 나머지는 필요할 때 직접 켜요. 대부분 이거면 돼요',
+    normal: { label: '기본 (추천)', hint: '자세한 요약, 나머지는 필요할 때 직접 켜요. 대부분 이거면 돼요',
         set: { detail: 'detailed', verifySummaries: 'off', liveStateUpdate: false, checkContradictions: false, queryExpansion: false } },
     careful: { label: '꼼꼼하게', hint: '요약을 원본과 한 번 더 대조하고, 답변 모순 점검·장면 상태 갱신·검색어 늘리기까지 켜요. API를 2~3배 써요',
         set: { detail: 'detailed', verifySummaries: 'flag', liveStateUpdate: true, checkContradictions: true, queryExpansion: true } },
@@ -4754,6 +4754,48 @@ function setupWizardHtml() {
     <label class="lm-setup-check"><input type="checkbox" id="lm_setup_simple" ${s.uiShowAll ? '' : 'checked'}><span><b>자주 쓰는 설정만 보기</b><small>끄면 모든 설정이 보여요</small></span></label>
   </section>
 </div>`;
+}
+
+// "추천 설정": every behaviour setting back to its default, which is meant to work for most
+// chats without touching anything (no automatic summaries; the newest messages kept as they
+// are). What the user chose for their own setup stays: models, summary language, prompts,
+// banned words, setting sets, lorebooks, embeddings and model compatibility switches.
+const RECOMMENDED_KEEP = new Set(['enabled', 'profileId', 'fallbackProfileId', 'perTaskModels', 'taskProfiles', 'language',
+    'softenSensitive', 'includePreset', 'systemAsUser', 'memoryReasoning', 'reasoningRefused',
+    'prompts', 'promptStyle', 'userStyles', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill', 'extraRules',
+    'bannedWords', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase', 'loreBooks',
+    'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'statusPattern',
+    'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont']);
+
+function recommendedChanges(s = getSettings()) {
+    return Object.keys(defaultSettings).filter(k => !RECOMMENDED_KEEP.has(k) && JSON.stringify(s[k]) !== JSON.stringify(defaultSettings[k]));
+}
+
+async function applyRecommended({ ask = true } = {}) {
+    const s = getSettings();
+    const changed = recommendedChanges(s);
+    if (ask) {
+        const ok = await lmConfirm('추천 설정으로', `<p>요약·회상·압축처럼 확장이 움직이는 방식을 추천값으로 맞춰요. ${changed.length ? `지금과 다른 설정 <b>${changed.length}개</b>가 바뀌어요.` : '이미 추천 설정이에요.'}</p>
+<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 답변 점검은 꺼요.</p>
+<p class="lm-hint">요약 모델, 요약 언어, 프롬프트, 금지어, 설정 묶음, 로어북, 임베딩 설정은 그대로예요. 기억 내용은 건드리지 않아요.</p>`);
+        if (!ok) return false;
+    }
+    for (const k of changed) s[k] = structuredClone(defaultSettings[k]);
+    s.uiShowAll = false;
+    s.setupDone = true;
+    ctx().saveSettingsDebounced();
+    const root = document.getElementById('lm_settings');
+    if (root) {
+        root.querySelector('#lm_setup_banner')?.setAttribute('hidden', '');
+        refreshSettingsInputs();
+        const showAll = root.querySelector('#lm_showall');
+        if (showAll) showAll.checked = false;
+        applySimpleView(root);
+    }
+    refreshInjection();
+    updateStatus();
+    toastr.success(changed.length ? `설정 ${changed.length}개를 추천값으로 맞췄어요. 메시지가 쌓이면 압축 버튼을 눌러 주세요.` : '이미 추천 설정이에요.', '추천 설정');
+    return true;
 }
 
 async function openSetupWizard() {
@@ -7407,7 +7449,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.91';
+const EXT_VERSION = '1.9.92';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9228,10 +9270,11 @@ function settingsHtml() {
 
       <div class="lm-setup-banner" id="lm_setup_banner"${s.setupDone ? ' hidden' : ''}>
         <span class="lm-setup-ic">${icon('sparkle')}</span>
-        <div class="lm-setup-text"><b>처음이면 설정 도우미부터</b><span>요약 모델, 채팅 종류, 비용만 고르면 나머지는 알아서 맞춰요. 1분이면 끝나요.</span></div>
+        <div class="lm-setup-text"><b>설정은 안 건드려도 돼요</b><span>'추천 설정으로 시작'을 누르면 바로 쓸 수 있게 맞춰요. 자동 압축은 꺼 두고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 아래 <b>압축</b> 버튼을 누를 때만 해요.</span></div>
         <div class="lm-setup-btns">
-          <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_setup_open">도우미 열기</button>
-          <button type="button" class="lm-link-btn" id="lm_setup_skip">괜찮아요</button>
+          <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_setup_recommended">추천 설정으로 시작</button>
+          <button type="button" class="menu_button lm-btn" id="lm_setup_open">직접 고르기</button>
+          <button type="button" class="lm-link-btn" id="lm_setup_skip">지금 설정 유지</button>
         </div>
       </div>
 
@@ -9284,7 +9327,7 @@ function settingsHtml() {
           <input type="search" class="text_pole" id="lm_setsearch" placeholder="설정 찾기 (예: 모순, 임베딩, 미리보기)" aria-label="설정 찾기" autocomplete="off">
         </div>
         <p class="lm-hint lm-setsearch-empty" id="lm_setsearch_empty" hidden>찾는 설정이 없어요. 다른 말로 찾아보세요.</p>
-        <div class="lm-showall-row"><label class="lm-showall"><input type="checkbox" id="lm_showall"><span>모든 설정 보기</span><em id="lm_showall_count"></em></label><button type="button" class="lm-link-btn" id="lm_setup_again">${icon('sparkle')}설정 도우미</button></div>
+        <div class="lm-showall-row"><label class="lm-showall"><input type="checkbox" id="lm_showall"><span>모든 설정 보기</span><em id="lm_showall_count"></em></label><span class="lm-showall-links"><button type="button" class="lm-link-btn" id="lm_setup_reco_again" title="동작 설정을 추천값으로 되돌려요. 연결·언어·프롬프트·금지어는 그대로예요">${icon('rotate')}추천 설정으로</button><button type="button" class="lm-link-btn" id="lm_setup_again">${icon('sparkle')}설정 도우미</button></span></div>
         <div class="lm-panes">
 
         <section class="lm-pane active" data-lm-pane="summary" role="tabpanel" data-lm-pane-title="요약">
@@ -9299,9 +9342,9 @@ function settingsHtml() {
           ${selectRow('memoryReasoning', '요약 모델의 생각(추론)', selectOptions({ min: '최소로 (권장)', preset: '프로필 프리셋 그대로' }, s.memoryReasoning), s.memoryReasoning, '요약 같은 짧은 작업에 생각을 길게 하면 느리고 빈 답이 나기 쉬워요. 요약 모델을 연결 프로필로 정했을 때 OpenRouter·Google AI Studio·Vertex AI에 "생각 최소"로 요청해요. 모델이 거부하면 알아서 빼고 보내요')}
           ${group('요약 방식', '무엇을 얼마나 자세히 남길지')}
           ${checkRow('softenSensitive', '민감한 장면 순화 (기본 꺼짐)', '꺼져 있으면 모든 장면을 있는 그대로 요약해요. 켜면 야하거나 잔인한 장면을 짧고 덤덤하게 줄여 적어서 검열에 덜 걸리지만, 그만큼 덜 자세히 기억해요')}
-          ${selectRow('language', '요약 언어', selectOptions(LANGUAGES, s.language), s.language, 'English가 토큰을 가장 적게 써요')}
-          ${selectRow('detail', '상세도', selectOptions({ concise: '간결', standard: '보통', detailed: '상세' }, s.detail), s.detail, '상세할수록 오래 기억하지만 토큰이 늘어요')}
-          ${numberRow('keepRecent', '최근 원본 유지', 0, 5000, '이만큼의 최근 메시지는 요약하지 않고 그대로 둬요')}
+          ${selectRow('language', '요약 언어', selectOptions(LANGUAGES, s.language), s.language, '보통은 그대로 두면 돼요. English로 하면 비용이 가장 적고, 기억장에서 한국어로 볼 수 있어요')}
+          ${selectRow('detail', '요약을 얼마나 자세히', selectOptions({ concise: '간결', standard: '보통', detailed: '상세 (추천)' }, s.detail), s.detail, '자세할수록 작은 일도 오래 기억하지만 요약 비용이 늘어요')}
+          ${numberRow('keepRecent', '원문 그대로 남길 최근 메시지', 0, 5000, '추천 20~30. 압축해도 최근 이만큼은 요약하지 않아서 AI가 원문을 그대로 읽어요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_unhide">${icon('undo')}<span>숨긴 메시지 모두 보이기</span></button><span class="lm-hint">이 채팅에서 숨겨진 메시지를 한 번에 다시 보이게 해요. 코끼리가 숨긴 것도, 직접·다른 확장이 숨긴 것도요. 기억은 그대로예요</span></div>
           ${group('QR 메시지', '빠른 답장으로 넣은 메시지')}
           ${selectRow('qrMessages', 'QR·슬래시 명령 메시지', selectOptions(QR_MODES, s.qrMessages === 'comment' ? 'aside' : s.qrMessages), s.qrMessages === 'comment' ? 'aside' : s.qrMessages, '빠른 답장(QR)으로 만든 분석(/comment)과 롤플을 멈추고 만든 번외편(퀴즈, 인터뷰, 만약에 시뮬레이션 같은 것)을 요약·회상·답변 점검에서 빼요. 장면을 넘기거나 이어 쓰게 하는 QR은 그대로 기억해요')}
@@ -9337,8 +9380,8 @@ function settingsHtml() {
 
         <section class="lm-pane" data-lm-pane="auto" role="tabpanel" data-lm-pane-title="자동">
           ${group('자동 압축', '대화가 쌓이면 알아서 요약')}
-          ${checkRow('autoCompress', '자동 압축', '답변이 끝날 때 미요약이 기준만큼 쌓였으면 한 구간을 압축해요')}
-          ${numberRow('autoCompressAt', '자동 압축 기준', 5, 100000, '미요약 메시지가 이만큼 쌓이면')}
+          ${checkRow('autoCompress', '자동 압축', '꺼 두면(추천) 압축 버튼을 누를 때만 요약해요. 켜면 메시지가 아래 개수만큼 쌓일 때마다 저절로 요약해요')}
+          ${numberRow('autoCompressAt', '자동 압축 시작 개수', 5, 100000, '요약 안 된 메시지가 이만큼 쌓이면 자동 압축해요')}
           ${numberRow('remindAt', '압축 알림 기준', 0, 100000, '자동 압축을 끈 경우, 미요약이 이만큼 쌓이면 알려줘요. 0이면 끔')}
           ${group('답변 점검', '새 답변이 기억과 맞는지 확인')}
           ${checkRow('checkContradictions', '모순 검사', '답변이 기억과 다르면 메시지 이름 옆에 ⚠ 표시를 해요')}
@@ -9358,7 +9401,7 @@ function settingsHtml() {
 
         <section class="lm-pane" data-lm-pane="recall" role="tabpanel" data-lm-pane-title="회상">
           ${group('회상', '답변 직전에 지난 장면을 꺼내 넣기')}
-          ${checkRow('recallEnabled', '회상 사용', '답변 직전에 지금 장면과 관련된 과거를 찾아 넣어요')}
+          ${checkRow('recallEnabled', '옛 장면 떠올리기 (회상)', '답변하기 직전에 지금 장면과 관련된 옛 기억을 찾아서 AI에게 같이 보여줘요. 켜 두는 걸 추천해요')}
           ${checkRow('queryExpansion', '돌려 말해도 찾기', '"그때 그 일" 같은 말을 구체적인 검색어로 바꿔요. 답변마다 짧은 호출이 1번 늘어요')}
           ${numberRow('recallMaxWaitMs', '답변 전 최대 대기', 1000, 60000, '답변을 생성하기 전 기억 검색에 쓰는 시간의 상한이에요. 넘으면 키워드 검색 결과만 넣고 바로 답변을 생성해요. 걸린 시간은 활동 기록에 남아요')}
           ${group('옛 문체·금지어', '오래된 기록은 사실만 참고하고 말투는 따라 하지 않게')}
@@ -9375,7 +9418,7 @@ function settingsHtml() {
           ${checkRow('bannedInChat', '최근 대화에서도 빼고 보내기', 'AI에게 보내는 최근 대화에서도 금지어를 빼요. 저장된 채팅은 그대로예요. 이게 없으면 AI가 자기 최근 답변을 보고 같은 말을 또 써요')}
           ${checkRow('bannedTellModel', 'AI에게 금지어 목록 알려주기', '목록을 "쓰지 마"라고 직접 알려줘요. 모델에 따라 오히려 그 단어를 떠올리게 할 수 있어서 기본은 꺼 둬요')}
           ${group('검색 방식', '키워드 검색은 늘 켜져 있어요')}
-          ${checkRow('vectorEnabled', '의미 검색', '끄면 키워드 검색만 해요')}
+          ${checkRow('vectorEnabled', '의미 검색', '같은 뜻을 다른 말로 쓴 장면도 찾아요. 임베딩 설정이 필요해요. 아래 Google 버튼으로 쉽게 켤 수 있어요. 끄면 같은 단어로만 찾아요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_google_recall">${icon('search')}<span>Google 키로 의미 검색 켜기</span></button><span class="lm-hint">Gemini를 Google AI Studio로 쓰면 그 키로 바로 켜져요. 다른 말로 표현된 장면도 찾아요</span></div>
           ${checkRow('autoIndex', '자동 색인', '압축하거나 기억이 바뀔 때마다 알아서 색인을 맞춰요. 끄면 "전체 색인" 버튼을 누를 때만 색인해요 (이미 만든 색인으로 검색은 계속돼요)')}
           ${checkRow('indexAllMessages', '숨긴 메시지까지 전부 색인', '요약 여부와 상관없이, 숨김 처리된 메시지까지 모든 원본 대사를 검색 대상에 넣어요 (최근 원본은 빼고)')}
@@ -9512,11 +9555,11 @@ function settingsHtml() {
 // opening "고급 설정" folds that contain a match. Clicking a tab or clearing the box goes back.
 // Simple view: only the settings most people touch. Everything else (and the 로어북, 넣는 위치,
 // 프롬프트 tabs) appears with "모든 설정 보기", and the settings search always finds everything.
-const ESSENTIAL_SETTINGS = new Set(['perTaskModels', 'language', 'detail', 'keepRecent', 'softenSensitive', 'voiceEnabled',
-    'autoCompress', 'autoCompressAt', 'checkContradictions', 'liveStateUpdate', 'yieldToReply',
-    'recallEnabled', 'vectorEnabled', 'embedSource', 'memoryBudget',
-    'recallRawDialogue', 'bannedWords', 'bannedInChat', 'memoryReasoning', 'canonEnabled']);
-const ESSENTIAL_IDS = new Set(['lm_recall_mute_row', 'lm_taskmodels', 'lm_btn_unhide', 'lm_profile', 'lm_fallback', 'lm_btn_test', 'lm_btn_repeat']);
+// Kept short on purpose: people who find the settings a burden should see one screen of plain
+// choices. The rest is one click away and the search box finds everything.
+const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
+    'autoCompress', 'autoCompressAt', 'recallEnabled', 'vectorEnabled', 'bannedWords']);
+const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
 function applySimpleView(root) {
@@ -9545,7 +9588,10 @@ function applySimpleView(root) {
             else if (child.matches(ITEMS) || child.matches('details.lm-more')) hidden += child.matches('details.lm-more') ? child.querySelectorAll('[data-lm-setting]').length : 1;
         });
         closeGroup();
-        root.querySelector(`.lm-tab[data-lm-tab="${pane.dataset.lmPane}"]`)?.classList.toggle('lm-adv', advPane);
+        // A tab with nothing basic in it is hidden too, so the simple view has only the tabs
+        // that have something to set.
+        const empty = !advPane && ![...pane.children].some(c => (c.matches(ITEMS) || c.matches('.lm-setgroup')) && !c.classList.contains('lm-adv'));
+        root.querySelector(`.lm-tab[data-lm-tab="${pane.dataset.lmPane}"]`)?.classList.toggle('lm-adv', advPane || empty);
     });
     root.classList.toggle('lm-simple', !showAll);
     const count = root.querySelector('#lm_showall_count');
@@ -10053,6 +10099,8 @@ function bindSettings(root) {
     root.querySelector('#lm_btn_search').addEventListener('click', () => openSearchTest());
     root.querySelector('#lm_btn_test').addEventListener('click', () => testConnection());
     root.querySelector('#lm_setup_open')?.addEventListener('click', () => openSetupWizard());
+    root.querySelector('#lm_setup_recommended')?.addEventListener('click', () => applyRecommended({ ask: false }));
+    root.querySelector('#lm_setup_reco_again')?.addEventListener('click', () => applyRecommended({ ask: true }));
     root.querySelector('#lm_setup_again')?.addEventListener('click', () => openSetupWizard());
     root.querySelector('#lm_setup_skip')?.addEventListener('click', () => {
         s.setupDone = true;
@@ -10356,7 +10404,7 @@ function renderLive() {
     const liveMem = hasChat() ? getMemory(false) : null;
     if (liveMem && s.anchorEnabled && liveMem.cursor >= 0) {
         const st = staleness(liveMem);
-        if (st.stale) rows.push(liveRow('warn', '현재 상태', `#${st.at} 기준 · 이후 ${st.newer}개가 더 새것이라 리마인더에서 장면·감정은 빼고 보내요<span class="lm-live-sub">압축하거나 '현재 상태 실시간 갱신'을 켜면 다시 들어가요</span>`, null, 'liveStateUpdate'));
+        if (st.stale && st.newer > (Number(s.keepRecent) || 0) + 20) rows.push(liveRow('idle', '현재 상태', `기억은 #${st.at}까지 · 그 뒤 ${st.newer}개는 최근 대화를 따라가요<span class="lm-live-sub">AI가 옛 장면으로 돌아가지 않게 리마인더에서 장면·감정은 빼고 보내요. 압축하면 다시 들어가요</span>`));
     }
 
     const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && '상태 갱신'].filter(Boolean);
