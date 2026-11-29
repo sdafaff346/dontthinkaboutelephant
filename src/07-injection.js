@@ -274,7 +274,6 @@ function refreshInjection() {
     setExtensionPrompt(PROMPT_KEY_ANCHOR, anchor, POSITIONS.in_chat, s.anchorDepth, false, ROLES.system);
 }
 
-let lastRecall = [];
 
 function withTimeout(promise, ms) {
     let timer;
@@ -366,7 +365,6 @@ async function refreshRecall(recentChat) {
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw: !s.recallRawDialogue, forTurn: true })), queries: 1 };
         }
         const { results, dense, queries } = outcome;
-        lastRecall = results;
         noteRecallTurn(results);
         text = recallText(results);
         const raw = results.filter(r => r.item?.kind === 'raw').length;

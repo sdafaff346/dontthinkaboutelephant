@@ -2339,8 +2339,6 @@ const ZH_YOU = ['您', '阁下', '閣下', '足下', '尊驾', '尊駕', '汝', 
 const KO_SELF = ['와타쿠시', '와타시', '오레사마', '오레', '보쿠', '아타시', '아타이', '와시', '셋샤', '와가하이', '와라와', '오이라',
     '소인', '본좌', '이몸', '본왕', '본궁', '과인', '소신', '신첩', '노부', '소생', '본녀'];
 const KO_YOU = ['오마에', '키사마', '테메에', '테메', '아나타', '키미', '오누시', '당신', '자네', '그대', '귀하', '네놈', '너'];
-const SELF_WORDS = [...JA_SELF, ...ZH_SELF, ...KO_SELF];
-const YOU_WORDS = [...JA_YOU, ...ZH_YOU, ...KO_YOU];
 
 function addressWords(text, kind) {
     const t = String(text || '');
@@ -4709,7 +4707,6 @@ function refreshInjection() {
     setExtensionPrompt(PROMPT_KEY_ANCHOR, anchor, POSITIONS.in_chat, s.anchorDepth, false, ROLES.system);
 }
 
-let lastRecall = [];
 
 function withTimeout(promise, ms) {
     let timer;
@@ -4801,7 +4798,6 @@ async function refreshRecall(recentChat) {
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw: !s.recallRawDialogue, forTurn: true })), queries: 1 };
         }
         const { results, dense, queries } = outcome;
-        lastRecall = results;
         noteRecallTurn(results);
         text = recallText(results);
         const raw = results.filter(r => r.item?.kind === 'raw').length;
@@ -8706,7 +8702,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.0.0';
+const EXT_VERSION = '2.0.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12070,9 +12066,9 @@ function entryRow(entry) {
     </span>
   </div>
   <textarea class="text_pole lm-val lm-quiet" rows="2" placeholder="내용" aria-label="내용">${esc(entry.value)}</textarea>
-  ${['fact', 'note', 'item'].includes(entry.cat) ? `<input class="text_pole lm-known lm-quiet" value="${esc((entry.knownBy || []).join(', '))}" placeholder="아는 인물 · 쉼표로 구분, 비우면 모두 앎" aria-label="아는 인물">` : ''}
+  ${['fact', 'note', 'item'].includes(entry.cat) ? `<input class="text_pole lm-known lm-quiet" value="${esc((entry.knownBy || []).join(', '))}" placeholder="아는 인물 (비우면 모두 앎)" aria-label="아는 인물">` : ''}
   ${entry.cat === 'thread' ? `<input class="text_pole lm-due lm-quiet" value="${esc(entry.due || '')}" placeholder="작중 기한 (예: 보름달 밤까지)" aria-label="기한">` : ''}
-  ${entry.cat === 'relation' ? `<div class="lm-rel-edit"><span class="lm-rel-edit-cap">관계도</span><input class="text_pole lm-rlabel lm-quiet" value="${esc(entry.label || '')}" placeholder="관계도에 쓸 사이 (예: 짝사랑, 오랜 앙숙)" aria-label="관계도에 쓸 사이" maxlength="60"><select class="text_pole lm-rtone lm-quiet-select" aria-label="관계 종류"><option value="">종류</option>${selectOptions(REL_TONES, entry.tone || '').replace(/<option value=""[^>]*>[^<]*<\/option>/, '')}</select></div>` : ''}
+  ${entry.cat === 'relation' ? `<div class="lm-rel-edit"><span class="lm-rel-edit-cap">관계도</span><input class="text_pole lm-rlabel lm-quiet" value="${esc(entry.label || '')}" placeholder="예: 짝사랑" aria-label="관계도에 쓸 사이" maxlength="60"><select class="text_pole lm-rtone lm-quiet-select" aria-label="관계 종류"><option value="">종류</option>${selectOptions(REL_TONES, entry.tone || '').replace(/<option value=""[^>]*>[^<]*<\/option>/, '')}</select></div>` : ''}
 </div>`;
 }
 
@@ -16836,7 +16832,6 @@ function onChatChanged() {
         }
     }
     ctx().setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
-    lastRecall = [];
     const existing = getMemory(false);
     if (existing && existing.tagVersion !== 1) {
         retagFromRanges(existing);
