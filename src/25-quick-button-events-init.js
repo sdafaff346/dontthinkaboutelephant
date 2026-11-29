@@ -146,7 +146,6 @@ function onChatChanged() {
         }
     }
     ctx().setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
-    lastRecall = [];
     const existing = getMemory(false);
     if (existing && existing.tagVersion !== 1) {
         retagFromRanges(existing);

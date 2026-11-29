@@ -256,8 +256,6 @@ const ZH_YOU = ['您', '阁下', '閣下', '足下', '尊驾', '尊駕', '汝', 
 const KO_SELF = ['와타쿠시', '와타시', '오레사마', '오레', '보쿠', '아타시', '아타이', '와시', '셋샤', '와가하이', '와라와', '오이라',
     '소인', '본좌', '이몸', '본왕', '본궁', '과인', '소신', '신첩', '노부', '소생', '본녀'];
 const KO_YOU = ['오마에', '키사마', '테메에', '테메', '아나타', '키미', '오누시', '당신', '자네', '그대', '귀하', '네놈', '너'];
-const SELF_WORDS = [...JA_SELF, ...ZH_SELF, ...KO_SELF];
-const YOU_WORDS = [...JA_YOU, ...ZH_YOU, ...KO_YOU];
 
 function addressWords(text, kind) {
     const t = String(text || '');
