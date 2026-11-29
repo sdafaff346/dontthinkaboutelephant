@@ -60,3 +60,49 @@ const { load, makeChat } = require('./harness');
     assert.ok(html.includes('lm-addr-table') && html.includes('마이 레이디') && html.includes('オレ'));
     console.log('address ok');
 })().catch(e => { console.error(e); process.exit(1); });
+
+// 1.9.96: address words without the model, and the right speaker on a card that plays several people.
+(async () => {
+    // --- one-on-one: the model said nothing, counting still finds 俺 and お前
+    const chat = makeChat(40);
+    for (const i of [21, 23, 25]) { chat[i].name = 'Rin'; chat[i].mes = '「俺はもう行く。お前も来い」 린이 말했다. 너무 늦었다.'; }
+    const h = load({ chat });
+    const T = h.get('({ getSettings, getMemory, runCompress, countWord, attributedSpeech, speechOf })');
+    Object.assign(T.getSettings(), { vectorEnabled: false, retries: 0, voiceEnabled: true, addressEnabled: true, hooksEnabled: false, keepRecent: 5, batchMessages: 60, canonEnabled: false, autoCompact: false, verifySummaries: 'off', eventsEnabled: false });
+    h.state.reply = '<episode>\ntitle: T\nimportance: 3\nkeywords: a\nsummary: Text.\n</episode>\n<ledger>[]</ledger>\n<voices>[]</voices>';
+    await T.runCompress({ all: true });
+    const rin = T.getMemory(false).cast.find(m => m.name === 'Rin');
+    assert.ok(rin, 'speaker gets a card');
+    assert.strictEqual(rin.self, '俺', 'first person counted');
+    assert.ok(rin.calls.some(c => c.to === 'Me' && c.term === 'お前'), 'you = the user in a one-on-one');
+    assert.strictEqual(T.countWord('너무 늦었어. 너는 몰라. 너, 이리 와.', '너'), 2, '너무 is not 너');
+    assert.strictEqual(T.countWord('田中君はどこ? 君が好き', '君'), 1, '-kun after a name is not you');
+    assert.strictEqual(T.countWord('오레오 먹을래. 오레는 간다', '오레'), 1, 'not inside other words');
+
+    // --- a card that plays several people: lines go to whoever is next to them
+    const lines = [
+        '[#10] GM: 깡이 칼을 뽑았다. "오마에, 거기 서!" 린은 고개를 저었다. "보쿠는 안 가."\n미루: 키사마들 그만해.',
+    ];
+    const names = ['Me', '깡', '린', '미루'];
+    assert.ok(T.attributedSpeech(lines, '깡', names).includes('오마에') && !T.attributedSpeech(lines, '깡', names).includes('보쿠'), '깡 gets his own line');
+    assert.ok(T.attributedSpeech(lines, '린', names).includes('보쿠는 안 가'), '린 too');
+    assert.ok(T.attributedSpeech(lines, '미루', names).includes('키사마들'), 'script-style line');
+
+    const chat2 = makeChat(40);
+    chat2.forEach((m, i) => { if (!m.is_user) m.name = 'GM'; });
+    chat2[21].mes = '깡이 웃었다. "오마에는 몰라도 돼." 린은 "보쿠가 할게"라고 했다.';
+    const h2 = load({ chat: chat2 });
+    h2.context.name2 = 'GM';
+    const T2 = h2.get('({ getSettings, getMemory, runCompress })');
+    Object.assign(T2.getSettings(), { vectorEnabled: false, retries: 0, voiceEnabled: true, addressEnabled: true, hooksEnabled: false, keepRecent: 5, batchMessages: 60, canonEnabled: false, autoCompact: false, verifySummaries: 'off', eventsEnabled: false });
+    const m2 = T2.getMemory(true);
+    m2.frame.cardKind = 'ensemble';
+    m2.cast = [{ id: 'a', name: '깡', core: 'x', speech: '', growth: [], quotes: [], lockSpeech: false }, { id: 'b', name: '린', core: 'y', speech: '', growth: [], quotes: [], lockSpeech: false }];
+    // The model mixes them up: says 깡 calls himself 보쿠 (that is 린's line).
+    h2.state.reply = '<episode>\ntitle: T\nimportance: 3\nkeywords: a\nsummary: Text.\n</episode>\n<ledger>[]</ledger>\n<voices>[{"name":"깡","quotes":[],"self":"보쿠"},{"name":"린","quotes":[],"self":"보쿠"}]</voices>';
+    await T2.runCompress({ all: true });
+    const after = T2.getMemory(false);
+    assert.ok(!after.cast.find(m => m.name === '깡').self, "깡 does not get 린's word");
+    assert.strictEqual(after.cast.find(m => m.name === '린').self, '보쿠');
+    console.log('address local ok');
+})().catch(e => { console.error(e); process.exit(1); });

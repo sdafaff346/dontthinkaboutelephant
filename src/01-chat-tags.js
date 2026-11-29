@@ -1,0 +1,391 @@
+// ---------------------------------------------------------------- hidden ranges
+
+function addRange(ranges, from, to) {
+    const all = [...ranges, [from, to]].sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [a, b] of all) {
+        const last = merged[merged.length - 1];
+        if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
+        else merged.push([a, b]);
+    }
+    return merged;
+}
+
+function rangesToList(ranges) {
+    const out = [];
+    // Normally [from, to] pairs; tolerate {from, to} objects from hand-edited or imported memories.
+    for (const r of Array.isArray(ranges) ? ranges : []) {
+        const a = Array.isArray(r) ? r[0] : r?.from;
+        const b = Array.isArray(r) ? r[1] : r?.to;
+        if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+        for (let i = a; i <= b; i++) out.push(i);
+    }
+    return out;
+}
+
+function listToRanges(list) {
+    let ranges = [];
+    for (const i of [...list].sort((a, b) => a - b)) ranges = addRange(ranges, i, i);
+    return ranges;
+}
+
+const ownHideToggles = new Set();
+function setHidden(indices, hide) {
+    const { chat } = ctx();
+    for (const i of indices) ownHideToggles.add(i);
+    setTimeout(() => { for (const i of indices) ownHideToggles.delete(i); }, 1500);
+    for (const i of indices) {
+        const msg = chat[i];
+        if (!msg) continue;
+        msg.is_system = hide;
+        const block = document.querySelector(`#chat .mes[mesid="${i}"]`);
+        if (block) block.setAttribute('is_system', String(hide));
+    }
+}
+
+// ---------------------------------------------------------------- message tags
+// Every summarized message carries extra.lm_owner (the memory node covering it), so
+// deletions and edits can be traced even after message indices shift.
+
+const SAGA_OWNER = 'saga';
+
+function rangeIndices(from, to) {
+    const out = [];
+    for (let i = from; i <= to; i++) out.push(i);
+    return out;
+}
+
+function tagMessages(indices, ownerId) {
+    const { chat } = ctx();
+    for (const i of indices) {
+        const msg = chat[i];
+        if (!msg) continue;
+        msg.extra = msg.extra || {};
+        msg.extra.lm_owner = ownerId;
+        // Fingerprint of the summarized text, so a change made by another extension (which may
+        // only announce MESSAGE_UPDATED, not MESSAGE_EDITED) can still be told apart from a redraw.
+        msg.extra.lm_sig = hashString(String(msg.mes ?? ''));
+    }
+}
+
+function retagOwners(fromIds, toId) {
+    const set = new Set(fromIds);
+    for (const msg of ctx().chat) {
+        if (msg?.extra?.lm_owner && set.has(msg.extra.lm_owner)) msg.extra.lm_owner = toId;
+    }
+}
+
+function clearTags() {
+    for (const msg of ctx().chat) {
+        if (!msg?.extra) continue;
+        delete msg.extra.lm_owner;
+        delete msg.extra.lm_hidden;
+    }
+}
+
+// Rebuilds tags from stored ranges (migration, undo, import).
+function retagFromRanges(memory) {
+    const { chat } = ctx();
+    const last = chat.length - 1;
+    for (const msg of chat) {
+        if (msg?.extra) delete msg.extra.lm_owner;
+    }
+    if (memory.saga.text && memory.saga.coversTo >= 0) {
+        tagMessages(rangeIndices(0, Math.min(memory.saga.coversTo, last)), SAGA_OWNER);
+    }
+    for (const node of memory.timeline) {
+        if (node.from < 0) continue;
+        const to = Math.min(node.to, last);
+        tagMessages(rangeIndices(node.from, to), node.id);
+        node.msgCount = Math.max(0, to - node.from + 1);
+    }
+    const hidden = new Set(rangesToList(memory.hiddenRanges));
+    chat.forEach((msg, i) => {
+        if (!msg) return;
+        if (hidden.has(i)) {
+            msg.extra = msg.extra || {};
+            msg.extra.lm_hidden = true;
+        } else if (msg.extra) {
+            delete msg.extra.lm_hidden;
+        }
+    });
+    memory.tagVersion = 1;
+}
+
+// After messages are deleted: drop memories whose messages are all gone, flag partly
+// deleted ones for re-summarizing, and recompute ranges from the surviving tags.
+async function reconcileAfterDeletion() {
+    const memory = getMemory(false);
+    if (!memory) return;
+    const s = getSettings();
+    const { chat } = ctx();
+    const owned = new Map();
+    const hidden = [];
+    chat.forEach((msg, i) => {
+        const owner = msg?.extra?.lm_owner;
+        if (owner) {
+            if (!owned.has(owner)) owned.set(owner, []);
+            owned.get(owner).push(i);
+        }
+        if (msg?.extra?.lm_hidden && msg.is_system) hidden.push(i);
+    });
+    let removed = 0;
+    let staled = 0;
+    const removedIds = new Set();
+    const keep = [];
+    for (const node of memory.timeline) {
+        if (node.from < 0) {
+            keep.push(node);
+            continue;
+        }
+        const list = owned.get(node.id);
+        if (!list?.length) {
+            if (s.autoForgetDeleted) {
+                removed++;
+                removedIds.add(node.id);
+                continue;
+            }
+            if (!node.stale) staled++;
+            node.stale = true;
+            node.from = -2;
+            node.to = -2;
+            keep.push(node);
+            continue;
+        }
+        if (node.msgCount && list.length < node.msgCount && !node.stale) {
+            node.stale = true;
+            staled++;
+        }
+        node.from = list[0];
+        node.to = list[list.length - 1];
+        node.msgCount = list.length;
+        keep.push(node);
+    }
+    memory.timeline = keep;
+    if (memory.saga.text && memory.saga.coversTo >= 0) {
+        const sagaList = owned.get(SAGA_OWNER);
+        if (sagaList?.length) {
+            memory.saga.coversTo = sagaList[sagaList.length - 1];
+        } else if (s.autoForgetDeleted) {
+            memory.saga = { text: '', coversTo: -1 };
+            removedIds.add(SAGA_OWNER);
+            removed++;
+        }
+    }
+    if (removedIds.size) {
+        memory.events = memory.events.filter(e => !removedIds.has(e.episodeId));
+        memory.shifts = (memory.shifts || []).filter(x => !removedIds.has(x.episodeId));
+        memory.archive = memory.archive.filter(a => !removedIds.has(a.ownerId));
+    }
+    const byId = new Map(memory.timeline.map(n => [n.id, n]));
+    for (const e of memory.events) {
+        const n = byId.get(e.episodeId);
+        if (n && n.from >= 0) {
+            e.from = n.from;
+            e.to = n.to;
+        }
+    }
+    let maxOwned = -1;
+    for (const list of owned.values()) maxOwned = Math.max(maxOwned, list[list.length - 1]);
+    memory.cursor = maxOwned >= 0 ? maxOwned : Math.min(memory.cursor, chat.length - 1, removed ? -1 : memory.cursor);
+    memory.hiddenRanges = listToRanges(hidden);
+    const rewound = rewindIfTailHidden(memory);
+    await ctx().saveMetadata();
+    // Background bookkeeping: the activity log and the timeline badges say it, no pop-up.
+    if (removed || staled) logActivity('forget', `지운 메시지의 기억 ${removed}개를 지움 · 일부가 지워진 기억 ${staled}개에 다시 요약 표시`, staled ? 'warn' : 'ok');
+    refreshInjection();
+    updateStatus();
+    if (removed || staled || rewound) syncAfter();
+}
+
+// Deleting replies until the chat ends inside an already-summarized part leaves the last message
+// hidden: the AI then gets no recent lines at all, and the memory still describes the deleted
+// scenes, so continuing from there goes wrong. Rewind: the episode that holds the last message goes
+// to the 보관함, its messages come back, and compress picks them up again later together with the
+// new replies. A merged chapter or the story-so-far is too big to undo that way, so then only the
+// last few messages are shown again.
+function rewindIfTailHidden(memory) {
+    const { chat } = ctx();
+    const last = chat.length - 1;
+    const tail = chat[last];
+    if (last < 0 || !tail?.is_system || !tail.extra?.lm_hidden) return false;
+    const s = getSettings();
+    const ownerId = tail.extra.lm_owner;
+    const node = memory.timeline.find(n => n.id === ownerId);
+    let shown = [];
+    let note = '';
+    if (node && node.tier === 'episode') {
+        pushHistory(memory, `되감기: ${node.title}`);
+        archiveNode(memory, node, 'timeline');
+        // Kept for the user to look at, but not recalled: part of it describes deleted messages,
+        // and the rest is summarized again from the messages shown below.
+        const kept = memory.archive.find(a => a.id === node.id);
+        if (kept) kept.rewound = true;
+        memory.timeline = memory.timeline.filter(n => n !== node);
+        memory.events = memory.events.filter(e => e.episodeId !== node.id);
+        memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== node.id);
+        shown = chat.map((m, i) => (m?.extra?.lm_owner === node.id ? i : -1)).filter(i => i >= 0);
+        for (const i of shown) delete chat[i].extra.lm_owner;
+        const before = memory.timeline.filter(n => n.from >= 0).reduce((mx, n) => Math.max(mx, n.to), -1);
+        memory.cursor = Math.max(before, memory.saga.coversTo ?? -1);
+        note = `마지막 요약 "${node.title}"(#${node.from}~#${node.to})을 보관함으로 옮기고`;
+    } else {
+        // Chapter or story-so-far: keep the summary, show the newest messages again so the AI has context.
+        const n = Math.max(4, Math.min(s.keepRecent || 10, 20));
+        for (let i = last; i >= 0 && shown.length < n; i--) if (chat[i]?.is_system && chat[i].extra?.lm_hidden) shown.push(i);
+        if (node) node.stale = true;
+        memory.cursor = Math.min(memory.cursor, last);
+        note = '요약은 그대로 두고';
+    }
+    if (!shown.length) return false;
+    setHidden(shown, false);
+    for (const i of shown) delete chat[i].extra.lm_hidden;
+    const showSet = new Set(shown);
+    memory.hiddenRanges = listToRanges(rangesToList(memory.hiddenRanges).filter(i => !showSet.has(i)));
+    memory.checkpoint = null;
+    memory.rev = (memory.rev || 0) + 1;
+    logActivity('forget', `대화 끝이 요약된 부분 안으로 들어가서 ${note} 원본 ${shown.length}개를 다시 보이게 했어요`, 'warn');
+    toastr.info(`지운 메시지 때문에 대화 끝이 이미 요약한 부분 안으로 들어갔어요. ${note} 숨겼던 원본 ${shown.length}개를 다시 보이게 했어요. 여기서 이어 채팅하면 돼요. 기록부·복선에는 지운 장면 내용이 남아 있을 수 있으니 기억장에서 확인하세요.`, APP_NAME, { timeOut: 12000 });
+    return true;
+}
+
+// Show every message the extension hid, in this chat. The memory stays; only the hiding goes.
+// A chat message hidden from the AI (the 👻 eye in SillyTavern): a normal user or character
+// message with is_system set. Real system notes (/sys, /comment, narrator) also carry
+// is_system but have their own type and are not "hidden"; showing them would send them as
+// chat lines, so they are left alone.
+function isHiddenChatMessage(m) {
+    if (!m?.is_system) return false;
+    if (m.extra?.type || m.extra?.isSmallSys) return false;
+    if (m.name === 'SillyTavern System') return false;
+    return true;
+}
+
+// Show hidden messages again in this chat: by default every hidden one (hidden by the
+// extension, by hand with the eye button or /hide, or by another extension). The memory stays.
+async function runUnhideAll({ scope = null } = {}) {
+    if (busy) return toastr.warning('작업 중입니다.');
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const c = ctx();
+    const memory = getMemory(false);
+    const ours = new Set();
+    c.chat.forEach((m, i) => { if (m?.is_system && m.extra?.lm_hidden) ours.add(i); });
+    if (memory) for (const i of rangesToList(memory.hiddenRanges)) if (c.chat[i]?.is_system) ours.add(i);
+    const others = [];
+    c.chat.forEach((m, i) => { if (!ours.has(i) && isHiddenChatMessage(m)) others.push(i); });
+    if (!ours.size && !others.length) return toastr.info('숨겨진 메시지가 없어요.', APP_NAME);
+    const s = getSettings();
+    let pick = scope || 'all';
+    if (!scope) {
+        const body = document.createElement('div');
+        body.innerHTML = `<div class="lm-root"><h3>숨긴 메시지 모두 보이기</h3>
+<p>이 채팅에서 AI에게 안 보내지는(👻) 메시지를 다시 보이게 해요. 요약한 기억은 그대로 남아요.</p>
+<label class="lm-mode"><input type="radio" name="lm_unhide_scope" value="all" checked><span class="lm-mode-name">숨겨진 메시지 전부 (${(ours.size + others.length).toLocaleString()}개)</span><span class="lm-mode-desc">코끼리가 숨긴 것 ${ours.size.toLocaleString()}개 + 직접 숨기거나 다른 확장이 숨긴 것 ${others.length.toLocaleString()}개</span></label>
+<label class="lm-mode"><input type="radio" name="lm_unhide_scope" value="ours" ${ours.size ? '' : 'disabled'}><span class="lm-mode-name">코끼리가 숨긴 것만 (${ours.size.toLocaleString()}개)</span><span class="lm-mode-desc">요약하면서 숨긴 원본만 다시 보이게 해요</span></label>
+<label class="lm-mode"><input type="radio" name="lm_unhide_scope" value="others" ${others.length ? '' : 'disabled'}><span class="lm-mode-name">코끼리가 안 숨긴 것만 (${others.length.toLocaleString()}개)</span><span class="lm-mode-desc">직접 숨기거나 다른 확장이 숨긴 메시지만 다시 보이게 해요</span></label>
+<p class="lm-hint">긴 채팅은 다음 답변부터 원본이 한꺼번에 AI에게 가서 토큰이 크게 늘어요. /sys·/comment 같은 시스템 메모는 숨긴 메시지가 아니라서 건드리지 않아요.</p>
+<label class="checkbox_label"><input type="checkbox" id="lm_unhide_stop" ${s.hideSummarized ? '' : 'checked'}><span>앞으로 요약할 때도 숨기지 않기 (설정 → 요약의 '요약한 원본은 AI에게서 숨기기' 끄기)</span></label></div>`;
+        applyThemeMode(body.firstElementChild);
+        const ok = await new c.Popup(body, c.POPUP_TYPE.CONFIRM, '', { okButton: '보이게 하기', cancelButton: '취소', leftAlign: true, allowVerticalScrolling: true }).show();
+        if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
+        pick = body.querySelector('input[name=lm_unhide_scope]:checked')?.value || 'all';
+        if (body.querySelector('#lm_unhide_stop')?.checked && s.hideSummarized) {
+            s.hideSummarized = false;
+            c.saveSettingsDebounced();
+            syncSettingInputs();
+        }
+    }
+    const mine = pick === 'others' ? [] : [...ours];
+    const theirs = pick === 'ours' ? [] : others;
+    const idx = [...mine, ...theirs];
+    if (!idx.length) return toastr.info('다시 보이게 할 메시지가 없어요.', APP_NAME);
+    setHidden(idx, false);
+    for (const i of mine) if (c.chat[i]?.extra) delete c.chat[i].extra.lm_hidden;
+    if (memory && mine.length) {
+        memory.hiddenRanges = [];
+        memory.rev = (memory.rev || 0) + 1;
+    }
+    await persistChat();
+    refreshInjection();
+    updateStatus();
+    logActivity('forget', `숨긴 메시지 ${idx.length}개를 다시 보이게 했어요 (코끼리가 숨긴 것 ${mine.length}개, 그 밖 ${theirs.length}개)`);
+    toastr.success(`숨긴 메시지 ${idx.length}개를 다시 보이게 했어요.`, APP_NAME);
+}
+
+// Other extensions (for example a reply rewriter or translator) change a message and announce it
+// with MESSAGE_UPDATED. SillyTavern also sends it for redraws that change nothing, so only act
+// when the text really differs: refresh the ⚠ badge, and mark a summarized message for re-summary.
+function onMessageUpdated(id) {
+    const n = Number(id);
+    const msg = ctx().chat[n];
+    if (!msg) return;
+    decorateMessage(n);
+    const owner = msg.extra?.lm_owner;
+    if (!owner) return;
+    const sig = hashString(String(msg.mes ?? ''));
+    if (!msg.extra.lm_sig) { msg.extra.lm_sig = sig; return; }
+    if (msg.extra.lm_sig === sig) return;
+    msg.extra.lm_sig = sig;
+    const memory = getMemory(false);
+    const node = memory?.timeline.find(x => x.id === owner);
+    if (!node || node.stale) return;
+    node.stale = true;
+    ctx().saveMetadataDebounced?.();
+    updateStatus();
+    logActivity('forget', `#${n} 요약된 메시지가 다른 확장에서 바뀌어서 그 기억에 다시 요약 표시를 했어요`, 'warn');
+}
+
+// SillyTavern has no event for hiding a message, but it flips the block's is_system attribute.
+// A message the user hides after it was summarized is still inside that memory; mark the memory
+// "다시 요약" so one click summarizes the part again without it.
+function onUserHidMessage(id) {
+    const msg = ctx().chat[id];
+    if (!msg?.is_system || msg.extra?.lm_hidden || isQrMessage(msg)) return;
+    const owner = msg.extra?.lm_owner;
+    if (!owner) return;
+    const memory = getMemory(false);
+    const node = memory?.timeline.find(n => n.id === owner);
+    if (!node) {
+        if (owner === SAGA_OWNER) logActivity('forget', `#${id}을(를) 숨겼지만 이미 '지금까지의 이야기'에 합쳐져서 다시 요약할 수 없어요. 필요하면 기억장에서 직접 고쳐 주세요`, 'warn');
+        return;
+    }
+    if (node.stale) return;
+    node.stale = true;
+    ctx().saveMetadataDebounced?.();
+    updateStatus();
+    logActivity('forget', `#${id} 요약된 메시지를 숨겨서 그 기억에 다시 요약 표시를 했어요. 다시 요약하면 숨긴 메시지는 빠져요`, 'warn');
+}
+
+let hideObserver = null;
+function watchUserHiding() {
+    const chatEl = document.getElementById('chat');
+    if (!chatEl || hideObserver || typeof MutationObserver === 'undefined') return;
+    hideObserver = new MutationObserver((records) => {
+        for (const r of records) {
+            const el = r.target;
+            if (!el?.classList?.contains('mes') || el.getAttribute('is_system') !== 'true') continue;
+            const id = Number(el.getAttribute('mesid'));
+            if (!Number.isInteger(id) || ownHideToggles.has(id)) continue;
+            try { onUserHidMessage(id); } catch (err) { console.warn(LOG_PREFIX, 'hide watch', err); }
+        }
+    });
+    hideObserver.observe(chatEl, { subtree: true, attributes: true, attributeFilter: ['is_system'] });
+}
+
+function onMessageEdited(id) {
+    runDeferredSync();
+    const edited = ctx().chat[Number(id)];
+    if (edited && heldChecks.get(edited)?.state === 'editing') finishFlaggedEdit(edited);
+    const memory = getMemory(false);
+    if (!memory) return;
+    const owner = ctx().chat[Number(id)]?.extra?.lm_owner;
+    if (!owner) return;
+    const node = memory.timeline.find(n => n.id === owner);
+    if (edited?.extra) edited.extra.lm_sig = hashString(String(edited.mes ?? ''));
+    if (!node || node.stale) return;
+    node.stale = true;
+    ctx().saveMetadataDebounced?.();
+    updateStatus();
+    logActivity('forget', `#${id} 요약된 메시지가 바뀌어서 그 기억에 다시 요약 표시를 했어요`, 'warn');
+}
+

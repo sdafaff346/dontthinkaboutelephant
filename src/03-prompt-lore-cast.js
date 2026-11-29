@@ -1,0 +1,310 @@
+// ---------------------------------------------------------------- prompt rendering
+
+function frameText(frame) {
+    const f = { ...emptyFrame(), ...frame };
+    const work = f.work.trim() || 'the original work';
+    const parts = [];
+    switch (f.mode) {
+        case 'canon':
+            parts.push(`This is fanfiction based on "${work}". Stay faithful to the original work: canon personalities, speech styles, relationships, world rules and backstory remain valid unless this story has explicitly changed them (see canon divergences).`);
+            break;
+        case 'au':
+            parts.push(`This is an alternate-universe (AU) fanfiction based on "${work}". Characters keep their canon core personalities, speech styles and essential relationships, but the setting is replaced by the AU described below. Canon events and world details that conflict with the AU do not apply.`);
+            if (f.au.trim()) parts.push(`AU setting:\n${f.au.trim()}`);
+            break;
+        case 'free':
+            parts.push(`This is a free-form derivative work inspired by "${work}". Canon is only loose inspiration: anything established in this story overrides canon. Do not pull in canon events, characters or facts unless this story has introduced them.`);
+            if (f.au.trim()) parts.push(`Setting:\n${f.au.trim()}`);
+            break;
+        default:
+            if (f.au.trim()) parts.push(`Setting:\n${f.au.trim()}`);
+            break;
+    }
+    const world = worldText(f);
+    if (world) parts.push(world);
+    const medium = MEDIUM_EN[storyMedium(f)];
+    if (medium) parts.push(medium);
+    if (f.characters.trim()) parts.push(`Character notes (written by the user):\n${f.characters.trim()}`);
+    if (f.notes.trim()) parts.push(`Additional notes (written by the user):\n${f.notes.trim()}`);
+    // Every task (summaries, checks, wiki, answers, the chat itself) should know this.
+    const memory = getMemory(false);
+    const narrator = memory ? ensembleCardName({ ...memory, frame: f }) : '';
+    if (narrator) parts.push(`"${narrator}" is not a character: it is the narrator / game master that voices several characters. The people of the story are the characters named in the text.`);
+    return parts.join('\n\n');
+}
+
+// ---------------------------------------------------------------- lorebook reference
+// Reads the character, chat and chosen lorebooks so summaries, checks, the wiki and
+// answers use the right names and world facts. Only entries relevant to the text are sent.
+
+const loreCache = { at: 0, key: '', entries: [] };
+
+function loreBookNames() {
+    const s = getSettings();
+    const c = ctx();
+    const names = new Set((s.loreBooks || []).filter(Boolean));
+    if (s.loreUseCharacter && c.characterId !== undefined && c.characterId !== null) {
+        const world = c.characters?.[c.characterId]?.data?.extensions?.world;
+        if (world) names.add(world);
+    }
+    if (s.loreUseChat && c.chatMetadata?.world_info) names.add(c.chatMetadata.world_info);
+    return [...names];
+}
+
+async function loreEntries() {
+    const s = getSettings();
+    if (!s.loreEnabled || typeof ctx().loadWorldInfo !== 'function') return [];
+    const names = loreBookNames();
+    const key = names.slice().sort().join('|');
+    if (key === loreCache.key && Date.now() - loreCache.at < 60000) return loreCache.entries;
+    const entries = [];
+    for (const name of names) {
+        try {
+            const data = await ctx().loadWorldInfo(name);
+            for (const e of Object.values(data?.entries || {})) {
+                const content = String(e?.content || '').trim();
+                if (!content || e.disable) continue;
+                entries.push({
+                    book: name,
+                    title: String(e.comment || '').trim(),
+                    keys: [...(e.key || []), ...(e.keysecondary || [])].map(k => String(k).trim()).filter(Boolean),
+                    content,
+                    constant: !!e.constant,
+                });
+            }
+        } catch (err) {
+            console.warn(LOG_PREFIX, `lorebook "${name}" could not be read`, err);
+        }
+    }
+    Object.assign(loreCache, { at: Date.now(), key, entries });
+    return entries;
+}
+
+const KEY_REGEX_CACHE = new Map();
+
+function keyRegex(key) {
+    if (KEY_REGEX_CACHE.has(key)) return KEY_REGEX_CACHE.get(key);
+    let re = null;
+    const m = key.length <= 300 ? key.match(/^\/(.+)\/([a-z]*)$/) : null;
+    if (m) {
+        try { re = new RegExp(m[1], m[2].replace(/[gy]/g, '')); } catch { re = false; }
+    }
+    if (KEY_REGEX_CACHE.size > 5000) KEY_REGEX_CACHE.clear();
+    KEY_REGEX_CACHE.set(key, re);
+    return re;
+}
+
+function keyMatches(key, low, raw) {
+    const re = keyRegex(key);
+    if (re) return re.test(raw);
+    if (re === false) return false;
+    return key.length >= 2 && low.includes(key.toLowerCase());
+}
+
+async function loreFor(text, budget = getSettings().loreTokenBudget) {
+    const entries = await loreEntries();
+    if (!entries.length || budget <= 0) return '';
+    const raw = String(text || '');
+    const low = raw.toLowerCase();
+    const scored = [];
+    let n = 0;
+    for (const e of entries) {
+        // Big simulation lorebooks have thousands of entries: let the page breathe.
+        if (++n % 250 === 0) await sleep(0);
+        const hits = e.keys.filter(k => keyMatches(k, low, raw)).length;
+        if (!hits && !e.constant) continue;
+        scored.push({ e, score: hits + (e.constant ? 0.5 : 0) });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const out = [];
+    let used = 0;
+    for (const { e } of scored) {
+        const line = `- ${e.title || e.keys[0] || 'entry'}: ${e.content.replace(/\s+/g, ' ')}`;
+        const cost = estTokens(line);
+        if (used + cost > budget) continue;
+        out.push(line);
+        used += cost;
+    }
+    return out.join('\n');
+}
+
+// ---------------------------------------------------------------- cast: characterization that must not drift
+// Summaries are written in a neutral narrator voice, and once the original messages are
+// hidden the model no longer sees how each character actually talks. The cast keeps, per
+// character: a core personality sheet that summaries never rewrite, a speech description,
+// story-driven growth with its cause, and verbatim sample lines checked against the source.
+
+function emptyCastMember(name) {
+    return { id: newId(), name: String(name || '').trim(), core: '', speech: '', growth: [], quotes: [], lockSpeech: false };
+}
+
+function normName(name) {
+    return String(name || '').toLowerCase().replace(/\s+/g, '');
+}
+
+// Summaries written in English often romanize Korean names ("깡" -> "Kkang"), which used to
+// create a second cast entry for the same character. Names in different scripts are treated as
+// the same character when their romanized forms match loosely.
+const RR_INITIAL = ['g', 'kk', 'n', 'd', 'tt', 'r', 'm', 'b', 'pp', 's', 'ss', '', 'j', 'jj', 'ch', 'k', 't', 'p', 'h'];
+const RR_VOWEL = ['a', 'ae', 'ya', 'yae', 'eo', 'e', 'yeo', 'ye', 'o', 'wa', 'wae', 'oe', 'yo', 'u', 'wo', 'we', 'wi', 'yu', 'eu', 'ui', 'i'];
+const RR_FINAL = ['', 'k', 'k', 'k', 'n', 'n', 'n', 't', 'l', 'k', 'm', 'l', 'l', 'l', 'p', 'l', 'm', 'p', 'p', 't', 't', 'ng', 't', 't', 'k', 't', 'p', 't'];
+
+function romanizeHangul(text) {
+    let out = '';
+    for (const ch of String(text)) {
+        const c = ch.codePointAt(0) - 0xac00;
+        if (c < 0 || c > 11171) { out += ch; continue; }
+        out += RR_INITIAL[Math.floor(c / 588)] + RR_VOWEL[Math.floor((c % 588) / 28)] + RR_FINAL[c % 28];
+    }
+    return out;
+}
+
+const hasHangul = (t) => /[\uac00-\ud7a3]/.test(t);
+const isLatinName = (t) => /[a-z]/i.test(t) && !/[^\x00-\x7f\u00c0-\u024f]/.test(t);
+
+// Spelling-tolerant key. Romanizations of the same Korean name differ mostly in vowels
+// (정우: Jeongu / Jungwoo, 서연: Seoyeon / Suhyun) and in g/k, d/t, b/p, j/ch, r/l and doubled
+// letters, so the key is the consonant skeleton plus the number of vowel groups.
+function looseNameKey(name) {
+    const t = romanizeHangul(String(name || '').toLowerCase())
+        .replace(/[^a-z]/g, '')
+        .replace(/ng/g, 'N').replace(/ch/g, 'j').replace(/sh/g, 's')
+        .replace(/[wy]/g, '').replace(/[gk]/g, 'k').replace(/[dt]/g, 't').replace(/[bp]/g, 'p').replace(/r/g, 'l')
+        .replace(/(.)\1+/g, '$1');
+    const vowels = (t.match(/[aeiou]+/g) || []).length;
+    const skeleton = t.replace(/[aeiou]+/g, '');
+    return skeleton ? `${skeleton}:${vowels}` : '';
+}
+
+// "Kkang (깡)" and "깡/Kkang" carry both spellings.
+function nameParts(name) {
+    const raw = String(name || '').trim();
+    return [raw, ...raw.split(/[()（）/|,]/)].map(x => x.trim()).filter(Boolean);
+}
+
+function sameCharacterName(a, b) {
+    for (const x of nameParts(a)) {
+        for (const y of nameParts(b)) {
+            if (normName(x) && normName(x) === normName(y)) return true;
+            const cross = (hasHangul(x) && isLatinName(y)) || (hasHangul(y) && isLatinName(x));
+            if (!cross) continue;
+            const kx = looseNameKey(x);
+            if (kx && kx === looseNameKey(y)) return true;
+        }
+    }
+    return false;
+}
+
+function memberNames(m) {
+    return [m.name, ...(Array.isArray(m.aliases) ? m.aliases : [])];
+}
+
+function castFind(memory, name) {
+    const n = normName(name);
+    if (!n) return null;
+    const exact = memory.cast.find(m => memberNames(m).some(x => normName(x) === n));
+    if (exact) return exact;
+    const loose = memory.cast.find(m => memberNames(m).some(x => sameCharacterName(x, name)));
+    if (loose) {
+        loose.aliases = [...new Set([...(loose.aliases || []), String(name).trim()])].slice(0, 8);
+    }
+    return loose || null;
+}
+
+function castGet(memory, name) {
+    let member = castFind(memory, name);
+    if (!member) {
+        member = emptyCastMember(name);
+        memory.cast.push(member);
+    }
+    return member;
+}
+
+// Which spelling to show: the one the chat itself uses most (speaker names and recent text).
+function preferredName(names) {
+    const { chat, name2 } = ctx();
+    const recent = (chat || []).slice(-150);
+    const score = (n) => {
+        const k = normName(n);
+        let sc = normName(name2) === k ? 1000 : 0;
+        for (const m of recent) {
+            if (normName(m?.name) === k) sc += 5;
+            else if (String(m?.mes || '').includes(n)) sc += 1;
+        }
+        return sc + (hasHangul(n) ? 0.5 : 0);
+    };
+    return [...names].sort((a, b) => score(b) - score(a))[0];
+}
+
+function mergeCastMembers(a, b) {
+    const keep = getSettings().voiceKeep;
+    const names = [...new Set([...memberNames(a), ...memberNames(b)].map(x => String(x).trim()).filter(Boolean))];
+    a.name = preferredName(names);
+    a.aliases = names.filter(x => x !== a.name).slice(0, 8);
+    if ((b.core || '').length > (a.core || '').length && !a.lockCore) a.core = b.core;
+    if (!a.lockSpeech && (b.lockSpeech || (b.speech || '').length > (a.speech || '').length)) a.speech = b.speech;
+    a.lockSpeech = !!(a.lockSpeech || b.lockSpeech);
+    const seen = new Set(a.quotes.map(q => normQuote(q.text)));
+    for (const q of b.quotes || []) if (!seen.has(normQuote(q.text))) { a.quotes.push(q); seen.add(normQuote(q.text)); }
+    const pinned = a.quotes.filter(q => q.pinned);
+    const rest = a.quotes.filter(q => !q.pinned).sort((x, y) => (x.at ?? -1) - (y.at ?? -1));
+    a.quotes = [...pinned, ...lastN(rest, keep - pinned.length)];
+    a.growth = [...(a.growth || []), ...(b.growth || [])].sort((x, y) => (x.at ?? -1) - (y.at ?? -1)).slice(-8);
+    if (!a.self && b.self) a.self = b.self;
+    const calls = [...(a.calls || [])];
+    for (const c of b.calls || []) if (!calls.some(x => normName(x.to) === normName(c.to) && normName(x.term) === normName(c.term))) calls.push(c);
+    if (calls.length) a.calls = calls;
+}
+
+// Folds existing duplicates (same character under a Korean and a romanized name) into one.
+function dedupeCast(memory) {
+    let merged = 0;
+    for (let i = 0; i < memory.cast.length; i++) {
+        for (let j = memory.cast.length - 1; j > i; j--) {
+            const a = memory.cast[i];
+            const b = memory.cast[j];
+            if (memberNames(a).some(x => memberNames(b).some(y => sameCharacterName(x, y)))) {
+                mergeCastMembers(a, b);
+                memory.cast.splice(j, 1);
+                merged++;
+            }
+        }
+    }
+    return merged;
+}
+
+function normQuote(text) {
+    return String(text || '').toLowerCase().replace(/[\s"'`“”‘’「」『』《》〈〉()[\]{}…·.,!?~\-—–:;。、！？，＊*_]/g, '');
+}
+
+// Keeps only quotes that really appear in the source text, so the model never imitates
+// a line the character did not say.
+function addQuotes(member, quotes, sourceText, at) {
+    const keep = getSettings().voiceKeep;
+    const source = normQuote(sourceText);
+    let added = 0;
+    for (const raw of (Array.isArray(quotes) ? quotes : []).slice(0, 4)) {
+        const text = String(raw || '').trim().replace(/^["“「『]+|["”」』]+$/g, '').trim();
+        const norm = normQuote(text);
+        if (norm.length < 4 || text.length > 240 || !source.includes(norm)) continue;
+        if (member.quotes.some(q => normQuote(q.text) === norm)) continue;
+        member.quotes.push({ text, at, pinned: false });
+        added++;
+    }
+    while (member.quotes.length > keep) {
+        const idx = member.quotes.findIndex(q => !q.pinned);
+        if (idx === -1) break;
+        member.quotes.splice(idx, 1);
+    }
+    return added;
+}
+
+function linesBy(lines, name) {
+    const n = normName(name);
+    const own = lines.filter(line => {
+        const m = line.match(/^\[#\d+[^\]]*\]\s*([^:]+):/);
+        return m && normName(m[1].replace(/\s*\((?:messenger|in-person scene)\)$/, '')) === n;
+    });
+    return own.length ? own : lines;
+}
+

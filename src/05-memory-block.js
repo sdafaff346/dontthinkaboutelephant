@@ -1,0 +1,409 @@
+// ---------------------------------------------------------------- established facts (canon)
+// A short list of the facts the rest of the story cannot be understood without. Instead of
+// asking the model to rate every note (it calls everything important), it is asked to pick
+// exactly N facts from the whole record, and each fact names the records it rests on. A fact
+// whose records are gone (deleted, merged away) is dropped, so a wrong pick does not live on.
+function canonIndex(memory) {
+    const rows = [];
+    if (memory.saga?.text?.trim()) rows.push({ id: 'saga', text: `[saga] The story so far: ${memory.saga.text.trim().replace(/\s+/g, ' ').slice(0, 2500)}` });
+    for (const n of memory.timeline) {
+        const range = n.from >= 0 ? `#${n.from}-#${n.to}` : 'earlier chat';
+        rows.push({ id: n.id, text: `[${n.id}] (${range}${n.when ? `, ${n.when}` : ''}) ${n.title}: ${String(n.text || '').replace(/\s+/g, ' ').slice(0, 700)}` });
+    }
+    return rows;
+}
+
+function validCanon(memory) {
+    // Archived summaries count only while they still belong to a chapter, the story-so-far or a
+    // shortened episode. One archived with no owner was taken out (rewind), so its facts go too.
+    const ids = new Set(['saga', ...memory.timeline.map(n => n.id), ...memory.archive.filter(a => a.ownerId).map(a => a.id)]);
+    return (memory.canon?.facts || []).filter(f => f?.text && Array.isArray(f.cites) && f.cites.some(id => ids.has(id)));
+}
+
+function parseCanon(out, validIds, max, normId = (x) => x) {
+    const body = extractTag(out, 'facts') ?? out;
+    const facts = [];
+    const seen = new Set();
+    for (const raw of String(body).split('\n')) {
+        const m = raw.match(/^\s*(?:[-*•]|\d+[.)])?\s*\[([^\]]+)\]\s*(.+?)\s*$/);
+        if (!m) continue;
+        const cites = m[1].split(/[,\s]+/).map(x => normId(x.trim())).filter(x => validIds.has(x));
+        if (!cites.length) continue; // a fact that rests on nothing would be permanent again
+        let text = m[2].replace(/^[-:–—]\s*/, '').trim();
+        const words = text.split(/\s+/);
+        if (words.length > 45) text = `${words.slice(0, 45).join(' ')}…`;
+        const norm = text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        facts.push({ text, cites });
+        if (facts.length >= max) break;
+    }
+    return facts;
+}
+
+async function pickCanon(memory, { signal = null } = {}) {
+    const s = getSettings();
+    // Records are numbered R1, R2... for the model (long ids get mistyped) and mapped back.
+    let k = 0;
+    const rows = canonIndex(memory).map(r => {
+        if (r.id === 'saga') return { ...r, alias: 'saga' };
+        const alias = `R${++k}`;
+        return { ...r, alias, text: r.text.replace(`[${r.id}]`, `[${alias}]`) };
+    });
+    if (rows.length < 2) return false;
+    const n = Math.max(3, Math.min(20, Number(s.canonCount) || 10));
+    const system = `${baseArchivistRules()}
+
+Task: from the story record below, pick exactly ${n} facts that the rest of the story cannot be understood without. Good picks are permanent or load-bearing: deaths and births, vows and promises still binding, debts, betrayals, secrets and who knows them, true identities, permanent injuries or losses, relationships that changed for good, things won or lost for good. Do not pick scenery, moods, outfits, passing events or anything already undone. If fewer than ${n} such facts exist, pick the most important ones that do.
+Each fact is one plain sentence (at most 25 words) with concrete names, written as established truth. Cite the ids of the records it rests on.
+${languageRule()}
+Output only:
+<facts>
+- [R3, R7] fact
+</facts>
+Use the record numbers exactly as shown in square brackets (R1, R2, ... or saga).`;
+    const user = `<story_record>\n${rows.map(r => r.text).join('\n')}\n</story_record>`;
+    const out = await callModel(system, user, { task: 'character', writesMemory: true, retries: 1, expectTag: 'facts', signal });
+    // A model that copies a real id anyway is fine too.
+    const byAlias = new Map([...rows.map(r => [r.id.toLowerCase(), r.id]), ...rows.map(r => [r.alias.toLowerCase(), r.id])]);
+    const facts = parseCanon(out, new Set(byAlias.keys()), n, (x) => x.toLowerCase())
+        .map(f => ({ ...f, cites: [...new Set(f.cites.map(c => byAlias.get(c)))].filter(Boolean) }));
+    if (!facts.length) throw new Error('핵심 사실을 해석하지 못했어요.');
+    memory.canon = { facts, pickedAt: Date.now(), nodesAtPick: memory.timeline.length + (memory.saga?.text ? 1 : 0) };
+    logActivity('compact', `핵심 사실 ${facts.length}개를 골랐어요`);
+    return true;
+}
+
+// Picks again every few new summaries, inside the summary job (one extra small call).
+async function maybePickCanon(memory, chatId) {
+    const s = getSettings();
+    if (!s.canonEnabled || !stillSameChat(chatId)) return;
+    const size = memory.timeline.length + (memory.saga?.text ? 1 : 0);
+    const since = size - (memory.canon?.nodesAtPick || 0);
+    const stale = (memory.canon?.facts || []).length !== validCanon(memory).length;
+    if (size < 3 || (since < Math.max(1, Number(s.canonEvery) || 3) && !stale && memory.canon?.facts?.length)) return;
+    try {
+        setProgress('핵심 사실 고르는 중');
+        await pickCanon(memory, { signal: abortController?.signal });
+    } catch (err) {
+        if (String(err?.message) === 'aborted') throw err;
+        logActivity('compact', `핵심 사실을 고르지 못했어요: ${errorDetail(err)}`, 'warn');
+    }
+}
+
+function canonPanelHtml(memory) {
+    if (!getSettings().canonEnabled) return '';
+    const byId = new Map([...memory.timeline, ...memory.archive].map(n => [n.id, n]));
+    const range = (id) => {
+        if (id === 'saga') return '지금까지의 이야기';
+        const n = byId.get(id);
+        return n ? (n.from >= 0 ? `#${n.from}~#${n.to}` : '이전 채팅') : '';
+    };
+    const valid = new Set(validCanon(memory));
+    const facts = memory.canon?.facts || [];
+    const rows = facts.map((f, i) => `
+      <div class="lm-canon-row ${valid.has(f) ? '' : 'lm-canon-gone'}">
+        <span class="lm-canon-text">${esc(f.text)}</span>
+        <span class="lm-canon-cite">${esc([...new Set(f.cites.map(range).filter(Boolean))].join(', ') || '근거 기억이 사라짐')}</span>
+        <button type="button" class="lm-canon-del lm-icon-btn" data-i="${i}" title="이 사실 빼기" aria-label="이 사실 빼기">${icon('trash')}</button>
+      </div>`).join('');
+    return `<div class="lm-canon">
+      <div class="lm-canon-head"><span class="lm-field-label">핵심 사실</span><span class="lm-hint">기억 맨 위에 들어가는, 이야기를 받치는 사실이에요. 근거 기억이 지워지면 함께 빠져요.</span>${tool_('lm_canon_pick', 'rotate', facts.length ? '다시 고르기' : '지금 고르기')}</div>
+      ${rows || '<div class="lm-empty">아직 고른 사실이 없어요. 요약이 몇 개 쌓이면 자동으로 골라요.</div>'}
+    </div>`;
+}
+
+function tool_(id, ic, label) {
+    return `<button type="button" class="lm-toolbtn" id="${id}">${icon(ic)}<span>${label}</span></button>`;
+}
+
+async function runCanonPick() {
+    if (busy) return toastr.warning('이미 작업 중입니다.');
+    const memory = getMemory(false);
+    if (!memory || canonIndex(memory).length < 2) return toastr.info('요약이 두 개 이상 쌓이면 고를 수 있어요.', APP_NAME);
+    const chatId = ctx().getCurrentChatId();
+    busy = true;
+    abortController = new AbortController();
+    setBusyUI(true);
+    setProgress('핵심 사실 고르는 중');
+    try {
+        pushHistory(memory, '핵심 사실 고르기');
+        await pickCanon(memory, { signal: abortController.signal });
+        if (!stillSameChat(chatId)) return;
+        await persistChat();
+        toastr.success(`핵심 사실 ${memory.canon.facts.length}개를 골랐어요.`, APP_NAME);
+    } catch (err) {
+        if (String(err?.message) === 'aborted') toastr.info('중지했습니다.');
+        else reportError('핵심 사실 고르기 실패', err);
+    } finally {
+        busy = false;
+        abortController = null;
+        setBusyUI(false);
+        setProgress('');
+        refreshInjection();
+        updateStatus();
+        runPendingTurn();
+    }
+}
+
+// ---------------------------------------------------------------- stable memory block
+// Providers cache the start of a prompt, and the memory block sits near the top, right after
+// the character card. If anything inside it changes, everything after it (the whole chat
+// history) has to be read again. So the block is split by how often things change:
+// - the stable block (frame, cast notes, established facts, story so far, timeline, the fact
+//   sheet as of the last checkpoint, foreshadowing) changes only when a summary or an edit
+//   changes the memory;
+// - the reminder near the newest message carries what changes between replies: the scene,
+//   fact-sheet updates since the checkpoint, voice samples of who is present.
+function stableInputsKey(memory) {
+    const s = getSettings();
+    const parts = [
+        memory.rev || 0,
+        JSON.stringify(memory.frame || {}),
+        (memory.cast || []).map(m => [m.name, m.core, m.speech, (m.growth || []).map(g => g.text).join('|')].join('~')).join('\n'),
+        memory.castCompact || 0,
+        memory.saga?.text || '',
+        memory.timeline.map(n => `${n.id}|${n.title}|${n.when || ''}|${n.from}|${n.to}|${hashString(n.text || '')}`).join('\n'),
+        JSON.stringify((memory.canon?.facts || []).map(f => f.text)),
+        JSON.stringify((memory.hooks || []).map(h => [h.id, h.status, h.text])),
+        s.voiceEnabled, s.hooksEnabled, s.canonEnabled, s.bannedWords, promptTemplate('header'),
+    ];
+    return hashString(parts.join('\u0001'));
+}
+
+const ledgerLine = (e) => `${e.cat}|${e.key}|${e.value}|${e.status}|${(e.knownBy || []).join(',')}|${e.due || ''}`;
+
+// Changes to the fact sheet since the checkpoint, as short lines for the reminder.
+function ledgerDiff(memory) {
+    const base = new Map((memory.checkpoint?.entries || []).map(e => [e.id, e]));
+    const out = [];
+    const seen = new Set();
+    for (const e of memory.ledger.entries) {
+        seen.add(e.id);
+        const old = base.get(e.id);
+        if (old && ledgerLine(old) === ledgerLine(e)) continue;
+        if (e.status === 'closed' && (!old || old.status !== 'closed')) out.push(`${e.key}: resolved`);
+        else out.push(`${e.key}: ${e.value}${e.knownBy?.length ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
+    }
+    for (const [id, e] of base) if (!seen.has(id)) out.push(`${e.key}: no longer applies`);
+    return out;
+}
+
+// Takes a new checkpoint when the stable inputs changed, or when the fact sheet has drifted so
+// far from the last one that the reminder would get long (rebuilding once is cheaper then).
+function ensureCheckpoint(memory) {
+    const key = stableInputsKey(memory);
+    const cp = memory.checkpoint;
+    if (cp && cp.key === key && ledgerDiff(memory).length <= 12) return false;
+    memory.checkpoint = { key, at: Date.now(), entries: structuredClone(memory.ledger.entries) };
+    return true;
+}
+
+function canonText(memory) {
+    if (!getSettings().canonEnabled) return '';
+    const facts = validCanon(memory);
+    return facts.length ? `[Established facts the story rests on]\n${facts.map(f => `- ${f.text}`).join('\n')}` : '';
+}
+
+function buildStableMemoryText(memory) {
+    if (!memory) return '';
+    ensureCheckpoint(memory);
+    // The stable block shows the ledger as of the checkpoint.
+    const base = { ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } };
+    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const full = buildStableMemoryTextRaw(base);
+    if (estTokens(full) <= budget * 1.1) return full;
+    return buildStableMemoryTextRaw(fitMemoryView(base, budget, buildStableMemoryTextRaw));
+}
+
+function buildStableMemoryTextRaw(memory) {
+    const sections = [];
+    const frame = frameText(memory.frame);
+    if (frame) sections.push(`[Story frame]\n${frame}`);
+    const cast = getSettings().voiceEnabled ? castText(memory, { quotes: false, stable: true }) : '';
+    if (cast) sections.push(`[Characters: personality and voice]\n${cast}`);
+    const canon = canonText(memory);
+    if (canon) sections.push(canon);
+    if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
+    if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
+    const ledger = ledgerText(memory.ledger);
+    if (ledger) sections.push(ledger);
+    const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
+    if (hooks) sections.push(hooks);
+    if (!sections.length) return '';
+    const covered = memory.cursor >= 0 ? `messages #0-#${memory.cursor}` : 'earlier messages';
+    return [
+        '<story_memory>',
+        cast || promptTemplate('header') !== PROMPT_DEFS.header.text
+            ? getPrompt('header', { covered })
+            : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
+        'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
+        '',
+        sections.join('\n\n'),
+        '</story_memory>',
+    ].join('\n');
+}
+
+// The newest recorded feeling of each person toward each other person, for those in the scene
+// (or the most recent few when the scene is unknown). Short: it rides along with every reply.
+function latestFeelings(memory, max = 4) {
+    if (!getSettings().changesEnabled) return '';
+    const shifts = (memory.shifts || []).filter(x => (x.kind === 'emotion' || x.kind === 'relation') && x.toward && x.after);
+    if (!shifts.length) return '';
+    const latest = new Map();
+    for (const x of [...shifts].sort((a, b) => (a.end ?? -1) - (b.end ?? -1))) latest.set(`${normName(x.who)}|${normName(x.toward)}`, x);
+    let list = [...latest.values()].sort((a, b) => (b.end ?? -1) - (a.end ?? -1));
+    const present = new Set(presentNames(memory));
+    if (present.size) list = list.filter(x => present.has(normName(x.who)) || present.has(normName(x.toward)));
+    return list.slice(0, max).map(x => `${x.who} → ${x.toward}: ${x.after}`).join('; ');
+}
+
+// The volatile part, placed near the newest messages.
+// ---------------------------------------------------------------- how old the "now" is
+// The scene, feelings and open threads in the memory describe the story where the last summary
+// (or the last per-reply update) stopped. Everything after that is only in the chat. The reminder
+// used to call that older state "Now" right next to the newest messages, so after many
+// unsummarized turns with big changes the model went back to it: people who had left were
+// present again, and finished events happened a second time. Now the reminder says which
+// message it describes, and once the chat has moved well past it, leaves the scene out.
+const STALE_AFTER = 6;
+
+function stateAt(memory) {
+    // Messages deleted from the end can leave the mark past the last message.
+    const last = (ctx().chat?.length || 0) - 1;
+    return Math.min(last, Math.max(memory.cursor ?? -1, memory.ledger?.scene?.at ?? -1));
+}
+
+function messagesSince(index) {
+    const chat = ctx().chat || [];
+    let n = 0;
+    for (let i = Math.max(0, index + 1); i < chat.length; i++) {
+        const m = chat[i];
+        if (!m || m.is_system || isQrMessage(m)) continue;
+        n++;
+    }
+    return n;
+}
+
+function staleness(memory) {
+    const at = stateAt(memory);
+    const newer = at >= 0 ? messagesSince(at) : 0;
+    return { at, newer, stale: newer >= STALE_AFTER };
+}
+
+function situationLabel(memory) {
+    const { at, newer, stale } = staleness(memory);
+    if (at < 0 || !newer) return '[Current situation]';
+    if (stale) return '';
+    return `[Situation at message #${at}; the ${newer} newer messages win where they differ]`;
+}
+
+function freshnessLine(memory) {
+    const { at, newer } = staleness(memory);
+    if (at < 0 || !newer) return '';
+    return `These notes describe the story up to message #${at}. The ${newer} messages after it are newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
+}
+
+// Secrets with a list of who knows them. The memory already says "known only by", but a model
+// that is writing a scene easily lets everyone act on it. Say it plainly next to the scene,
+// and name who is in the scene without knowing.
+function secretsText(memory) {
+    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => normName(x)).filter(Boolean);
+    const list = memory.ledger.entries
+        .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
+        .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
+        .slice(0, 6);
+    if (!list.length) return '';
+    const lines = list.map(e => {
+        const knows = e.knownBy.map(normName);
+        const unaware = present.filter(p => !knows.includes(p));
+        return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
+    });
+    return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it):\n${lines.join('\n')}`;
+}
+
+function buildNowText(memory) {
+    const s = getSettings();
+    const sc = memory.ledger.scene || {};
+    const lines = [];
+    const { at, stale } = staleness(memory);
+    const fresh = freshnessLine(memory);
+    if (fresh) lines.push(fresh);
+    const status = s.statusInject ? latestStatus(memory, statusCutoff) : null;
+    if (status) lines.push(`Latest status bar (message #${status.at}): ${statusOneLine(status)}. Carry the in-story time, date and place on from here; move them forward only as the story does.`);
+    const scene = stale ? [] : [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && `Mood: ${sc.mood}`].filter(Boolean);
+    if (scene.length) lines.push(scene.join(' | '));
+    const diff = ledgerDiff(memory);
+    if (diff.length) lines.push(`Changed since the memory record: ${diff.join('; ')}`);
+    if (s.voiceEnabled) {
+        const present = new Set(presentNames(memory));
+        const here = (memory.cast || []).filter(m => present.has(normName(m.name)) || memory.cast.length <= 2);
+        const voiced = here.filter(m => m.speech).slice(0, 3);
+        if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
+        if (s.voiceQuotes > 0) {
+            const samples = here.slice(0, 3).map(m => {
+                const usable = (m.quotes || []).filter(q => !hasBanned(q.text));
+                const picked = [...usable.filter(q => q.pinned), ...usable.filter(q => !q.pinned).reverse()].slice(0, Math.min(2, s.voiceQuotes));
+                return picked.length ? `${m.name}: ${picked.map(q => `"${q.text}"`).join(' / ')}` : '';
+            }).filter(Boolean);
+            if (samples.length) lines.push(`Voice samples (match the voice, never repeat them): ${samples.join(' | ')}`);
+        }
+    }
+    const feelings = stale ? '' : latestFeelings(memory);
+    if (feelings) lines.push(`Where feelings stand (show them through behaviour; they keep changing only as the story does): ${feelings}`);
+    const secrets = secretsText(memory);
+    if (secrets) lines.push(secrets);
+    const address = addressNowText(memory);
+    if (address) lines.push(address);
+    const threads = memory.ledger.entries.filter(e => e.cat === 'thread' && e.status !== 'closed').sort((a, b) => b.importance - a.importance).slice(0, 6).map(e => e.key);
+    if (threads.length) lines.push(`${stale ? `Open threads as of message #${at} (some may have been settled since; do not restart them)` : 'Open threads'}: ${threads.join('; ')}`);
+    const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
+    if (divergences.length) lines.push(`Story overrides canon on: ${divergences.join('; ')}`);
+    if (!lines.length || (lines.length === 1 && fresh)) return '';
+    return `[Continuity: stay consistent with <story_memory>]\n${lines.join('\n')}`;
+}
+
+// What goes into the prompt, in both layouts.
+function composeInjection(memory) {
+    const s = getSettings();
+    if (!memory) return { main: '', anchor: '' };
+    if (s.stableBlock && s.anchorEnabled) {
+        const main = scrubBanned(buildStableMemoryText(memory));
+        const anchor = [main || memory.ledger.entries.length ? scrubBanned(buildNowText(memory)) : '', bannedNote()].filter(Boolean).join('\n');
+        return { main, anchor };
+    }
+    const main = scrubBanned(buildMemoryText(memory));
+    const anchor = s.anchorEnabled && main ? [scrubBanned(buildAnchorText(memory)), bannedNote()].filter(Boolean).join('\n') : bannedNote();
+    return { main, anchor };
+}
+
+function buildAnchorText(memory) {
+    if (!memory) return '';
+    const sc = memory.ledger.scene || {};
+    const bits = [];
+    const { at, newer, stale } = staleness(memory);
+    if (at >= 0 && newer) bits.push(`The memory covers up to message #${at}; the ${newer} newer messages win where they differ, and events they or the memory show as done are not repeated`);
+    // A status bar in the chat is newer and more exact than the time and place in the fact sheet.
+    const status = getSettings().statusInject ? latestStatus(memory, statusCutoff) : null;
+    const scene = stale ? '' : (status ? [sc.present] : [sc.time, sc.place, sc.present]).filter(Boolean).join(' | ');
+    if (status) bits.push(`Latest status bar (message #${status.at}): ${statusOneLine(status)}. Carry the in-story time, date and place on from here; move them forward only as the story does`);
+    if (scene) bits.push(`${status ? 'Present' : newer ? `Scene at #${at}` : 'Now'}: ${scene}`);
+    const threads = memory.ledger.entries
+        .filter(e => e.cat === 'thread' && e.status !== 'closed')
+        .sort((a, b) => b.importance - a.importance)
+        .slice(0, 6)
+        .map(e => e.key);
+    if (threads.length) bits.push(`${stale ? `Open threads as of #${at} (some may be settled since)` : 'Open threads'}: ${threads.join('; ')}`);
+    const feelings = stale ? '' : latestFeelings(memory);
+    if (feelings) bits.push(`Feelings${newer ? ` at #${at}` : ' now'}: ${feelings}`);
+    const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
+    if (divergences.length) bits.push(`Story overrides canon on: ${divergences.join('; ')}`);
+    if (getSettings().voiceEnabled) {
+        const present = new Set(presentNames(memory));
+        const voiced = (memory.cast || []).filter(m => m.speech && (present.has(normName(m.name)) || memory.cast.length <= 2)).slice(0, 3);
+        if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
+    }
+    if (!bits.length && !memory.timeline.length && !memory.saga.text) return '';
+    return `[Continuity check: stay consistent with <story_memory>. ${bits.join(' / ')}]`;
+}
+

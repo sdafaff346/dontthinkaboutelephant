@@ -1,0 +1,731 @@
+// ---------------------------------------------------------------- archive
+
+function archiveNode(memory, node, kind = 'timeline', ownerId = null) {
+    if (!node?.text) return;
+    if (memory.archive.some(a => a.id === node.id)) return;
+    memory.archive.push({
+        id: node.id,
+        ownerId,
+        kind,
+        title: node.title,
+        text: node.text,
+        keywords: node.keywords || [],
+        importance: node.importance || 3,
+        from: node.from,
+        to: node.to,
+        ...(node.tier ? { tier: node.tier } : {}),
+        ...(node.when ? { when: node.when } : {}),
+    });
+    const max = getSettings().archiveMax;
+    if (memory.archive.length > max) {
+        memory.archive.sort((a, b) => (a.importance - b.importance) || ((a.from ?? 0) - (b.from ?? 0)));
+        memory.archive.splice(0, memory.archive.length - max);
+        memory.archive.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
+    }
+}
+
+// ---------------------------------------------------------------- recall corpus
+// Retrieval units: extracted events, archived (compacted) notes and the original
+// text of summarized messages. Each unit has a stable numeric hash.
+
+// Same FNV-1a hash as before (stored vector ids depend on it), memoized: the corpus is rebuilt
+// before every reply and hashing thousands of chunks again was the slowest part.
+const HASH_CACHE = new Map();
+
+function hashString(str) {
+    const hit = HASH_CACHE.get(str);
+    if (hit !== undefined) return hit;
+    const h = fnv1a(str);
+    if (HASH_CACHE.size > 6000) HASH_CACHE.clear();
+    HASH_CACHE.set(str, h);
+    return h;
+}
+
+function fnv1a(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0) || 1;
+}
+
+function eventEmbedText(e) {
+    const bits = [e.text];
+    if (e.characters?.length) bits.push(`Characters: ${e.characters.join(', ')}`);
+    if (e.place) bits.push(`Place: ${e.place}`);
+    if (e.items?.length) bits.push(`Items: ${e.items.join(', ')}`);
+    if (e.keywords?.length) bits.push(`Keywords: ${e.keywords.join(', ')}`);
+    return bits.join(' | ');
+}
+
+function buildCorpus(memory) {
+    const s = getSettings();
+    const items = [];
+    for (const e of memory.events || []) {
+        const text = eventEmbedText(e);
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])] });
+    }
+    for (const a of memory.archive || []) {
+        if (a.rewound) continue;
+        const text = `${a.title}: ${a.text}${a.keywords?.length ? ` | Keywords: ${a.keywords.join(', ')}` : ''}`;
+        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: a.keywords || [] });
+    }
+    const { chat } = ctx();
+    const allMode = s.indexAllMessages;
+    const rawEnd = allMode ? chat.length - 1 - s.keepRecent : Math.min(memory.cursor, chat.length - 1);
+    if ((allMode || s.indexRawMessages) && rawEnd >= 0) {
+        const hidden = new Set(rangesToList(memory.hiddenRanges));
+        let group = [];
+        const flush = () => {
+            if (!group.length) return;
+            const text = group.map(g => g.line).join('\n').slice(0, s.rawChunkChars);
+            const starred = group.some(g => isStarred(chat[g.i]));
+            items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: text, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
+            group = [];
+        };
+        for (let i = 0; i <= rawEnd; i++) {
+            const msg = chat[i];
+            if (!msg) continue;
+            // All mode: every message with text, including ones hidden by us, by /hide or by other extensions.
+            if (isQrMessage(msg)) continue;
+            if (!allMode && !(hidden.has(i) || isSummarizable(msg))) continue;
+            if (allMode && msg.extra?.isSmallSys) continue;
+            const line = messageLine(msg, i);
+            if (line.length < 8) continue;
+            group.push({ i, line });
+            if (group.length >= s.rawChunkMessages) flush();
+        }
+        flush();
+    }
+    return items;
+}
+
+// ---------------------------------------------------------------- BM25 (keyword side of hybrid search)
+
+const STOPWORDS = new Set(['the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'any', 'can', 'her', 'was', 'one', 'our', 'out', 'his', 'him', 'she', 'they', 'them', 'this', 'that', 'with', 'have', 'from', 'what', 'when', 'were', 'will', 'your', 'into', 'then', 'than', 'just', 'like', 'there', 'their', 'about', 'would', 'could', 'should']);
+const CJK_RE = /[぀-ヿ㐀-鿿가-힯豈-﫿]/;
+
+// Korean particles, longest first. "깡이", "깡은", "깡에게서" should all find "깡": a one-syllable
+// name has no bigram of its own, so without the bare stem it was never matched.
+const KO_PARTICLES = ['에게서', '한테서', '으로서', '으로써', '에서는', '에게는', '이라고', '이라는', '라고', '라는', '에서', '에게', '한테', '께서', '부터', '까지', '처럼', '보다', '으로', '이랑', '하고', '이나', '이며', '은', '는', '이', '가', '을', '를', '의', '에', '와', '과', '도', '만', '랑', '로', '나', '아', '야'];
+const HANGUL_WORD_RE = /^[\uAC00-\uD7AF]+$/;
+
+function koStem(word) {
+    if (!HANGUL_WORD_RE.test(word)) return '';
+    for (const j of KO_PARTICLES) {
+        if (word.length > j.length && word.endsWith(j)) return word.slice(0, -j.length);
+    }
+    return '';
+}
+
+// Bigrams that come from verb endings and particles: in almost every line, they made
+// unrelated scenes look similar (the "29년 전 긴자 대게" kind of recall).
+const KO_FILLER = new Set(['었다', '였다', '했다', '한다', '하는', '하고', '해서', '에서', '으로', '니다', '습니', '는데', '지만', '있다', '있었', '었고', '였고', '하지', '않았', '않고', '것이', '것을', '에게', '라고', '이라', '이었', '였던', '었던', '하며', '면서', '다는', '다고', '한테', '까지', '부터', '처럼', '보다', '같은', '같이', '하게', '도록', '는지', '어요', '아요', '해요', '네요', '군요', '지요', '그리', '그녀', '그는', '그가', '그의', '했고', '하던', '하다', '되었', '되어', '된다', '있는', '없는', '않는', '하면', '이다', '였어', '었어', '했어', '이야', '거야', '는다', '는거', '고는']);
+
+function tokenize(text) {
+    const tokens = [];
+    const words = String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    for (const word of words) {
+        if (CJK_RE.test(word)) {
+            // Character bigrams make Korean particles and unspaced Japanese/Chinese searchable.
+            if (word.length <= 2) tokens.push(word);
+            const stem = koStem(word);
+            if (stem) tokens.push(stem);
+            for (let i = 0; i < word.length - 1; i++) tokens.push(word.slice(i, i + 2));
+        } else if (word.length >= 2 && !STOPWORDS.has(word)) {
+            tokens.push(word);
+        }
+    }
+    return tokens;
+}
+
+const tokenCache = new Map();
+
+function docTokens(item) {
+    let cached = tokenCache.get(item.hash);
+    if (!cached) {
+        const tokens = tokenize(item.text);
+        const tf = new Map();
+        for (const t of tokens) tf.set(t, (tf.get(t) || 0) + 1);
+        cached = { tf, length: tokens.length };
+        tokenCache.set(item.hash, cached);
+        if (tokenCache.size > 20000) tokenCache.clear();
+    }
+    return cached;
+}
+
+function bm25Search(corpus, query, limit) {
+    let queryTokens = [...new Set(tokenize(query))];
+    const meaningful = queryTokens.filter(t => !KO_FILLER.has(t));
+    if (meaningful.length) queryTokens = meaningful;
+    if (!queryTokens.length || !corpus.length) return [];
+    const docs = corpus.map(item => ({ item, ...docTokens(item) }));
+    const avg = docs.reduce((sum, d) => sum + d.length, 0) / docs.length || 1;
+    const df = new Map();
+    for (const t of queryTokens) df.set(t, docs.filter(d => d.tf.has(t)).length);
+    const k1 = 1.2;
+    const b = 0.75;
+    const n = docs.length;
+    const scored = [];
+    for (const d of docs) {
+        let score = 0;
+        let hits = 0;
+        for (const t of queryTokens) {
+            const f = d.tf.get(t);
+            if (!f) continue;
+            hits++;
+            const idf = Math.log(1 + (n - df.get(t) + 0.5) / (df.get(t) + 0.5));
+            score += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * d.length / avg));
+        }
+        if (score > 0) scored.push({ item: d.item, score, hits });
+    }
+    scored.sort((a, b2) => b2.score - a.score);
+    // A long query matches almost everything a little. Keep what matches clearly: at least a
+    // quarter of the best score, and two different words when the query has several.
+    const top = scored[0]?.score || 0;
+    const needHits = queryTokens.length >= 4 ? 2 : 1;
+    return scored.filter(x => x.score >= top * 0.25 && x.hits >= needHits).slice(0, limit).map(x => x.item);
+}
+
+// ---------------------------------------------------------------- vector store (ST /api/vector)
+
+const UNSUPPORTED_EMBED = new Set(['webllm', 'koboldcpp']);
+
+// ST's vector settings default to text-embedding-005, which only exists on Vertex AI.
+// AI Studio rejects it (and the retired text-embedding-004 / embedding-001), so those
+// requests fail every time. Map them to the model each service actually serves.
+const AI_STUDIO_RETIRED = new Set(['', 'text-embedding-005', 'text-embedding-004', 'embedding-001', 'textembedding-gecko']);
+
+function googleEmbedModel(source, model) {
+    const m = String(model || '').trim().replace(/^models\//, '');
+    if (source === 'palm') return AI_STUDIO_RETIRED.has(m) ? 'gemini-embedding-001' : m;
+    return m || 'text-embedding-005';
+}
+
+// Vertex serves gemini-embedding-* one text per request; ST's server batches 10 texts
+// per call, so those inserts must be sent one item at a time.
+function insertBatchSize(body) {
+    if (body.source === 'vertexai' && /^gemini-embedding/.test(body.model || '')) return 1;
+    if (body.source === 'palm' || body.source === 'vertexai') return 10;
+    return 50;
+}
+
+function isRemoteEmbed(source) {
+    return !['transformers', 'ollama', 'llamacpp', 'vllm', 'extras'].includes(source);
+}
+
+const EMBED_LABEL = (source) => EMBED_SOURCES[source] || source;
+
+function vectorHint(body, status) {
+    const src = body?.source;
+    const model = body?.model ? ` (${body.model})` : '';
+    if (status === 400) return '요청 형식이 맞지 않았어요. 임베딩 소스와 모델 이름을 확인해주세요.';
+    if (status === 404) return 'SillyTavern에 벡터 기능이 없어요. ST를 최신 버전으로 업데이트해주세요.';
+    if (status === 401 || status === 403) return 'ST에 다시 로그인하거나 페이지를 새로고침해주세요.';
+    switch (src) {
+        case 'palm': return `Google AI Studio${model} 임베딩이 실패했어요. ① ST의 API 연결 → Chat Completion → Google AI Studio에 키가 저장돼 있는지 ② 무료 키라면 분당·하루 한도를 넘었을 수 있어요(잠시 뒤 자동으로 이어서 색인해요).`;
+        case 'vertexai': return `Vertex AI${model} 임베딩이 실패했어요. ST의 API 연결 → Vertex AI에서 인증(Express 키 또는 서비스 계정), 지역, 프로젝트 ID가 맞는지 확인해주세요. 지역은 us-central1을 추천해요.`;
+        case 'transformers': return '로컬 임베딩 모델을 처음 내려받는 중이거나 실패했어요. ST 서버 콘솔을 확인하고 잠시 뒤 다시 시도해주세요.';
+        case 'ollama': case 'llamacpp': case 'vllm': return `${EMBED_LABEL(src)} 서버가 켜져 있는지, 주소와 임베딩 모델 이름${model}이 맞는지 확인해주세요.`;
+        default: return `${EMBED_LABEL(src)}${model} 임베딩이 실패했어요. ST의 API 연결 화면에 그 서비스 키가 저장돼 있는지, 모델 이름이 맞는지 확인해주세요.`;
+    }
+}
+
+function collectionId() {
+    return `longmem_${hashString(String(ctx().getCurrentChatId()))}`;
+}
+
+// ST's vector settings default to "Local (Transformers)" even for people who never turned
+// Vector Storage on. That loads an ONNX model inside the SillyTavern server; on phones
+// (Termux) and small machines it can take the whole server down. So the local model is only
+// used when someone actually chose it, a phone must confirm once, and a crash while it was
+// loading turns it off until the embedding settings change.
+const LOCAL_EMBED_PENDING = 'lm_local_embed_pending';
+
+function resolvedEmbedSource() {
+    const s = getSettings();
+    const vs = ctx().extensionSettings?.vectors || {};
+    return s.embedSource === 'inherit' ? (vs.source || 'transformers') : s.embedSource;
+}
+
+function embedSignature() {
+    const vs = ctx().extensionSettings?.vectors || {};
+    return `${getSettings().embedSource}|${vs.source || ''}`;
+}
+
+const isPhone = () => /Android|iPhone|iPad|Mobile/i.test(globalThis.navigator?.userAgent || '');
+
+function localEmbedBlock() {
+    if (resolvedEmbedSource() !== 'transformers') return '';
+    const s = getSettings();
+    const vs = ctx().extensionSettings?.vectors || {};
+    if (s.localEmbedCrashed && s.localEmbedCrashed === embedSignature()) return 'crashed';
+    if (s.embedSource === 'inherit' && !vs.enabled_chats && !vs.enabled_files) return 'unchosen';
+    if (isPhone() && !s.localEmbedPhoneOk) return 'phone';
+    return '';
+}
+
+const LOCAL_BLOCK_TEXT = {
+    unchosen: '의미 검색은 임베딩 소스를 고르면 켜져요 (지금은 키워드 검색). ST 기본값인 로컬 임베딩은 서버를 멈추게 할 수 있어 자동으로 쓰지 않아요',
+    phone: '휴대폰에서는 로컬 임베딩이 실리태번을 끌 수 있어 쉬고 있어요 (지금은 키워드 검색). 회상 탭의 임베딩 테스트로 켜거나 다른 임베딩 소스를 골라 주세요',
+    crashed: '지난번 로컬 임베딩을 불러오다 실리태번이 꺼진 것 같아 쉬고 있어요 (지금은 키워드 검색). 임베딩 소스를 바꾸거나 임베딩 테스트로 다시 켜요',
+};
+
+function denseAllowed() {
+    return getSettings().vectorEnabled && !localEmbedBlock();
+}
+
+function checkLocalEmbedCrash() {
+    let pending = null;
+    try { pending = localStorage.getItem(LOCAL_EMBED_PENDING); localStorage.removeItem(LOCAL_EMBED_PENDING); } catch { /* storage unavailable */ }
+    if (!pending) return;
+    const s = getSettings();
+    s.localEmbedCrashed = pending;
+    ctx().saveSettingsDebounced();
+    logActivity('index', '로컬 임베딩을 불러오던 중 실리태번이 다시 시작됐어요. 로컬 임베딩을 쉬고 키워드 검색으로 찾아요.', 'warn');
+    toastr.warning('로컬 임베딩 모델(transformers.js)을 불러오다 실리태번이 꺼진 것 같아요. 다시 꺼지지 않게 로컬 임베딩을 쉬고 키워드 검색으로 회상해요. 의미 검색을 쓰려면 설정 → 회상에서 임베딩 소스를 Google AI Studio 같은 API로 바꿔 주세요.', APP_NAME, { timeOut: 20000 });
+}
+
+function vectorBody(extra = {}) {
+    const s = getSettings();
+    const c = ctx();
+    const vs = c.extensionSettings.vectors || {};
+    const source = resolvedEmbedSource();
+    if (UNSUPPORTED_EMBED.has(source)) throw new Error(`${source} 임베딩은 지원하지 않습니다. 다른 임베딩 소스를 선택해 주세요.`);
+    const override = s.embedModel.trim();
+    const body = { ...extra, source };
+    const modelKeys = {
+        openai: 'openai_model',
+        togetherai: 'togetherai_model',
+        electronhub: 'electronhub_model',
+        openrouter: 'openrouter_model',
+        cohere: 'cohere_model',
+        ollama: 'ollama_model',
+        vllm: 'vllm_model',
+        palm: 'google_model',
+        vertexai: 'google_model',
+        chutes: 'chutes_model',
+        nanogpt: 'nanogpt_model',
+        siliconflow: 'siliconflow_model',
+        workers_ai: 'workers_ai_model',
+    };
+    if (modelKeys[source]) body.model = override || vs[modelKeys[source]] || undefined;
+    if (source === 'palm' || source === 'vertexai') body.model = googleEmbedModel(source, body.model);
+    if (['ollama', 'llamacpp', 'vllm'].includes(source)) {
+        body.apiUrl = s.embedApiUrl.trim()
+            || (vs.use_alt_endpoint ? vs.alt_endpoint_url : c.textCompletionSettings?.server_urls?.[source]);
+        if (source === 'ollama') body.keep = !!vs.ollama_keep;
+    }
+    const oai = c.chatCompletionSettings || {};
+    if (source === 'palm') body.api = 'makersuite';
+    if (source === 'vertexai') {
+        body.api = 'vertexai';
+        body.vertexai_auth_mode = oai.vertexai_auth_mode;
+        body.vertexai_region = oai.vertexai_region;
+        body.vertexai_express_project_id = oai.vertexai_express_project_id;
+    }
+    if (source === 'siliconflow') body.siliconflow_endpoint = oai.siliconflow_endpoint;
+    if (source === 'workers_ai') {
+        body.model = body.model || '@cf/baai/bge-m3';
+        body.workers_ai_account_id = oai.workers_ai_account_id;
+    }
+    if (source === 'extras') {
+        body.extrasUrl = c.extensionSettings.apiUrl;
+        body.extrasKey = c.extensionSettings.apiKey;
+    }
+    return body;
+}
+
+class VectorError extends Error {
+    constructor(path, status, body) {
+        super(`벡터 ${path} 실패 (HTTP ${status})`);
+        this.status = status;
+        this.hint = vectorHint(body, status);
+    }
+}
+
+
+async function vectorRequest(path, body, signal = null, { retries = 0, shouldStop = null } = {}) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        if (attempt) {
+            // Free embedding keys hit per-minute limits; back off before trying again.
+            const wait = [4000, 12000, 30000][attempt - 1] ?? 30000;
+            for (let t = 0; t < wait; t += 500) {
+                if (shouldStop?.()) throw new Error('aborted');
+                await sleep(500);
+            }
+        }
+        const local = body?.source === 'transformers' && path !== 'purge' && path !== 'list';
+        if (local) { try { localStorage.setItem(LOCAL_EMBED_PENDING, embedSignature()); } catch { /* ignore */ } }
+        try {
+            const response = await fetch(`/api/vector/${path}`, {
+                method: 'POST',
+                headers: ctx().getRequestHeaders(),
+                body: JSON.stringify(body),
+                signal,
+            });
+            if (!response.ok) {
+                lastErr = new VectorError(path, response.status, body);
+                if (response.status >= 400 && response.status < 500) break;
+                continue;
+            }
+            if (path === 'list' || path === 'query') return response.json();
+            return null;
+        } catch (err) {
+            if (signal?.aborted || String(err?.message) === 'aborted') throw err;
+            lastErr = err;
+        } finally {
+            if (local) { try { localStorage.removeItem(LOCAL_EMBED_PENDING); } catch { /* ignore */ } }
+        }
+    }
+    throw lastErr;
+}
+
+// After a failure, skip embedding calls for a while so replies are not slowed down and
+// free quotas recover. Keyword search keeps working in the meantime.
+const vectorHealth = { coolUntil: 0, failures: 0 };
+
+function vectorCooling() {
+    return Date.now() < vectorHealth.coolUntil;
+}
+
+function markVectorFailure() {
+    vectorHealth.failures++;
+    const minutes = Math.min(30, 2 ** Math.min(vectorHealth.failures, 5));
+    vectorHealth.coolUntil = Date.now() + minutes * 60 * 1000;
+}
+
+function markVectorOk() {
+    vectorHealth.failures = 0;
+    vectorHealth.coolUntil = 0;
+}
+
+function vectorErrorText(err) {
+    return err?.hint ? `${err.message} · ${err.hint}` : String(err?.message || err);
+}
+
+// Gemini users already keep a Google AI Studio key in ST; meaning search can use the same key.
+async function enableGoogleRecall() {
+    const s = getSettings();
+    const before = { vectorEnabled: s.vectorEnabled, recallEnabled: s.recallEnabled, embedSource: s.embedSource, embedModel: s.embedModel };
+    Object.assign(s, { vectorEnabled: true, recallEnabled: true, embedSource: 'palm', embedModel: '' });
+    const ok = await testEmbedding();
+    if (!ok) {
+        Object.assign(s, before);
+        ctx().saveSettingsDebounced();
+        syncSettingInputs();
+        toastr.warning('ST의 API 연결 → Chat Completion → Google AI Studio에 키가 저장돼 있어야 해요. 설정은 원래대로 돌려 놨어요.', '의미 검색을 켜지 못했어요', { timeOut: 15000 });
+        return false;
+    }
+    ctx().saveSettingsDebounced();
+    syncSettingInputs();
+    toastr.success('의미 검색을 켰어요. 지금 채팅의 기억을 색인할게요.', 'Google 임베딩');
+    if (hasChat()) syncVectors({ notify: true });
+    return true;
+}
+
+async function testEmbedding() {
+    const s = getSettings();
+    if (resolvedEmbedSource() === 'transformers') {
+        const vs = ctx().extensionSettings?.vectors || {};
+        const ok = await lmConfirm('로컬 임베딩', `${isPhone() ? '휴대폰(Termux)에서는 ' : ''}로컬 임베딩 모델(transformers.js)을 실리태번 서버 안에서 불러와요. 메모리가 부족하면 실리태번이 꺼질 수 있어요. 그래도 시험해 볼까요?${s.embedSource === 'inherit' && !vs.enabled_chats && !vs.enabled_files ? ' 성공하면 회상 탭의 임베딩 소스가 로컬로 정해져요.' : ''}`);
+        if (!ok) return false;
+    }
+    let body;
+    try {
+        body = vectorBody({ collectionId: 'longmem_probe', searchText: '코끼리는 잊지 않아요', topK: 1 });
+    } catch (err) {
+        toastr.error(esc(err.message), '임베딩 테스트');
+        return false;
+    }
+    setProgress('임베딩 연결 확인 중…', { toast: false });
+    const started = Date.now();
+    try {
+        await vectorRequest('query', body);
+        const ms = Date.now() - started;
+        markVectorOk();
+        if (body.source === 'transformers') {
+            if (s.embedSource === 'inherit') s.embedSource = 'transformers';
+            s.localEmbedPhoneOk = true;
+            s.localEmbedCrashed = '';
+            ctx().saveSettingsDebounced();
+            syncSettingInputs();
+        }
+        toastr.success(`${esc(EMBED_LABEL(body.source))}${body.model ? ` · ${esc(body.model)}` : ''} (${(ms / 1000).toFixed(1)}초)`, '임베딩 정상', { escapeHtml: false });
+        logActivity('index', `임베딩 연결 정상 · ${EMBED_LABEL(body.source)}${body.model ? ` ${body.model}` : ''}`);
+        if (s.vectorEnabled && s.recallEnabled && s.autoIndex && syncState.error) syncVectors({ notify: true });
+        return true;
+    } catch (err) {
+        toastr.error(`${esc(err.hint || '')}<br><small>${esc(err.message)}</small>`, '임베딩 실패', { timeOut: 20000, extendedTimeOut: 8000, escapeHtml: false });
+        logActivity('index', `임베딩 실패 · ${vectorErrorText(err)}`, 'err');
+        return false;
+    } finally {
+        vectorRequest('purge', { collectionId: 'longmem_probe' }).catch(() => {});
+        if (!busy) setProgress('');
+    }
+}
+
+let syncing = false;
+const syncState = { chatId: null, indexed: 0, total: 0, error: '' };
+
+let syncStop = false;
+
+async function syncVectors({ notify = false, full = false } = {}) {
+    const s = getSettings();
+    if (full) {
+        if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+        if (!s.indexAllMessages) {
+            const ok = await lmConfirm('전체 색인', '숨긴 메시지까지 모든 원본 대사를 검색 대상에 넣을까요? (회상 탭의 "숨긴 메시지까지 전부 색인"이 켜져요)');
+            if (ok) {
+                s.indexAllMessages = true;
+                ctx().saveSettingsDebounced();
+                syncSettingInputs();
+            }
+        }
+        if (!s.recallEnabled) return toastr.info('회상이 꺼져 있어요. 회상 탭에서 켜주세요.');
+        const memory = getMemory(true);
+        if (!denseAllowed()) {
+            const n = buildCorpus(memory).length;
+            logActivity('index', `키워드 검색 대상 ${n.toLocaleString()}개`);
+            const why = s.vectorEnabled ? LOCAL_BLOCK_TEXT[localEmbedBlock()] : '의미 검색이 꺼져 있어요';
+            return toastr.info(`${why}. 키워드 검색으로 ${n.toLocaleString()}개를 찾아요. 벡터 색인은 필요 없어요.`, APP_NAME, { timeOut: 12000 });
+        }
+        if (syncing) return toastr.info('이미 색인하는 중이에요.');
+    }
+    if (!denseAllowed() || !s.recallEnabled || syncing || !hasChat()) return;
+    if (!full && !notify && vectorCooling()) return;
+    const memory = full ? getMemory(true) : getMemory(false);
+    if (!memory) return;
+    syncStop = false;
+    const chatId = ctx().getCurrentChatId();
+    syncing = true;
+    let inserted = 0;
+    let pendingTotal = 0;
+    try {
+        const corpus = buildCorpus(memory);
+        const id = collectionId();
+        const base = vectorBody({ collectionId: id });
+        const saved = new Set((await vectorRequest('list', base, null, { retries: 1 })).map(Number));
+        const wanted = new Set(corpus.map(x => x.hash));
+        const toInsert = corpus.filter(x => !saved.has(x.hash));
+        const toDelete = [...saved].filter(h => !wanted.has(h));
+        pendingTotal = toInsert.length;
+        const loud = notify || toInsert.length > 100;
+        if (loud) setProgress(`색인 준비 중 · 대상 ${corpus.length.toLocaleString()}개`);
+        const size = insertBatchSize(base);
+        const pace = isRemoteEmbed(base.source) ? 400 : 0;
+        for (let i = 0; i < toInsert.length; i += size) {
+            if (!stillSameChat(chatId)) return;
+            if (syncStop) throw new Error('aborted');
+            // Embedding requests share the SillyTavern server with the reply; wait while one is generated.
+            for (let w = 0; w < 600 && stIsGenerating(); w++) await sleep(500);
+            setProgress(`벡터 색인 중 ${Math.min(i + size, toInsert.length).toLocaleString()}/${toInsert.length.toLocaleString()}`, { toast: loud });
+            const items = toInsert.slice(i, i + size).map(x => ({ hash: x.hash, text: x.text.slice(0, 6000), index: x.from ?? 0 }));
+            await vectorRequest('insert', { ...base, items }, null, { retries: 3, shouldStop: () => syncStop || !stillSameChat(chatId) });
+            inserted += items.length;
+            if (pace) await sleep(pace);
+        }
+        if (toDelete.length) await vectorRequest('delete', { ...base, hashes: toDelete }, null, { retries: 1 });
+        markVectorOk();
+        Object.assign(syncState, { chatId, indexed: corpus.length, total: corpus.length, error: '' });
+        const raw = corpus.filter(x => x.kind === 'raw').length;
+        if (notify || toInsert.length || toDelete.length) {
+            logActivity('index', `벡터 ${corpus.length.toLocaleString()}개 (원본 묶음 ${raw.toLocaleString()}) · 새로 ${toInsert.length} · 정리 ${toDelete.length}`);
+        }
+        if (notify) toastr.success(`총 ${corpus.length.toLocaleString()}개 (새로 ${toInsert.length.toLocaleString()}개)${s.indexAllMessages ? ' · 숨긴 메시지 포함' : ''}`, '색인 완료');
+    } catch (err) {
+        if (String(err?.message) === 'aborted') {
+            logActivity('index', '색인을 중지했어요', 'warn');
+            return;
+        }
+        console.error(LOG_PREFIX, 'vector sync failed', err);
+        markVectorFailure();
+        const left = pendingTotal - inserted;
+        const partial = inserted ? ` (${inserted.toLocaleString()}개는 저장됨, 남은 ${left.toLocaleString()}개는 나중에 이어서)` : '';
+        Object.assign(syncState, { chatId, error: vectorErrorText(err) + partial });
+        const minutes = Math.round((vectorHealth.coolUntil - Date.now()) / 60000);
+        logActivity('index', `색인 실패${partial} · ${minutes}분 동안 키워드 검색만 쓰고 다시 시도해요 · ${vectorErrorText(err)}`, 'err');
+        if (notify) {
+            toastr.error(`${esc(err?.hint || '')}${partial ? `<br>${esc(partial.trim())}` : ''}<br><small>${esc(String(err?.message || err))}</small>`, '벡터 색인 실패', { timeOut: 20000, extendedTimeOut: 8000, escapeHtml: false });
+        }
+    } finally {
+        syncing = false;
+        if (!busy) setProgress('');
+        updateStatus();
+    }
+}
+
+async function purgeVectors() {
+    try {
+        await vectorRequest('purge', { collectionId: collectionId() });
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'vector purge failed', err);
+    }
+}
+
+async function denseSearch(query, limit) {
+    const s = getSettings();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), s.queryTimeoutMs);
+    try {
+        const result = await vectorRequest('query', vectorBody({
+            collectionId: collectionId(),
+            searchText: query,
+            topK: limit,
+            threshold: s.vectorThreshold / 100,
+        }), controller.signal);
+        return (result?.metadata || []).map(m => Number(m.hash));
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// ---------------------------------------------------------------- hybrid recall
+
+function recallQuery(recentChat) {
+    const s = getSettings();
+    const msgs = (recentChat || []).filter(m => m && !m.is_system).slice(-s.recallScan);
+    // Newest message last and repeated, so it weighs most.
+    const lines = msgs.map(m => stripMessage(m.mes));
+    if (lines.length) lines.push(lines[lines.length - 1]);
+    return lines.join('\n').slice(-3000);
+}
+
+// ---------------------------------------------------------------- recall cooldown and mute
+// Recall always fills its slots, so one striking old scene can be handed to the model turn after
+// turn, and models take that as a cue to reminisce ("like the crab in Ginza 29 years ago"). For the
+// per-turn recall, a scene sent in the last few turns, or one the AI already brought up in a
+// recent reply, ranks lower; words the user muted for this chat keep a scene out entirely.
+const RECALL_COOLDOWN_TURNS = 3;
+let recallRecent = { chatId: null, turns: [] };
+
+function recallTurns() {
+    const id = ctx().getCurrentChatId?.() ?? null;
+    if (recallRecent.chatId !== id) recallRecent = { chatId: id, turns: [] };
+    return recallRecent.turns;
+}
+
+function noteRecallTurn(results) {
+    const turns = recallTurns();
+    turns.push(new Set(results.map(r => r.item.hash)));
+    while (turns.length > RECALL_COOLDOWN_TURNS) turns.shift();
+}
+
+function recallMuteWords(memory) {
+    return String(memory?.recallMute || '').split(/[\n,，、]+/).map(w => w.trim().toLowerCase()).filter(w => w.length >= 1).slice(0, 50);
+}
+
+function isMutedRecall(item, words) {
+    if (!words.length) return false;
+    const hay = `${item.display || ''} ${item.text || ''}`.toLowerCase();
+    return words.some(w => hay.includes(w));
+}
+
+// Lower score for scenes sent recently or already echoed by the AI in its last replies.
+function recallCooldown() {
+    const turns = recallTurns();
+    const replies = (ctx().chat || []).filter(m => m && !m.is_user && !m.is_system).slice(-2).map(m => String(m.mes || '').toLowerCase()).join('\n');
+    return (item) => {
+        let factor = 1;
+        for (const t of turns) if (t.has(item.hash)) factor *= 0.7;
+        const echoed = (item.keywords || []).some(k => String(k).trim().length >= 2 && replies.includes(String(k).trim().toLowerCase()));
+        if (echoed) factor *= 0.5;
+        return factor;
+    };
+}
+
+async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false } = {}) {
+    const s = getSettings();
+    const maxItems = topK ?? s.recallTopK;
+    const maxTokens = budget ?? s.recallTokenBudget;
+    const corpus = buildCorpus(memory);
+    const queries = (Array.isArray(query) ? query : [query]).map(q => String(q || '').trim()).filter(Boolean);
+    if (!corpus.length || !queries.length) return { results: [], dense: false };
+    const pool = Math.max(maxItems * 4, 20);
+    const chatNow = ctx().chat || [];
+    const visibleRaw = (x) => x.kind === 'raw' && x.from > memory.cursor
+        && rangeIndices(x.from, x.to).every(i => chatNow[i] && !chatNow[i].is_system);
+    const muted = forTurn ? recallMuteWords(memory) : [];
+    const searchable = corpus.filter(x => !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    const byHash = new Map(searchable.map(x => [x.hash, x]));
+    const lists = [];
+    let dense = false;
+    // Meaning searches for all queries run at the same time instead of one after another.
+    const denseOn = useDense && denseAllowed() && !vectorCooling();
+    const denseLists = denseOn ? await Promise.all(queries.map(q => denseSearch(q, pool).then(
+        hashes => { dense = true; return hashes.map(h => byHash.get(h)).filter(Boolean); },
+        err => { console.warn(LOG_PREFIX, 'dense search skipped', err); return err; },
+    ))) : [];
+    const denseErr = denseLists.find(x => x instanceof Error && x.name !== 'AbortError');
+    if (denseErr) {
+        markVectorFailure();
+        logActivity('recall', `의미 검색 실패, 키워드 검색으로 대체 · ${vectorErrorText(denseErr)}`, 'warn');
+    }
+    queries.forEach((q, i) => {
+        const items = denseLists[i];
+        if (Array.isArray(items) && items.length) lists.push(items);
+        lists.push(bm25Search(searchable, q, pool));
+    });
+
+    // Reciprocal rank fusion, then rerank by relevance, importance and recency.
+    const fused = new Map();
+    for (const list of lists) {
+        list.forEach((item, rank) => {
+            const entry = fused.get(item.hash) || { item, rrf: 0 };
+            entry.rrf += 1 / (60 + rank + 1);
+            fused.set(item.hash, entry);
+        });
+    }
+    const maxRrf = Math.max(...[...fused.values()].map(x => x.rrf), 1e-9);
+    const wRel = s.relevanceWeight;
+    const wImp = s.importanceWeight;
+    const wRec = s.recencyWeight;
+    const wSum = (wRel + wImp + wRec) || 1;
+    const cursor = Math.max(memory.cursor, 1);
+    const cool = forTurn ? recallCooldown() : () => 1;
+    const ranked = [...fused.values()].map(({ item, rrf }) => {
+        const relevance = rrf / maxRrf;
+        const importance = ((item.importance || 3) - 1) / 4;
+        const recency = Math.min(1, Math.max(0, (item.to ?? 0) / cursor));
+        return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance };
+    }).sort((a, b) => b.score - a.score);
+
+    const picked = [];
+    let tokens = 0;
+    const usedRaw = [];
+    for (const r of ranked) {
+        if (picked.length >= maxItems) break;
+        if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) continue;
+        const cost = estTokens(r.item.display);
+        if (picked.length && tokens + cost > maxTokens) continue;
+        picked.push(r);
+        tokens += cost;
+        if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
+    }
+    picked.sort((a, b) => (a.item.from ?? 0) - (b.item.from ?? 0));
+    return { results: picked, dense };
+}
+
+function recallText(results) {
+    if (!results.length) return '';
+    const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue' };
+    const last = (ctx().chat?.length || 1) - 1;
+    const ago = (to) => {
+        if (!(to >= 0)) return '';
+        const n = last - to;
+        return n >= 40 ? `, about ${Math.round(n / 10) * 10} messages ago` : '';
+    };
+    const lines = results.map(({ item }) => {
+        const where = rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2);
+        return `- [${label[item.kind]}, ${where}${ago(item.to ?? item.from)}${item.when ? `, in-story ${item.when}` : ''}] ${item.display.replace(/\n+/g, ' / ')}`;
+    });
+    return [
+        '<recalled_memories>',
+        'Moments from earlier in this story that may be relevant right now. They already happened, some of them long ago: compare their in-story time with the current one and treat them as that far in the past; use them for facts and continuity only where they fit, and do not mention this list. Most replies need none of them: do not work them in as reminiscence, flashbacks or comparisons ("like that time years ago") unless the current scene is actually about that moment, and never bring the same past moment up again and again. They are reference notes, not a style guide: write in the current voice of the conversation, and never copy their wording, phrasing or recurring expressions.',
+        ...lines,
+        '</recalled_memories>',
+    ].join('\n');
+}
+

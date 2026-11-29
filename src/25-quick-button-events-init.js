@@ -1,0 +1,322 @@
+// ---------------------------------------------------------------- button by the chat input
+// The extension panel is far away on a phone. A small button next to the input opens the
+// things people use while chatting.
+function quickMenuItems() {
+    const memory = hasChat() ? getMemory(false) : null;
+    const pending = memory ? unsummarizedRange().count : null;
+    const bgOn = getSettings().bgCompress || bgJob?.state === 'running';
+    return [
+        ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
+        bgOn && ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}${bgQueue.length ? ` 외 ${bgQueue.length}` : ''}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgRunningFor() ? toastr.info(`이 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
+        ['manager', 'book', '기억장', () => openManager()],
+        ['ask', 'ask', '기억에 묻기', () => openAsk()],
+        ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
+        ['memtest', 'target', '기억력 시험', () => openMemTest()],
+    ].filter(Boolean);
+}
+
+function closeQuickMenu() {
+    document.getElementById('lm_quick_menu')?.remove();
+    document.removeEventListener('pointerdown', quickOutside, true);
+}
+
+function quickOutside(event) {
+    if (event.target.closest('#lm_quick_menu, #lm_quick_btn')) return;
+    closeQuickMenu();
+}
+
+function openQuickMenu() {
+    if (document.getElementById('lm_quick_menu')) return closeQuickMenu();
+    const btn = document.getElementById('lm_quick_btn');
+    if (!btn) return;
+    const menu = document.createElement('div');
+    menu.id = 'lm_quick_menu';
+    menu.className = 'lm-root lm-quick-menu';
+    menu.setAttribute('role', 'menu');
+    const items = quickMenuItems();
+    menu.innerHTML = `<div class="lm-quick-head"><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>코끼리</div>${items.map(([id, ic, label]) => `<button type="button" class="lm-quick-item" data-q="${id}" role="menuitem">${icon(ic)}<span>${esc(label)}</span></button>`).join('')}`;
+    applyThemeMode(menu);
+    document.body.appendChild(menu);
+    // <html> may carry a transform, so place it from the top, measured after it is drawn.
+    const r = btn.getBoundingClientRect();
+    const h = menu.offsetHeight;
+    const w = menu.offsetWidth;
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left))}px`;
+    menu.style.top = `${Math.max(8, r.top - h - 8)}px`;
+    menu.addEventListener('click', (event) => {
+        const b = event.target.closest('[data-q]');
+        if (!b) return;
+        const it = items.find(x => x[0] === b.dataset.q);
+        closeQuickMenu();
+        it?.[3]();
+    });
+    setTimeout(() => document.addEventListener('pointerdown', quickOutside, true), 0);
+}
+
+function addQuickButton() {
+    const want = getSettings().quickButton && getSettings().enabled;
+    const old = document.getElementById('lm_quick_btn');
+    if (!want) { old?.remove(); closeQuickMenu(); return; }
+    if (old) return;
+    const host = document.getElementById('leftSendForm');
+    if (!host) return;
+    const btn = document.createElement('div');
+    btn.id = 'lm_quick_btn';
+    btn.className = 'interactable lm-quick-btn';
+    btn.tabIndex = 0;
+    btn.title = '코끼리: 압축 · 기억장 · 묻기';
+    btn.setAttribute('role', 'button');
+    btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span>`;
+    btn.addEventListener('click', openQuickMenu);
+    btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu(); } });
+    host.appendChild(btn);
+    updateQuickDot();
+}
+
+// A dot on the button when there is a lot left to summarize.
+function updateQuickDot() {
+    const dot = document.querySelector('#lm_quick_btn .lm-quick-dot');
+    if (!dot) return;
+    const memory = hasChat() ? getMemory(false) : null;
+    const pending = memory ? unsummarizedRange().count : 0;
+    const s = getSettings();
+    dot.hidden = !(pending >= Math.max(40, (Number(s.autoCompressAt) || 40)));
+}
+
+function addWandMenu() {
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu || document.getElementById('lm_wand_compress')) return;
+    const make = (id, icon, label, handler) => {
+        const item = document.createElement('div');
+        item.id = id;
+        item.className = 'list-group-item flex-container flexGap5 interactable';
+        item.tabIndex = 0;
+        item.innerHTML = `<div class="fa-solid ${icon} extensionsMenuExtensionButton"></div><span>${label}</span>`;
+        item.addEventListener('click', handler);
+        menu.appendChild(item);
+    };
+    make('lm_wand_compress', 'fa-feather-pointed', '코끼리: 기억 압축', () => runCompress({ all: false }));
+    make('lm_wand_bg', 'fa-layer-group', '코끼리: 백그라운드로 압축', () => startBackgroundCompress());
+    make('lm_wand_manager', 'fa-book-open', '코끼리: 기억장 열기', () => openManager());
+    make('lm_wand_ask', 'fa-circle-question', '코끼리에게 묻기', () => openAsk());
+    make('lm_wand_fix', 'fa-pen-to-square', '코끼리: 말로 기억 고치기', () => fixMemoryByWords());
+    make('lm_wand_auto', 'fa-robot', '코끼리: 자동 압축 켜기/끄기', () => setAutoCompress(!getSettings().autoCompress));
+    syncBgMenus();
+}
+
+// The background compress entries follow its on/off setting.
+function syncBgMenus() {
+    const item = document.getElementById('lm_wand_bg');
+    if (item) item.style.display = getSettings().bgCompress ? '' : 'none';
+}
+
+// ---------------------------------------------------------------- chat events
+
+function onChatChanged() {
+    if (busy) runStop({ quiet: true });
+    setTimeout(refreshMemTestOnChatChange, 300);
+    setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
+    if (!bgResumeAsked) {
+        bgResumeAsked = true;
+        setTimeout(() => { resumeBackgroundQueue().catch(err => console.warn(LOG_PREFIX, 'background resume', err)); }, 4000);
+    }
+    // Work started for the previous chat must not keep running (or holding locks) in this one.
+    turnController?.abort();
+    pendingTurn = null;
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+    statusCutoff = null;
+    compressYielded = false;
+    autoYields = 0;
+    remindedFor = null;
+    // Settings first: everything below (injection, status) should see this chat's bundle.
+    try { applyBundleForChat(); } catch (err) { console.warn(LOG_PREFIX, 'settings bundle', err); }
+    const c = ctx();
+    if (hasChat() && !c.chatMetadata?.[META_KEY] && c.characterId !== undefined && c.characterId !== null) {
+        const ext = c.characters?.[c.characterId]?.data?.extensions || {};
+        const frame = ext[CHAR_FIELD];
+        const cast = ext[CHAR_CAST_FIELD];
+        if ((frame && typeof frame === 'object') || (Array.isArray(cast) && cast.length)) {
+            const memory = getMemory(true);
+            if (frame && typeof frame === 'object') memory.frame = { ...emptyFrame(), ...frame };
+            if (Array.isArray(cast) && cast.length) {
+                memory.cast = cast.filter(x => x?.name).map(x => ({ ...emptyCastMember(x.name), ...x, growth: [], quotes: Array.isArray(x.quotes) ? x.quotes : [] }));
+                memory.castSeeded = true;
+            }
+            c.saveMetadataDebounced?.();
+        }
+    }
+    ctx().setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
+    lastRecall = [];
+    const existing = getMemory(false);
+    if (existing && existing.tagVersion !== 1) {
+        retagFromRanges(existing);
+        c.saveChat?.();
+        c.saveMetadataDebounced?.();
+    }
+    refreshInjection();
+    updateStatus();
+    syncRecallMute();
+    setTimeout(decorateAll, 300);
+    // Opening a chat (or reloading the page) makes no model or embedding call. Background
+    // indexing waits until something happens in this chat, so a chat opened by mistake is free.
+    deferredSyncChat = getMemory(false) ? c.getCurrentChatId() : null;
+    // A branch brings the memory of the chat it came from; offer to cut it at the branch point.
+    const openedId = c.getCurrentChatId();
+    if (getSettings().enabled && getMemory(false)) {
+        setTimeout(() => {
+            if (stillSameChat(openedId)) checkBranchMemory().catch(err => console.warn(LOG_PREFIX, 'branch check', err));
+        }, 1500);
+    }
+    setTimeout(offerHandoff, 600);
+    setTimeout(checkOtherMemoryExtensions, 1500);
+}
+
+let deferredSyncChat = null;
+function runDeferredSync() {
+    if (!deferredSyncChat || !stillSameChat(deferredSyncChat)) { deferredSyncChat = null; return; }
+    deferredSyncChat = null;
+    syncAfter();
+}
+
+// Two memory extensions both summarising and injecting would put the story in the prompt twice.
+let otherMemoryWarned = false;
+function checkOtherMemoryExtensions() {
+    if (otherMemoryWarned || !getSettings().enabled || !getMemory(false)) return;
+    const c = ctx();
+    const disabled = c.extensionSettings?.disabledExtensions || [];
+    // Settings outlive an extension, so "running" means its manifest is loaded and it is not disabled.
+    const loaded = (folder) => !!c.getExtensionManifest?.(folder) && !disabled.includes(folder);
+    const prompts = Object.keys(c.extensionPrompts || {});
+    const others = [];
+    if (loaded('third-party/cairn-memory') || prompts.some(k => /^cairn/i.test(k))) others.push('Cairn');
+    if ((loaded('third-party/SillyTavern-MessageSummarize') || prompts.some(k => /^qvink_memory/.test(k))) && (c.extensionSettings?.qvink_memory?.auto_summarize ?? true)) others.push('Qvink Memory');
+    if (!others.length) return;
+    otherMemoryWarned = true;
+    toastr.warning(`${others.join(', ')}도 켜져 있어요. 기억 확장 둘이 함께 요약하고 넣으면 같은 이야기가 프롬프트에 두 번 들어가고 API도 두 배로 써요. 하나만 켜 두세요.`, APP_NAME, { timeOut: 12000 });
+}
+
+function forgetCarriedSwipeData(id) {
+    const msg = ctx().chat[id];
+    if (!msg?.extra) return;
+    let changed = false;
+    if (msg.extra.lm_check) { delete msg.extra.lm_check; changed = true; }
+    if (msg.extra.lm_turn) { delete msg.extra.lm_turn; changed = true; }
+    if (!changed) return;
+    decorateMessage(id);
+    // The swipe the user left made live changes to the fact sheet; roll them back like a swipe away.
+    undoRemovedLiveTurns();
+}
+
+async function onMessageDeleted() {
+    try {
+        await reconcileAfterDeletion();
+    } catch (err) {
+        console.error(LOG_PREFIX, 'deletion reconcile failed', err);
+    }
+    try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
+}
+
+function onMessageSwiped(id) {
+    onMessageEdited(id);
+    try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
+}
+
+// ---------------------------------------------------------------- init
+
+// The web font used to load with the extension. Its Korean subsets are fetched the first time
+// Korean text is shown, which is when the extensions menu opens: dozens of files, and the
+// whole drawer laid out again as each one arrives. Now it is opt-in; a Pretendard installed on
+// the device is still used, and otherwise the system font.
+function loadFont() {
+    const old = document.getElementById('lm_font');
+    if (!getSettings().webFont) {
+        old?.remove();
+        return;
+    }
+    if (old) return;
+    const link = document.createElement('link');
+    link.id = 'lm_font';
+    link.rel = 'stylesheet';
+    link.href = 'https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css';
+    link.onerror = () => link.remove(); // falls back to the system font
+    document.head.appendChild(link);
+}
+
+function mountPanel() {
+    try {
+        const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+        if (host && !document.getElementById('lm_settings')) {
+            host.insertAdjacentHTML('beforeend', settingsHtml());
+            bindSettings(document.getElementById('lm_settings'));
+            fixUnknownChoices(document.getElementById('lm_settings'));
+            applySimpleView(document.getElementById('lm_settings'));
+            setBusyUI(false);
+            updateStatus();
+        }
+    } catch (err) {
+        console.error(LOG_PREFIX, 'settings panel failed', err);
+    }
+}
+
+let commandsRegistered = false;
+
+// An error in one handler must not break SillyTavern's own flow or the next event. It is
+// written to the console and, once per kind, to the activity log.
+const guardedLogged = new Set();
+function guarded(label, fn) {
+    const report = (err) => {
+        console.error(LOG_PREFIX, `${label} handler failed`, err);
+        if (guardedLogged.has(label)) return;
+        guardedLogged.add(label);
+        try { logActivity('error', `${label} 처리 중 오류: ${errorDetail(err)} (콘솔 F12에 자세히 남아요)`, 'err'); } catch { /* ignore */ }
+    };
+    return (...args) => {
+        try {
+            const out = fn(...args);
+            if (out && typeof out.catch === 'function') return out.catch(report);
+            return out;
+        } catch (err) {
+            report(err);
+        }
+    };
+}
+
+(function init() {
+    // A copy running inside the background frame only lends its functions.
+    if (globalThis.__LM_DETACHED__) return;
+    getSettings();
+    try { checkLocalEmbedCrash(); } catch (err) { console.warn(LOG_PREFIX, 'local embed check failed', err); }
+    const { eventSource, event_types } = ctx();
+    try { loadFont(); } catch { /* cosmetic only */ }
+    // Show the panel right away. Waiting only for APP_READY left it missing whenever another
+    // extension or a slow network stalled SillyTavern's start-up.
+    mountPanel();
+    eventSource.on(event_types.APP_READY, () => {
+        mountPanel();
+        addWandMenu();
+        try { addQuickButton(); } catch (err) { console.warn(LOG_PREFIX, 'quick button', err); }
+        if (!commandsRegistered) {
+            commandsRegistered = true;
+            try { registerCommands(); } catch (err) { console.error(LOG_PREFIX, 'slash commands failed', err); }
+        }
+        onChatChanged();
+    });
+    eventSource.on(event_types.CHAT_CHANGED, guarded('채팅 전환', onChatChanged));
+    watchUserHiding();
+    eventSource.on(event_types.MESSAGE_DELETED, guarded('메시지 삭제', onMessageDeleted));
+    eventSource.on(event_types.MESSAGE_EDITED, guarded('메시지 수정', onMessageEdited));
+    if (event_types.MESSAGE_UPDATED) eventSource.on(event_types.MESSAGE_UPDATED, guarded('메시지 갱신', onMessageUpdated));
+    eventSource.on(event_types.MESSAGE_SWIPED, guarded('스와이프', onMessageSwiped));
+    eventSource.on(event_types.MESSAGE_RECEIVED, guarded('새 답변', onMessageReceived));
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, guarded('메시지 표시', (id) => decorateMessage(Number(id))));
+    eventSource.on(event_types.USER_MESSAGE_RENDERED, guarded('메시지 표시', (id) => decorateMessage(Number(id))));
+    eventSource.on(event_types.MORE_MESSAGES_LOADED, guarded('메시지 표시', () => decorateAll()));
+    document.addEventListener('click', onDocumentClick, true);
+    eventSource.on(event_types.MESSAGE_SENT, guarded('메시지 보냄', () => { updateStatus(); runDeferredSync(); }));
+    if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, guarded('답변 생성 시작', onGenerationStarted));
+    // Keeps the "n분 전" labels in the status panel fresh without touching anything else.
+    setInterval(() => {
+        if (document.getElementById('lm_fold')?.closest('.inline-drawer-content')?.offsetParent) renderLive();
+    }, 30000);
+    console.log(LOG_PREFIX, 'loaded');
+})();

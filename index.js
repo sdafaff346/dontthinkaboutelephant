@@ -1,3 +1,6 @@
+// 이 파일(index.js)은 src/ 폴더의 파일들을 순서대로 이어 붙여 만든 거예요. 고칠 때는 src/ 안의
+// 파일을 고치고 `node tools/build.js`로 다시 만드세요. 실리태번은 index.js 하나만 읽어요.
+// This file is built from src/*.js by tools/build.js. Edit src/, then rebuild.
 // 코끼리를 생각하지마 (Don't Think of an Elephant) - hierarchical + structured long-term memory for SillyTavern.
 // Episodes -> chapters -> saga timeline, a structured ledger (characters, relations,
 // threads, facts, items, canon divergences), importance-based compaction, and
@@ -152,6 +155,7 @@ const defaultSettings = Object.freeze({
     uiShowAll: false,
     setupDone: false,
     quickButton: true,
+    bgCompress: true,
     webFont: false,
     previewBeforeSave: false,
     autoCompress: false,
@@ -2144,6 +2148,126 @@ function applyAddress(memory, member, v, ownText, at) {
     return out;
 }
 
+// ---- what a character actually said, for checking address words
+// A card that plays several people sends all their lines under the card's name, so "the lines
+// of 깡" are the quotes next to 깡's name: 깡이 말했다 "…", "…" 깡이 웃었다, 깡: …, 깡「…」.
+const SPEECH_VERB_RE = /말했|말하|외쳤|외치|소리쳤|중얼|물었|묻|대답|속삭|웃었|웃으|덧붙|투덜|쏘아|내뱉|言っ|言う|答え|叫ん|呟い|笑っ|said|asked|shouted|whispered/;
+const QUOTE_RE = /「([^」]{1,400})」|『([^』]{1,400})』|"([^"\n]{1,400})"|“([^”]{1,400})”/g;
+
+function lineBody(line) {
+    return String(line || '').replace(/^\[#\d+[^\]]*\]\s*[^:]{1,60}:\s*/, '');
+}
+
+function lineSpeaker(line) {
+    const m = String(line || '').match(/^\[#\d+[^\]]*\]\s*([^:]{1,60}):/);
+    return m ? m[1].replace(/\s*\((?:messenger|in-person scene)\)$/, '').trim() : '';
+}
+
+function attributedSpeech(lines, name, allNames) {
+    const target = normName(name);
+    const names = [...new Set(allNames.map(n => String(n || '').trim()).filter(n => n.length >= 1))].sort((a, b) => b.length - a.length);
+    const out = [];
+    for (const line of lines) {
+        const body = lineBody(line);
+        for (const seg of body.split(/\n| \/ /)) {
+            const m = seg.match(/^\s*\**\[?([^:：*\[\]\n]{1,24})\]?\**\s*[:：]\s*(.+)$/);
+            if (m && normName(m[1]) === target) out.push(m[2]);
+        }
+        QUOTE_RE.lastIndex = 0;
+        let q;
+        while ((q = QUOTE_RE.exec(body))) {
+            const text = q[1] || q[2] || q[3] || q[4];
+            const before = body.slice(Math.max(0, q.index - 50), q.index);
+            const after = body.slice(q.index + q[0].length, q.index + q[0].length + 40);
+            let best = null;
+            let dist = Infinity;
+            for (const n of names) {
+                const ib = before.lastIndexOf(n);
+                if (ib >= 0 && before.length - ib - n.length < dist) { dist = before.length - ib - n.length; best = n; }
+                // A name after the quote is the speaker only in "…"라고 깡이 말했다 / 「…」と깡が言った.
+                const ia = after.indexOf(n);
+                if (ia >= 0 && ia < dist && (/^\s*(라고|하고|며|면서|と|って)/.test(after) || SPEECH_VERB_RE.test(after.slice(ia + n.length, ia + n.length + 16)))) { dist = ia; best = n; }
+            }
+            if (best && normName(best) === target) out.push(text);
+        }
+    }
+    return out.join('\n');
+}
+
+// The text an address word for `name` has to appear in: their own messages, the quotes next to
+// their name on a card that plays several people, or, failing both, the stretches around their
+// name.
+function speechOf(memory, lines, name) {
+    const target = normName(name);
+    const own = lines.filter(l => normName(lineSpeaker(l)) === target);
+    if (own.length) return own.map(lineBody).join('\n');
+    const member = castFind(memory, name);
+    const names = [ctx().name1, ...(memory.cast || []).flatMap(memberNames)];
+    const said = attributedSpeech(lines, name, member ? [...names, ...memberNames(member)] : [...names, name]);
+    if (said) return said;
+    const keys = member ? memberNames(member) : [name];
+    const near = [];
+    for (const line of lines) {
+        const body = lineBody(line);
+        for (const k of keys) {
+            let i = body.indexOf(k);
+            while (i >= 0 && near.length < 40) {
+                near.push(body.slice(Math.max(0, i - 120), i + k.length + 120));
+                i = body.indexOf(k, i + k.length);
+            }
+        }
+    }
+    return near.join('\n');
+}
+
+// ---- address words found without the model
+// The model sometimes leaves "self" and "calls" out. Common first- and second-person words are
+// easy to count in a character's own lines, so a word used again and again is kept even then.
+const SELF_WORDS = ['わたくし', 'ワタクシ', '俺', 'オレ', 'おれ', '僕', 'ボク', 'ぼく', 'わたし', 'ワタシ', '私', 'あたし', 'アタシ', '儂', 'わし', 'ワシ', '拙者', '吾輩', '我輩', 'わらわ', '妾',
+    '와타쿠시', '와타시', '오레', '보쿠', '아타시', '와시', '셋샤', '와가하이', '와라와', '소인', '본좌', '이몸', '본왕', '소생', '본녀'];
+const YOU_WORDS = ['お前', 'おまえ', 'オマエ', '貴様', 'きさま', 'キサマ', 'てめえ', 'てめぇ', 'テメエ', 'テメェ', 'あなた', 'アナタ', '貴方', '貴女', 'あんた', 'アンタ', 'きみ', 'キミ', 'お主', 'おぬし', 'そなた', '汝',
+    '오마에', '키사마', '테메에', '테메', '아나타', '키미', '오누시', '당신', '자네', '그대', '네놈', '너'];
+const KO_TAIL = '(?=$|[\\s,.!?…~"\'」』”)\\]]|은|는|이|가|을|를|도|의|에게|한테|랑|하고|과|와|만|께|야|아|여|이여|라고|말이야|따위|같은|씨)';
+
+function countWord(text, w) {
+    if (!text) return 0;
+    const hangul = /[\uAC00-\uD7AF]/.test(w);
+    const ew = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = hangul ? new RegExp(`(?<![\\uAC00-\\uD7AFA-Za-z])${ew}${KO_TAIL}`, 'g') : new RegExp(ew, 'g');
+    let n = 0;
+    for (const m of text.matchAll(re)) {
+        // 君 after a name is "-kun", a name form, not "you".
+        if (w === '君' && /[\u3040-\u30FF\u4E00-\u9FFF]/.test(text[m.index - 1] || '')) continue;
+        n++;
+    }
+    return n;
+}
+
+function topWord(text, words, min = 2) {
+    let best = '';
+    let max = 0;
+    for (const w of words) {
+        const n = countWord(text, w);
+        if (n > max) { max = n; best = w; }
+    }
+    return max >= min ? best : '';
+}
+
+// Fills in what the model left out, from counting. "toUser": a one-on-one scene where the
+// character's "you" can only mean the user's character.
+function localAddress(memory, member, text, at, { toUser = false } = {}) {
+    if (!member || member.lockSpeech || !text) return { added: [], replaced: [] };
+    const v = {};
+    if (!member.self) v.self = topWord(text, SELF_WORDS);
+    if (toUser) {
+        const you = topWord(text, YOU_WORDS);
+        const name1 = ctx().name1;
+        if (you && !(member.calls || []).some(c => normName(c.to) === normName(name1))) v.calls = [{ to: name1, term: you }];
+    }
+    if (!v.self && !v.calls) return { added: [], replaced: [] };
+    return applyAddress(memory, member, v, text, at);
+}
+
 // "self 보쿠; 깡 → 깡 군 (when angry: 키사마); Me → 선배"
 function addressLine(member, { names = null } = {}) {
     const parts = [];
@@ -2189,9 +2313,10 @@ function addressNowText(memory) {
 }
 
 function applyVoices(memory, voices, batch, episodeId = '') {
-    if (!Array.isArray(voices)) return 0;
+    if (!Array.isArray(voices)) voices = [];
     const { name1 } = ctx();
     let changed = 0;
+    const seen = new Set();
     for (const v of voices) {
         if (!v || typeof v !== 'object') continue;
         const name = String(v.name || '').trim();
@@ -2205,7 +2330,7 @@ function applyVoices(memory, voices, batch, episodeId = '') {
         const member = castGet(memory, name);
         const ownText = linesBy(batch.lines, name).join('\n');
         if (hasAddress) {
-            const res = applyAddress(memory, member, v, ownText, batch.to);
+            const res = applyAddress(memory, member, v, speechOf(memory, batch.lines, name), batch.to);
             changed += res.added.length;
             // A changed form of address is a moment in the relationship: note it with the changes.
             for (const r of res.replaced) {
@@ -2214,6 +2339,7 @@ function applyVoices(memory, voices, batch, episodeId = '') {
             }
         }
         changed += addQuotes(member, quotes, ownText, batch.to);
+        seen.add(normName(member.name));
         if (speech && !member.lockSpeech && speech.length >= 6) {
             member.speech = speech.slice(0, 500);
             changed++;
@@ -2222,6 +2348,33 @@ function applyVoices(memory, voices, batch, episodeId = '') {
             member.growth.push({ text: growth.slice(0, 300), at: batch.to });
             if (member.growth.length > 8) member.growth.splice(0, member.growth.length - 8);
             changed++;
+        }
+    }
+    if (getSettings().addressEnabled) changed += localAddressPass(memory, batch, episodeId);
+    return changed;
+}
+
+// Everyone who spoke in this stretch gets the counting pass, also when the model said nothing
+// about them.
+function localAddressPass(memory, batch, episodeId = '') {
+    const { name1 } = ctx();
+    const ensemble = !!ensembleCardName(memory);
+    const speakers = [...new Set(batch.lines.map(lineSpeaker).filter(n => n && normName(n) !== normName(name1)))];
+    const people = ensemble
+        ? (memory.cast || []).filter(m => normName(m.name) !== normName(ctx().name2) && batch.lines.some(l => memberNames(m).some(n => n && lineBody(l).includes(n))))
+        : speakers.filter(n => normName(n) !== normName(ctx().name2) || !ctx().groupId).map(n => castFind(memory, n) || emptyCastMember(n));
+    // "You" means the user's character only when one character talks with the user.
+    const oneOnOne = !ensemble && !ctx().groupId && speakers.length === 1;
+    let changed = 0;
+    for (const member of people) {
+        const text = ensemble ? attributedSpeech(batch.lines, member.name, [name1, ...(memory.cast || []).flatMap(memberNames)]) : speechOf(memory, batch.lines, member.name);
+        const res = localAddress(memory, member, text, batch.to, { toUser: oneOnOne });
+        changed += res.added.length;
+        // A speaker without a card gets one only when something was found.
+        if (res.added.length && !memory.cast.includes(member)) memory.cast.push(member);
+        for (const r of res.replaced) {
+            memory.shifts = memory.shifts || [];
+            memory.shifts.push({ id: newId(), kind: 'change', who: member.name, toward: r.to, before: `"${r.before}"`, after: `"${r.after}"`, why: '호칭', start: batch.from, end: batch.to, episodeId });
         }
     }
     return changed;
@@ -5321,7 +5474,11 @@ ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
                 logActivity('compress', `${sp.name}의 말투를 모으지 못했어요: ${errorDetail(err)}`, 'warn');
                 continue;
             }
-            if (!parsed || typeof parsed !== 'object') continue;
+            if (!parsed || typeof parsed !== 'object') {
+                // The counting pass does not need the model's answer.
+                if (s_addr) addressDone += localAddress(memory, castGet(memory, sp.name), sp.items.map(it => it.text).join('\n'), sp.items[sp.items.length - 1]?.i ?? memory.cursor, { toUser: !ensembleCardName(memory) && !ctx().groupId }).added.length;
+                continue;
+            }
             const member = castGet(memory, sp.name);
             const speech = typeof parsed.speech === 'string' ? parsed.speech.trim() : '';
             if (speech.length >= 6 && !member.lockSpeech && (!member.speech || overwrite)) {
@@ -5329,7 +5486,12 @@ ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
                 speechDone++;
             }
             quotesDone += addQuotesFromSamples(member, parsed.quotes, sp.items);
-            if (s_addr) addressDone += applyAddress(memory, member, parsed, sp.items.map(it => it.text).join('\n'), sp.items[sp.items.length - 1]?.i ?? memory.cursor).added.length;
+            if (s_addr) {
+                const said = sp.items.map(it => it.text).join('\n');
+                const at = sp.items[sp.items.length - 1]?.i ?? memory.cursor;
+                addressDone += applyAddress(memory, member, parsed, said, at).added.length;
+                addressDone += localAddress(memory, member, said, at, { toUser: !ensembleCardName(memory) && !ctx().groupId }).added.length;
+            }
             names.push(sp.name);
         }
         if (!stillSameChat(chatId)) return;
@@ -6337,7 +6499,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     if (!all || auto) batches = batches.slice(0, 1);
     if (batches.length > 1) {
         const est = estimateCompress(batches);
-        const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && bgJob?.state !== 'running';
+        const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && getSettings().bgCompress && !bgQueuedFor();
         const ok = await lmConfirm(
             '전체 압축',
             `메시지 #${start}~#${end}를 ${batches.length}번에 나눠 요약합니다.\n\n예상: ${estimateText(est)}\n(글자 수로 어림한 값이라 실제와 조금 달라요. 1M 토큰당 요금을 곱하면 대략의 비용이에요.)\n\n진행할까요?${canBg ? '\n\n"백그라운드로"를 누르면 다른 채팅에서 대화하면서 요약할 수 있어요.' : ''}`,
@@ -7750,7 +7912,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.95';
+const EXT_VERSION = '1.9.97';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9677,7 +9839,6 @@ function settingsHtml() {
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
-            ${checkRow('quickButton', '입력칸 옆 코끼리 버튼', '채팅 입력칸 왼쪽에 작은 코끼리 버튼을 둬요. 누르면 압축·기억장·묻기·말로 고치기를 바로 열어요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -9687,6 +9848,8 @@ function settingsHtml() {
           ${group('자동 압축', '대화가 쌓이면 알아서 요약')}
           ${checkRow('autoCompress', '자동 압축', '꺼 두면(추천) 압축 버튼을 누를 때만 요약해요. 켜면 메시지가 아래 개수만큼 쌓일 때마다 저절로 요약해요')}
           ${numberRow('autoCompressAt', '자동 압축 시작 개수', 5, 100000, '요약 안 된 메시지가 이만큼 쌓이면 자동 압축해요')}
+          ${checkRow('quickButton', '입력칸 옆 🐘 버튼', '채팅 입력칸 왼쪽에 작은 코끼리 버튼을 둬요. 누르면 압축·기억장·묻기·말로 고치기를 바로 열어요. 거슬리면 끄세요')}
+          ${checkRow('bgCompress', '백그라운드 압축', '압축을 걸어 두고 다른 채팅에서 대화할 수 있게 해요. 끄면 입력칸 옆 🐘 메뉴, 마법봉 메뉴, 전체 압축 확인 창에서 "백그라운드로"가 사라져요')}
           ${numberRow('remindAt', '압축 알림 기준', 0, 100000, '자동 압축을 끈 경우, 미요약이 이만큼 쌓이면 알려줘요. 0이면 끔')}
           ${group('답변 점검', '새 답변이 기억과 맞는지 확인')}
           ${checkRow('checkContradictions', '모순 검사', '답변이 기억과 다르면 메시지 이름 옆에 ⚠ 표시를 해요')}
@@ -9864,7 +10027,7 @@ function settingsHtml() {
 // Kept short on purpose: people who find the settings a burden should see one screen of plain
 // choices. The rest is one click away and the search box finds everything.
 const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
-    'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords']);
+    'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress']);
 const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
@@ -10281,6 +10444,7 @@ function bindSettings(root) {
             if (key === 'perTaskModels') syncTaskModels(root);
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
+            if (key === 'bgCompress') { syncBgMenus(); closeQuickMenu(); }
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
@@ -10671,8 +10835,9 @@ function renderLive() {
     const rows = [];
 
     if (bgJob?.state === 'running' || bgJob?.state === 'stopping') {
-        const here = bgJob.chatId === ctx().getCurrentChatId();
-        rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝나면 그 채팅을 열 때 기억에 넣어요</span>`));
+        const here = bgJob.ref.chatId === ctx().getCurrentChatId();
+        const waiting = bgQueue.length ? ` · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}` : '';
+        rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${waiting}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝난 구간은 바로 그 채팅에 저장돼요</span>`));
     } else if (bgNotice && Date.now() - bgNotice.at < 6 * 3600 * 1000) {
         rows.push(liveRow(bgNotice.level === 'err' ? 'err' : bgNotice.level === 'warn' ? 'warn' : 'on', '백그라운드 압축', `${esc(bgNotice.label)} · ${esc(bgNotice.text)}`, bgNotice.at));
     }
@@ -15184,11 +15349,15 @@ function downloadStoryBible(memory = getMemory(false)) {
 }
 
 // ---------------------------------------------------------------- compress in the background
-// "다른 채팅 하면서 이 채팅 요약": the job works on a copy of the chat taken when it starts,
-// inside a hidden frame that runs a second copy of this script against that copy. Nothing in
-// SillyTavern knows about it, so the user can open any other chat. The finished memory is
-// kept on this device and put into the chat the next time it is open (right away if it still
-// is). The chat itself is only written while it is open, the same way a normal compress does.
+// "다른 채팅 하면서 이 채팅 요약": each job works on a copy of a chat inside a hidden frame that
+// runs a second copy of this script against that copy, so the user can keep chatting anywhere.
+// - Several chats can wait in line; they run one after another.
+// - Every finished stretch is written straight into that chat's file on the server (when the
+//   chat is not open here), so it is there on every device, and closing the tab loses only the
+//   stretch in progress.
+// - The line is kept on this device: after a reload it offers to carry on.
+// A chat that is open in this tab is never written from underneath; its result goes in when
+// the job ends (or the next time it is opened).
 const SELF_URL = (() => {
     try {
         const m = String(new Error().stack || '').match(/(https?:\/\/[^\s()]+\/index\.js)/);
@@ -15199,26 +15368,34 @@ const SELF_URL = (() => {
     } catch { return ''; }
 })();
 
-let bgJob = null;      // the running job: { chatId, label, frame, win, total, baseCursor, state, timer, lastSaved }
+const BG_QUEUE_KEY = 'lm_bg_queue';
+let bgJob = null;      // the running job
+let bgQueue = [];      // chats waiting: [{ ref, label, settings, at }]
 let bgNotice = null;   // the last finished job, for the status row
+let bgPumping = false;
+let bgResumeAsked = false;
 
 function bgKey(chatId) {
     return `lm_bg_${hashString(String(chatId))}`;
 }
 
 function bgRunningFor(chatId = ctx().getCurrentChatId?.()) {
-    return !!bgJob && bgJob.state === 'running' && bgJob.chatId === chatId;
+    return !!bgJob && (bgJob.state === 'running' || bgJob.state === 'stopping') && bgJob.ref.chatId === chatId;
+}
+
+function bgQueuedFor(chatId = ctx().getCurrentChatId?.()) {
+    return bgQueue.some(q => q.ref.chatId === chatId);
 }
 
 // What a compress or an edit in the memory book changes. (Character notes are left out: opening
 // a chat can fill them in from the card, which is not a change the user made.)
 function memoryFingerprint(memory) {
-    if (!memory) return '';
+    const m = { ...emptyMemory(), ...(memory || {}) };
     return String(hashString(JSON.stringify([
-        memory.cursor,
-        memory.saga?.text || '',
-        (memory.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
-        (memory.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
+        m.cursor ?? -1,
+        m.saga?.text || '',
+        (m.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
+        (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
     ])));
 }
 
@@ -15234,60 +15411,200 @@ function detachedStatus() {
     return { busy, progress: activity.progress || '', cursor: memory?.cursor ?? -1 };
 }
 
-function bgSnapshot(job) {
-    const memory = job.win.getMemory(false);
-    if (!memory) return null;
-    const { history, ...data } = memory;
-    return {
-        chatId: job.chatId,
-        label: job.label,
-        at: Date.now(),
-        baseLen: job.baseLen,
-        baseCursor: job.baseCursor,
-        baseFp: job.baseFp,
-        hashes: job.hashes.slice(0, memory.cursor + 1),
-        memory: JSON.parse(JSON.stringify(data)),
+// "Seraphina (11월 29일 11:05)": two chats with the same character must be told apart.
+function chatLabel(name, chatId) {
+    const id = String(chatId || '');
+    const m = id.match(/(\d{4})-(\d{2})-(\d{2})\s*@(\d{2})h(\d{2})m/);
+    const when = m ? `${Number(m[2])}월 ${Number(m[3])}일 ${m[4]}:${m[5]}` : (id && id !== name ? id.slice(0, 30) : '');
+    return when ? `${name} (${when})` : name;
+}
+
+// Which file a chat lives in, so it can be read and written without opening it.
+function currentChatRef() {
+    const c = ctx();
+    const chatId = c.getCurrentChatId?.();
+    if (!chatId) return null;
+    if (c.groupId) {
+        const g = (c.groups || []).find(x => x.id === c.groupId);
+        return { chatId, groupId: c.groupId, label: chatLabel(g?.name || '그룹', chatId) };
+    }
+    const ch = c.characters?.[c.characterId];
+    if (!ch?.avatar) return null;
+    return { chatId, characterId: c.characterId, avatar: ch.avatar, chName: ch.name, label: chatLabel(ch.name || c.name2 || '채팅', chatId) };
+}
+
+async function readChatFile(ref) {
+    const headers = ctx().getRequestHeaders();
+    const res = ref.groupId
+        ? await fetch('/api/chats/group/get', { method: 'POST', headers, body: JSON.stringify({ id: ref.chatId }) })
+        : await fetch('/api/chats/get', { method: 'POST', headers, body: JSON.stringify({ ch_name: ref.chName, file_name: ref.chatId, avatar_url: ref.avatar }) });
+    if (!res.ok) throw new Error(`채팅 파일을 읽지 못했어요 (${res.status})`);
+    const data = await res.json();
+    if (!Array.isArray(data) || !data.length) throw new Error('채팅 파일이 비어 있어요');
+    // The first line is the header that carries chat_metadata.
+    const hasHeader = !!data[0] && typeof data[0] === 'object' && 'chat_metadata' in data[0] && !('mes' in data[0]);
+    const header = hasHeader ? data[0] : { chat_metadata: {}, user_name: 'unused', character_name: 'unused' };
+    const messages = hasHeader ? data.slice(1) : data;
+    header.chat_metadata = header.chat_metadata || {};
+    return { header, messages };
+}
+
+async function writeChatFile(ref, header, messages) {
+    const headers = ctx().getRequestHeaders();
+    const chat = [header, ...messages];
+    const res = ref.groupId
+        ? await fetch('/api/chats/group/save', { method: 'POST', headers, body: JSON.stringify({ id: ref.chatId, chat }) })
+        : await fetch('/api/chats/save', { method: 'POST', headers, body: JSON.stringify({ ch_name: ref.chName, file_name: ref.chatId, chat, avatar_url: ref.avatar }) });
+    if (!res.ok) {
+        let why = '';
+        try { why = (await res.json())?.error || ''; } catch { /* plain status */ }
+        throw new Error(why === 'integrity' ? '다른 곳에서 그 채팅 파일이 바뀌어서 쓰지 않았어요' : `채팅 파일을 저장하지 못했어요 (${res.status})`);
+    }
+}
+
+// Tags and hidden flags on a message list for a memory, the way a compress leaves them.
+function retagMessages(messages, oldMemory, newMemory) {
+    const last = messages.length - 1;
+    for (const msg of messages) if (msg?.extra) delete msg.extra.lm_owner;
+    const tag = (from, to, owner) => {
+        for (let i = Math.max(0, from); i <= Math.min(to, last); i++) {
+            const msg = messages[i];
+            if (!msg) continue;
+            msg.extra = msg.extra || {};
+            msg.extra.lm_owner = owner;
+            msg.extra.lm_sig = hashString(String(msg.mes ?? ''));
+        }
     };
+    if (newMemory.saga?.text && newMemory.saga.coversTo >= 0) tag(0, newMemory.saga.coversTo, SAGA_OWNER);
+    for (const n of newMemory.timeline || []) if (n.from >= 0) tag(n.from, n.to, n.id);
+    const before = new Set(rangesToList(oldMemory?.hiddenRanges || []));
+    const after = new Set(rangesToList(newMemory.hiddenRanges || []));
+    messages.forEach((msg, i) => {
+        if (!msg) return;
+        if (after.has(i)) {
+            msg.is_system = true;
+            msg.extra = msg.extra || {};
+            msg.extra.lm_hidden = true;
+        } else if (before.has(i)) {
+            msg.is_system = false;
+            if (msg.extra) delete msg.extra.lm_hidden;
+        }
+    });
+}
+
+// Puts a result into a chat that is not open here. Returns 'ok', 'open', 'behind', 'changed',
+// 'edited' (the memory there was changed by hand meanwhile: asked about when it is opened).
+async function writeResultToChat(result) {
+    const ref = result.ref;
+    if (!ref || ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    const { header, messages } = await readChatFile(ref);
+    const oldMem = header.chat_metadata[META_KEY] || null;
+    const cursor = result.memory.cursor;
+    if ((oldMem?.cursor ?? -1) >= cursor) return 'behind';
+    const same = messages.length > cursor && result.hashes.every((h, i) => hashString(String(messages[i]?.mes ?? '')) === h);
+    if (!same) return 'changed';
+    const fp = memoryFingerprint(oldMem);
+    if (fp !== result.baseFp && fp !== result.lastFp) return 'edited';
+    const history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
+    if (oldMem && getSettings().maxUndo > 0) {
+        history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
+        while (history.length > getSettings().maxUndo) history.shift();
+    }
+    const newMem = { ...structuredClone(result.memory), history };
+    retagMessages(messages, oldMem, newMem);
+    header.chat_metadata[META_KEY] = newMem;
+    // The chat may have been opened while the file was being read.
+    if (ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    await writeChatFile(ref, header, messages);
+    return 'ok';
 }
 
 async function bgSave(result) {
     try { await store()?.setItem(bgKey(result.chatId), result); } catch (err) { console.warn(LOG_PREFIX, 'background result not stored', err); }
 }
 
-async function startBackgroundCompress({ asked = false } = {}) {
-    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    if (busy) return toastr.warning('이미 작업 중입니다.');
-    if (bgJob?.state === 'running') return toastr.info(`지금 "${bgJob.label}" 채팅을 백그라운드에서 압축하고 있어요. 끝난 뒤에 다시 눌러 주세요.`, APP_NAME, { timeOut: 8000 });
-    if (!SELF_URL) return toastr.warning('이 브라우저에서는 백그라운드 압축을 시작할 수 없어요. 보통 압축을 써 주세요.');
-    const { start, end, count } = unsummarizedRange();
-    const batches = count > 0 ? planBatches(start, end) : [];
-    if (!batches.length) return toastr.info(`압축할 메시지가 없습니다. (최근 ${getSettings().keepRecent}개는 원본 유지)`);
-    const c = SillyTavern.getContext();
-    const label = c.groupId ? (c.groups?.find(g => g.id === c.groupId)?.name || '그룹') : (c.name2 || '채팅');
-    const est = estimateCompress(batches);
-    const ok = asked || await lmConfirm('백그라운드로 압축',
-        `<p><b>${esc(label)}</b> 채팅의 #${start}~#${end}를 ${batches.length}구간으로 요약해요. 예상: ${estimateText(est)}</p>
-<p>시작한 뒤에는 다른 채팅으로 가서 대화해도 계속돼요. 끝나면 알려 드리고, 이 채팅을 열었을 때 기억에 넣어요.</p>
-<p class="lm-hint">실리태번 탭은 열어 두세요. 탭을 닫으면 그때까지 끝난 구간만 남아요. 요약이 도는 동안 이 채팅의 기억은 고치지 않는 게 좋아요.</p>`,
-        { okButton: '백그라운드로 시작', cancelButton: '그만두기' });
-    if (!ok) return;
+async function bgSaveQueue() {
+    try {
+        const list = [...(bgJob && bgJob.state !== 'done' ? [{ ref: bgJob.ref, label: bgJob.label, settings: bgJob.settings, at: bgJob.startedAt }] : []), ...bgQueue];
+        if (list.length) await store()?.setItem(BG_QUEUE_KEY, list);
+        else await store()?.removeItem(BG_QUEUE_KEY);
+    } catch (err) { console.warn(LOG_PREFIX, 'background queue not stored', err); }
+}
 
-    const chatId = c.getCurrentChatId();
-    const chat = structuredClone(c.chat.map(m => ({ ...m, swipes: undefined, swipe_info: undefined })));
-    const meta = structuredClone(c.chatMetadata || {});
-    const settings = structuredClone(getSettings());
+function bgSnapshot(job) {
+    const memory = job.win.getMemory(false);
+    if (!memory) return null;
+    const { history, ...data } = memory;
+    return {
+        chatId: job.ref.chatId,
+        ref: job.ref,
+        label: job.label,
+        at: Date.now(),
+        baseCursor: job.baseCursor,
+        baseFp: job.baseFp,
+        lastFp: job.lastFp,
+        hashes: job.hashes.slice(0, memory.cursor + 1),
+        memory: JSON.parse(JSON.stringify(data)),
+    };
+}
+
+// Keeps what is done: in the chat's own file when it is not open here, and on this device.
+async function bgKeep(job, { partial }) {
+    const result = bgSnapshot(job);
+    if (!result || result.memory.cursor <= job.baseCursor) return null;
+    result.partial = partial;
+    await bgSave(result);
+    try {
+        const outcome = await writeResultToChat(result);
+        if (outcome === 'ok') {
+            job.written = result.memory.cursor;
+            job.lastFp = memoryFingerprint(result.memory);
+            result.lastFp = job.lastFp;
+            await bgSave(result);
+        }
+        return outcome;
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'background result not written to the chat file', err);
+        return 'later';
+    }
+}
+
+// Starts a job for a chat. The chat that is open is copied from memory (it may have changes
+// that are not saved yet); any other chat is read from its file.
+async function runBackgroundJob(entry) {
+    const ref = entry.ref;
+    const isOpen = ctx().getCurrentChatId?.() === ref.chatId;
+    let chat;
+    let meta;
+    if (isOpen) {
+        await persistChat();
+        const c = ctx();
+        chat = structuredClone(c.chat.map(m => ({ ...m, swipes: undefined, swipe_info: undefined })));
+        meta = structuredClone(c.chatMetadata || {});
+    } else {
+        const file = await readChatFile(ref);
+        chat = file.messages.map(m => ({ ...m, swipes: undefined, swipe_info: undefined }));
+        meta = file.header.chat_metadata;
+    }
+    const baseMemory = { ...emptyMemory(), ...(meta[META_KEY] || {}) };
+    const settings = { ...structuredClone(entry.settings || getSettings()) };
     Object.assign(settings, { previewBeforeSave: false, vectorEnabled: false, webFont: false, quickButton: false, checkContradictions: false, liveStateUpdate: false, autoBackupEvery: 0, autoCompress: false });
-    const name1 = c.name1;
-    const name2 = c.name2;
+    const real = SillyTavern.getContext();
+    const name1 = real.name1;
+    const name2 = ref.groupId ? real.name2 : (real.characters?.[ref.characterId]?.name || real.name2);
+    const keepRecent = Number(settings.keepRecent) || 0;
+    const end = chat.length - 1 - keepRecent;
+    if (end <= (baseMemory.cursor ?? -1)) return { nothing: true };
+
     const fixed = {
         chat,
         chatMetadata: meta,
         name1,
         name2,
-        characterId: c.characterId,
-        groupId: c.groupId,
+        characterId: ref.characterId,
+        groupId: ref.groupId,
         extensionSettings: new Proxy({}, { get: (_t, k) => (k === MODULE ? settings : SillyTavern.getContext().extensionSettings[k]), has: (_t, k) => k === MODULE || k in SillyTavern.getContext().extensionSettings }),
-        getCurrentChatId: () => chatId,
+        getCurrentChatId: () => ref.chatId,
         saveSettingsDebounced() {},
         saveMetadataDebounced() {},
         async saveMetadata() {},
@@ -15305,6 +15622,7 @@ async function startBackgroundCompress({ asked = false } = {}) {
 
     const frame = document.createElement('iframe');
     frame.setAttribute('aria-hidden', 'true');
+    frame.dataset.lmBg = '1';
     frame.tabIndex = -1;
     frame.style.cssText = 'position:fixed;width:0;height:0;border:0;visibility:hidden;';
     document.body.appendChild(frame);
@@ -15326,35 +15644,33 @@ async function startBackgroundCompress({ asked = false } = {}) {
         if (typeof win.runCompress !== 'function' || typeof win.getMemory !== 'function') throw new Error('백그라운드 작업을 준비하지 못했어요');
     } catch (err) {
         frame.remove();
-        return reportError('백그라운드 압축을 시작하지 못했어요', err);
+        throw err;
     }
 
-    const baseMemory = getMemory(true);
     const job = bgJob = {
-        chatId, label, frame, win, errors,
-        total: batches.length,
-        baseLen: chat.length,
-        baseCursor: baseMemory.cursor,
+        ref, label: entry.label, settings: entry.settings, frame, win, errors,
+        baseCursor: baseMemory.cursor ?? -1,
         baseFp: memoryFingerprint(baseMemory),
+        lastFp: null,
         hashes: messageHashes(chat, end),
         target: end,
         state: 'running',
         startedAt: Date.now(),
-        lastSaved: baseMemory.cursor,
+        lastSaved: baseMemory.cursor ?? -1,
+        written: -1,
         progress: '',
     };
-    bgNotice = null;
-    logActivity('compress', `백그라운드 압축 시작 · ${label} · #${start}~#${end} (${batches.length}구간)`);
-    toastr.info('백그라운드에서 압축을 시작했어요. 다른 채팅으로 가도 계속돼요.', APP_NAME);
-    // Keep what is done so far, so closing the tab loses only the stretch in progress.
+    await bgSaveQueue();
+    logActivity('compress', `백그라운드 압축 시작 · ${entry.label} · #${job.baseCursor + 1}~#${end}`);
     job.timer = setInterval(() => {
+        if (job.saving) return;
         try {
             const st = win.detachedStatus();
             job.progress = st.progress;
             if (st.cursor > job.lastSaved) {
                 job.lastSaved = st.cursor;
-                const snap = bgSnapshot(job);
-                if (snap) bgSave({ ...snap, partial: true });
+                job.saving = true;
+                bgKeep(job, { partial: true }).finally(() => { job.saving = false; });
             }
         } catch { /* frame is going away */ }
         renderLive();
@@ -15362,51 +15678,167 @@ async function startBackgroundCompress({ asked = false } = {}) {
     renderLive();
     updateStatus();
 
-    win.runCompress({ all: true, skipGaps: true }).catch(err => errors.push(errorDetail(err))).then(async () => {
-        clearInterval(job.timer);
-        let result = null;
-        try { result = bgSnapshot(job); } catch (err) { errors.push(errorDetail(err)); }
-        try { frame.remove(); } catch { /* gone */ }
-        const stopped = job.state === 'stopping';
-        const advanced = !!result && result.memory.cursor > job.baseCursor;
-        job.state = 'done';
-        bgJob = null;
-        const reached = result?.memory.cursor ?? job.baseCursor;
-        const whole = reached >= job.target;
-        if (!advanced) {
-            bgNotice = { label, text: stopped ? '중지했어요. 끝난 구간이 없어요' : `끝내지 못했어요${errors.length ? ` · ${errors[errors.length - 1].replace(/<[^>]+>/g, ' ').slice(0, 120)}` : ''}`, level: 'err', at: Date.now() };
-            try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
-            logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
-            if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
-            renderLive();
-            return;
-        }
-        await bgSave(result);
-        const tail = whole ? '' : stopped ? ' (중지해서 여기까지만)' : ` (#${reached}까지만 끝났어요${errors.length ? `: ${errors[errors.length - 1].replace(/<[^>]+>/g, ' ').slice(0, 100)}` : ''})`;
-        if (ctx().getCurrentChatId?.() === chatId) {
-            // Another job may be running in this chat right now; try again a few times.
-            let applied = await applyBackgroundResult({ quiet: false });
-            for (let k = 0; k < 6 && !applied && ctx().getCurrentChatId?.() === chatId && busy; k++) {
-                await sleep(5000);
-                applied = await applyBackgroundResult({ quiet: false });
+    await win.runCompress({ all: true, skipGaps: true }).catch(err => errors.push(errorDetail(err)));
+    clearInterval(job.timer);
+    while (job.saving) await sleep(200);
+    const stopped = job.state === 'stopping';
+    let result = null;
+    let outcome = null;
+    try {
+        result = bgSnapshot(job);
+        if (result && result.memory.cursor > job.baseCursor) outcome = await bgKeep(job, { partial: !(result.memory.cursor >= job.target) });
+    } catch (err) { errors.push(errorDetail(err)); }
+    try { frame.remove(); } catch { /* gone */ }
+    job.state = 'done';
+    return { job, result, outcome, stopped, errors };
+}
+
+async function startBackgroundCompress({ asked = false } = {}) {
+    if (!getSettings().bgCompress) return toastr.info('백그라운드 압축이 꺼져 있어요. 설정 → 자동에서 켤 수 있어요.', APP_NAME);
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    if (busy) return toastr.warning('이미 작업 중입니다.');
+    if (!SELF_URL) return toastr.warning('이 브라우저에서는 백그라운드 압축을 시작할 수 없어요. 보통 압축을 써 주세요.');
+    const ref = currentChatRef();
+    if (!ref) return toastr.warning('이 채팅은 백그라운드로 압축할 수 없어요. 보통 압축을 써 주세요.');
+    if (bgRunningFor(ref.chatId) || bgQueuedFor(ref.chatId)) return toastr.info('이 채팅은 이미 백그라운드 압축 중이거나 줄에 있어요.', APP_NAME);
+    const { start, end, count } = unsummarizedRange();
+    const batches = count > 0 ? planBatches(start, end) : [];
+    if (!batches.length) return toastr.info(`압축할 메시지가 없습니다. (최근 ${getSettings().keepRecent}개는 원본 유지)`);
+    const running = bgJob && bgJob.state !== 'done';
+    if (!asked) {
+        const est = estimateCompress(batches);
+        const ok = await lmConfirm(running ? '백그라운드 압축 줄에 넣기' : '백그라운드로 압축',
+            `<p><b>${esc(ref.label)}</b> 채팅의 #${start}~#${end}를 ${batches.length}구간으로 요약해요. 예상: ${estimateText(est)}</p>
+${running ? `<p>지금 <b>${esc(bgJob.label)}</b> 채팅을 압축하고 있어요. 끝나면 이어서 해요.${bgQueue.length ? ` (앞에 ${bgQueue.length}개 더 있어요)` : ''}</p>` : ''}
+<p>시작한 뒤에는 다른 채팅으로 가서 대화해도 계속돼요. 끝난 구간은 바로 그 채팅에 저장돼서, 다른 기기에서 열어도 들어가 있어요.</p>
+<p class="lm-hint">실리태번 탭은 열어 두세요. 탭을 닫거나 새로고침하면 하던 구간만 멈추고, 다시 열면 이어서 할지 물어봐요.</p>`,
+            { okButton: running ? '줄에 넣기' : '백그라운드로 시작', cancelButton: '그만두기' });
+        if (!ok) return;
+    }
+    await persistChat();
+    bgQueue.push({ ref, label: ref.label, settings: structuredClone(getSettings()), at: Date.now() });
+    await bgSaveQueue();
+    toastr.info(running ? `줄에 넣었어요. 앞의 ${bgQueue.length}개가 끝나면 시작해요.` : '백그라운드에서 압축을 시작했어요. 다른 채팅으로 가도 계속돼요.', APP_NAME);
+    renderLive();
+    bgPump();
+}
+
+// Runs the line, one chat after another.
+async function bgPump() {
+    if (bgPumping) return;
+    bgPumping = true;
+    try {
+        while (bgQueue.length) {
+            const entry = bgQueue.shift();
+            let out;
+            try {
+                out = await runBackgroundJob(entry);
+            } catch (err) {
+                bgJob = null;
+                bgNotice = { label: entry.label, text: `시작하지 못했어요 · ${errorDetail(err).slice(0, 120)}`, level: 'err', at: Date.now() };
+                logActivity('compress', `백그라운드 압축 · ${entry.label} · ${bgNotice.text}`, 'warn');
+                await bgSaveQueue();
+                renderLive();
+                continue;
             }
-            if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
-        } else {
-            bgNotice = { label, text: `요약이 끝났어요${tail}. 그 채팅을 열면 기억에 넣어요`, level: whole ? 'ok' : 'warn', at: Date.now(), chatId };
-            toastr.success(`${esc(label)} 채팅 요약이 끝났어요${esc(tail)}. 그 채팅을 열면 기억에 넣어요.`, APP_NAME, { timeOut: 12000 });
-            logActivity('compress', `백그라운드 압축 끝 · ${label}${tail}`);
+            if (out?.nothing) {
+                bgJob = null;
+                await bgSaveQueue();
+                continue;
+            }
+            await bgFinish(out);
+            bgJob = null;
+            await bgSaveQueue();
+            renderLive();
+            updateStatus();
         }
-        renderLive();
-        updateStatus();
-    });
+    } finally {
+        bgPumping = false;
+    }
+}
+
+async function bgFinish({ job, result, outcome, stopped, errors }) {
+    const label = job.label;
+    const chatId = job.ref.chatId;
+    const advanced = !!result && result.memory.cursor > job.baseCursor;
+    const lastErr = errors.length ? errors[errors.length - 1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120) : '';
+    if (!advanced) {
+        bgNotice = { label, text: stopped ? '중지했어요. 끝난 구간이 없어요' : `끝내지 못했어요${lastErr ? ` · ${lastErr}` : ''}`, level: stopped ? 'warn' : 'err', at: Date.now() };
+        try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
+        logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
+        if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
+        return;
+    }
+    const reached = result.memory.cursor;
+    const tail = reached >= job.target ? '' : stopped ? ' (중지해서 여기까지만)' : ` (#${reached}까지만 끝났어요${lastErr ? `: ${lastErr}` : ''})`;
+    if (ctx().getCurrentChatId?.() === chatId) {
+        // Another job may be running in this chat right now; try again a few times.
+        let applied = await applyBackgroundResult({ quiet: false });
+        for (let k = 0; k < 6 && !applied && ctx().getCurrentChatId?.() === chatId && busy; k++) {
+            await sleep(5000);
+            applied = await applyBackgroundResult({ quiet: false });
+        }
+        if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
+        else bgNotice = { label, text: `요약이 끝나서 기억에 넣었어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
+        return;
+    }
+    if (outcome === 'ok') {
+        try { await store()?.removeItem(bgKey(chatId)); } catch { /* fine */ }
+        bgNotice = { label, text: `요약이 끝나서 그 채팅에 저장했어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
+        toastr.success(`${esc(label)} 채팅 요약이 끝나서 그 채팅에 저장했어요${esc(tail)}.`, APP_NAME, { timeOut: 10000 });
+    } else if (outcome === 'changed') {
+        try { await store()?.removeItem(bgKey(chatId)); } catch { /* fine */ }
+        bgNotice = { label, text: '요약하는 동안 그 채팅의 메시지가 바뀌어서 저장하지 않았어요. 다시 압축해 주세요', level: 'warn', at: Date.now() };
+        toastr.warning(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 12000 });
+    } else {
+        bgNotice = { label, text: `요약이 끝났어요${tail}. 그 채팅을 열면 기억에 넣어요`, level: tail ? 'warn' : 'ok', at: Date.now(), chatId };
+        toastr.success(`${esc(label)} 채팅 요약이 끝났어요${esc(tail)}. 그 채팅을 열면 기억에 넣어요.`, APP_NAME, { timeOut: 12000 });
+    }
+    logActivity('compress', `백그라운드 압축 끝 · ${label} · ${bgNotice.text}`);
 }
 
 function stopBackgroundCompress() {
-    if (!bgJob || bgJob.state !== 'running') return;
+    if (bgQueue.length) {
+        const n = bgQueue.length;
+        bgQueue = [];
+        bgSaveQueue();
+        toastr.info(`줄에 있던 ${n}개도 뺐어요.`, APP_NAME);
+    }
+    if (!bgJob || bgJob.state !== 'running') { renderLive(); return; }
     bgJob.state = 'stopping';
     try { bgJob.win.runStop({ quiet: true }); } catch { /* frame gone */ }
     toastr.info('백그라운드 압축을 멈추는 중이에요. 끝난 구간은 남아요.', APP_NAME);
     renderLive();
+}
+
+// After a reload: a line that was interrupted is offered again.
+async function resumeBackgroundQueue() {
+    if (globalThis.__LM_DETACHED__ || bgJob || bgQueue.length) return;
+    let list = null;
+    try { list = await store()?.getItem(BG_QUEUE_KEY); } catch { return; }
+    if (!Array.isArray(list) || !list.length) return;
+    // Results finished before the tab closed go in first.
+    for (const e of list) {
+        try {
+            const r = await store()?.getItem(bgKey(e.ref.chatId));
+            if (r?.ref && ctx().getCurrentChatId?.() !== e.ref.chatId) {
+                const outcome = await writeResultToChat(r).catch(() => 'later');
+                if (outcome === 'ok' || outcome === 'behind' || outcome === 'changed') await store()?.removeItem(bgKey(e.ref.chatId));
+            }
+        } catch { /* try again later */ }
+    }
+    const names = list.map(e => e.label).join(', ');
+    const ok = await lmConfirm('멈춘 백그라운드 압축',
+        `<p>탭을 닫거나 새로고침해서 멈춘 백그라운드 압축이 있어요: <b>${esc(names)}</b></p><p>끝난 구간은 이미 저장돼 있어요. 남은 부분을 이어서 할까요?</p>`,
+        { okButton: '이어서 하기', cancelButton: '그만두기' });
+    if (!ok) {
+        try { await store()?.removeItem(BG_QUEUE_KEY); } catch { /* fine */ }
+        return;
+    }
+    bgQueue = list;
+    await bgSaveQueue();
+    renderLive();
+    bgPump();
 }
 
 // Puts a finished background result into the open chat, if there is one for it and the chat
@@ -15415,7 +15847,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     const lf = store();
     if (!lf || !hasChat() || globalThis.__LM_DETACHED__) return false;
     const chatId = ctx().getCurrentChatId();
-    if (bgRunningFor(chatId) || bgJob?.state === 'stopping') return false;
+    if (bgRunningFor(chatId)) return false;
     let result = null;
     try { result = await lf.getItem(bgKey(chatId)); } catch { return false; }
     if (!result || result.chatId !== chatId || !result.memory) return false;
@@ -15433,20 +15865,21 @@ async function applyBackgroundResult({ quiet = true } = {}) {
         logActivity('compress', '백그라운드 압축 결과를 넣지 않았어요: 요약한 메시지가 그 뒤에 바뀌었어요', 'warn');
         return false;
     }
-    if (memoryFingerprint(memory) !== result.baseFp) {
+    const fp = memoryFingerprint(memory);
+    if (fp !== result.baseFp && fp !== result.lastFp) {
         const ok = await lmConfirm('백그라운드 압축 결과',
             `<p>백그라운드 압축이 도는 동안 이 채팅의 기억이 바뀌었어요. 결과를 넣으면 그 사이 바꾼 내용은 백그라운드 결과로 바뀌어요.</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
             { okButton: '결과 넣기', cancelButton: '버리기' });
         if (!ok) { await drop(); return false; }
         if (ctx().getCurrentChatId() !== chatId) return false;
     }
-    // Usage counted in this chat meanwhile is kept on top of what the job used.
-    await restoreMemory(result.memory, `백그라운드 압축 #${result.baseCursor + 1}-#${cursor}`);
+    const before = memory.cursor;
+    await restoreMemory(result.memory, `백그라운드 압축 #${before + 1}-#${cursor}`);
     await drop();
     if (bgNotice?.chatId === chatId) bgNotice = null;
     decorateAll();
-    logActivity('compress', `백그라운드 압축 결과를 기억에 넣었어요 · #${result.baseCursor + 1}~#${cursor}${result.partial ? ' (끝난 구간까지)' : ''}`);
-    toastr.success(`백그라운드에서 요약한 #${result.baseCursor + 1}~#${cursor}를 기억에 넣었어요.`, APP_NAME, { timeOut: quiet ? 6000 : 9000 });
+    logActivity('compress', `백그라운드 압축 결과를 기억에 넣었어요 · #${before + 1}~#${cursor}${result.partial ? ' (끝난 구간까지)' : ''}`);
+    toastr.success(`백그라운드에서 요약한 결과를 기억에 넣었어요 (#${cursor}까지).`, APP_NAME, { timeOut: quiet ? 6000 : 9000 });
     renderLive();
     return true;
 }
@@ -15457,14 +15890,15 @@ async function applyBackgroundResult({ quiet = true } = {}) {
 function quickMenuItems() {
     const memory = hasChat() ? getMemory(false) : null;
     const pending = memory ? unsummarizedRange().count : null;
+    const bgOn = getSettings().bgCompress || bgJob?.state === 'running';
     return [
         ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
-        ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgJob?.state === 'running' ? toastr.info(`"${bgJob.label}" 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
+        bgOn && ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}${bgQueue.length ? ` 외 ${bgQueue.length}` : ''}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgRunningFor() ? toastr.info(`이 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
         ['manager', 'book', '기억장', () => openManager()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
         ['memtest', 'target', '기억력 시험', () => openMemTest()],
-    ];
+    ].filter(Boolean);
 }
 
 function closeQuickMenu() {
@@ -15553,6 +15987,13 @@ function addWandMenu() {
     make('lm_wand_ask', 'fa-circle-question', '코끼리에게 묻기', () => openAsk());
     make('lm_wand_fix', 'fa-pen-to-square', '코끼리: 말로 기억 고치기', () => fixMemoryByWords());
     make('lm_wand_auto', 'fa-robot', '코끼리: 자동 압축 켜기/끄기', () => setAutoCompress(!getSettings().autoCompress));
+    syncBgMenus();
+}
+
+// The background compress entries follow its on/off setting.
+function syncBgMenus() {
+    const item = document.getElementById('lm_wand_bg');
+    if (item) item.style.display = getSettings().bgCompress ? '' : 'none';
 }
 
 // ---------------------------------------------------------------- chat events
@@ -15561,6 +16002,10 @@ function onChatChanged() {
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
     setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
+    if (!bgResumeAsked) {
+        bgResumeAsked = true;
+        setTimeout(() => { resumeBackgroundQueue().catch(err => console.warn(LOG_PREFIX, 'background resume', err)); }, 4000);
+    }
     // Work started for the previous chat must not keep running (or holding locks) in this one.
     turnController?.abort();
     pendingTurn = null;
