@@ -86,6 +86,7 @@ const { load } = require('./harness');
         { id: 'b', kind: 'emotion', who: '린', toward: '깡', before: '경계', after: '누그러짐', start: 10, end: 19 },
         { id: 'c', kind: 'emotion', who: '카이', toward: '미루', before: 'x', after: '질투', start: 10, end: 19 },
     ];
+    m.ledger.scene.at = 9999;
     const now = T.buildNowText(m);
     assert.ok(now.includes('린 → 깡: 누그러짐') && !now.includes('린 → 깡: 경계'), 'only the latest per pair');
     assert.ok(!now.includes('카이'), 'people not in the scene left out');

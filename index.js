@@ -2137,7 +2137,7 @@ function castText(memory, { quotes = true, stable = false } = {}) {
     }).join('\n\n');
 }
 
-function ledgerText(ledger, { includeClosed = false } = {}) {
+function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]' } = {}) {
     const lines = [];
     const sc = ledger.scene || {};
     const sceneBits = [
@@ -2146,7 +2146,7 @@ function ledgerText(ledger, { includeClosed = false } = {}) {
         sc.present && `Present: ${sc.present}`,
         sc.mood && `Mood: ${sc.mood}`,
     ].filter(Boolean);
-    if (sceneBits.length) lines.push(`[Current situation]\n${sceneBits.join(' | ')}`);
+    if (sceneBits.length && sceneLabel) lines.push(`${sceneLabel}\n${sceneBits.join(' | ')}`);
     const labels = {
         note: 'Must-remember notes (pinned by the user)',
         character: 'Characters',
@@ -2195,7 +2195,7 @@ function buildMemoryText(memory) {
     if (cast) sections.push(`[Characters: personality and voice]\n${cast}`);
     if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
     if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger);
+    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
@@ -2464,13 +2464,59 @@ function latestFeelings(memory, max = 4) {
 }
 
 // The volatile part, placed near the newest messages.
+// ---------------------------------------------------------------- how old the "now" is
+// The scene, feelings and open threads in the memory describe the story where the last summary
+// (or the last per-reply update) stopped. Everything after that is only in the chat. The reminder
+// used to call that older state "Now" right next to the newest messages, so after many
+// unsummarized turns with big changes the model went back to it: people who had left were
+// present again, and finished events happened a second time. Now the reminder says which
+// message it describes, and once the chat has moved well past it, leaves the scene out.
+const STALE_AFTER = 6;
+
+function stateAt(memory) {
+    return Math.max(memory.cursor ?? -1, memory.ledger?.scene?.at ?? -1);
+}
+
+function messagesSince(index) {
+    const chat = ctx().chat || [];
+    let n = 0;
+    for (let i = Math.max(0, index + 1); i < chat.length; i++) {
+        const m = chat[i];
+        if (!m || m.is_system || isQrMessage(m)) continue;
+        n++;
+    }
+    return n;
+}
+
+function staleness(memory) {
+    const at = stateAt(memory);
+    const newer = at >= 0 ? messagesSince(at) : 0;
+    return { at, newer, stale: newer >= STALE_AFTER };
+}
+
+function situationLabel(memory) {
+    const { at, newer, stale } = staleness(memory);
+    if (at < 0 || !newer) return '[Current situation]';
+    if (stale) return '';
+    return `[Situation at message #${at}; the ${newer} newer messages win where they differ]`;
+}
+
+function freshnessLine(memory) {
+    const { at, newer } = staleness(memory);
+    if (at < 0 || !newer) return '';
+    return `These notes describe the story up to message #${at}. The ${newer} messages after it are newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
+}
+
 function buildNowText(memory) {
     const s = getSettings();
     const sc = memory.ledger.scene || {};
     const lines = [];
+    const { at, stale } = staleness(memory);
+    const fresh = freshnessLine(memory);
+    if (fresh) lines.push(fresh);
     const status = s.statusInject ? latestStatus(memory, statusCutoff) : null;
     if (status) lines.push(`Latest status bar (message #${status.at}): ${statusOneLine(status)}. Carry the in-story time, date and place on from here; move them forward only as the story does.`);
-    const scene = [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && `Mood: ${sc.mood}`].filter(Boolean);
+    const scene = stale ? [] : [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && `Mood: ${sc.mood}`].filter(Boolean);
     if (scene.length) lines.push(scene.join(' | '));
     const diff = ledgerDiff(memory);
     if (diff.length) lines.push(`Changed since the memory record: ${diff.join('; ')}`);
@@ -2488,14 +2534,14 @@ function buildNowText(memory) {
             if (samples.length) lines.push(`Voice samples (match the voice, never repeat them): ${samples.join(' | ')}`);
         }
     }
-    const feelings = latestFeelings(memory);
-    if (feelings) lines.push(`Where feelings stand now (show them through behaviour; they keep changing only as the story does): ${feelings}`);
+    const feelings = stale ? '' : latestFeelings(memory);
+    if (feelings) lines.push(`Where feelings stand (show them through behaviour; they keep changing only as the story does): ${feelings}`);
     const threads = memory.ledger.entries.filter(e => e.cat === 'thread' && e.status !== 'closed').sort((a, b) => b.importance - a.importance).slice(0, 6).map(e => e.key);
-    if (threads.length) lines.push(`Open threads: ${threads.join('; ')}`);
+    if (threads.length) lines.push(`${stale ? `Open threads as of message #${at} (some may have been settled since; do not restart them)` : 'Open threads'}: ${threads.join('; ')}`);
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
     if (divergences.length) lines.push(`Story overrides canon on: ${divergences.join('; ')}`);
-    if (!lines.length) return '';
-    return `[Now: stay consistent with <story_memory>]\n${lines.join('\n')}`;
+    if (!lines.length || (lines.length === 1 && fresh)) return '';
+    return `[Continuity: stay consistent with <story_memory>]\n${lines.join('\n')}`;
 }
 
 // What goes into the prompt, in both layouts.
@@ -2516,19 +2562,21 @@ function buildAnchorText(memory) {
     if (!memory) return '';
     const sc = memory.ledger.scene || {};
     const bits = [];
+    const { at, newer, stale } = staleness(memory);
+    if (at >= 0 && newer) bits.push(`The memory covers up to message #${at}; the ${newer} newer messages win where they differ, and events they or the memory show as done are not repeated`);
     // A status bar in the chat is newer and more exact than the time and place in the fact sheet.
     const status = getSettings().statusInject ? latestStatus(memory, statusCutoff) : null;
-    const scene = (status ? [sc.present] : [sc.time, sc.place, sc.present]).filter(Boolean).join(' | ');
+    const scene = stale ? '' : (status ? [sc.present] : [sc.time, sc.place, sc.present]).filter(Boolean).join(' | ');
     if (status) bits.push(`Latest status bar (message #${status.at}): ${statusOneLine(status)}. Carry the in-story time, date and place on from here; move them forward only as the story does`);
-    if (scene) bits.push(`${status ? 'Present' : 'Now'}: ${scene}`);
+    if (scene) bits.push(`${status ? 'Present' : newer ? `Scene at #${at}` : 'Now'}: ${scene}`);
     const threads = memory.ledger.entries
         .filter(e => e.cat === 'thread' && e.status !== 'closed')
         .sort((a, b) => b.importance - a.importance)
         .slice(0, 6)
         .map(e => e.key);
-    if (threads.length) bits.push(`Open threads: ${threads.join('; ')}`);
-    const feelings = latestFeelings(memory);
-    if (feelings) bits.push(`Feelings now: ${feelings}`);
+    if (threads.length) bits.push(`${stale ? `Open threads as of #${at} (some may be settled since)` : 'Open threads'}: ${threads.join('; ')}`);
+    const feelings = stale ? '' : latestFeelings(memory);
+    if (feelings) bits.push(`Feelings${newer ? ` at #${at}` : ' now'}: ${feelings}`);
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
     if (divergences.length) bits.push(`Story overrides canon on: ${divergences.join('; ')}`);
     if (getSettings().voiceEnabled) {
@@ -5590,6 +5638,7 @@ function applyLedgerOps(memory, ops, atIndex) {
                 const v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
                 if (typeof v === 'string' && v.trim()) memory.ledger.scene[field] = v.trim();
             }
+            if (Number.isInteger(atIndex)) memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, atIndex);
             applied++;
             continue;
         }
@@ -7358,7 +7407,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.90';
+const EXT_VERSION = '1.9.91';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -10302,6 +10351,12 @@ function renderLive() {
     else {
         const au = activity.last.auto;
         rows.push(liveRow('on', '자동 압축', `미요약 ${pending.toLocaleString()} / ${s.autoCompressAt.toLocaleString()}${au ? ` · 최근 ${esc(au.text)}` : ''}`, au?.t, 'autoCompress'));
+    }
+
+    const liveMem = hasChat() ? getMemory(false) : null;
+    if (liveMem && s.anchorEnabled && liveMem.cursor >= 0) {
+        const st = staleness(liveMem);
+        if (st.stale) rows.push(liveRow('warn', '현재 상태', `#${st.at} 기준 · 이후 ${st.newer}개가 더 새것이라 리마인더에서 장면·감정은 빼고 보내요<span class="lm-live-sub">압축하거나 '현재 상태 실시간 갱신'을 켜면 다시 들어가요</span>`, null, 'liveStateUpdate'));
     }
 
     const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && '상태 갱신'].filter(Boolean);
