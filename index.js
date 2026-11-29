@@ -601,6 +601,9 @@ function tagMessages(indices, ownerId) {
         if (!msg) continue;
         msg.extra = msg.extra || {};
         msg.extra.lm_owner = ownerId;
+        // Where the message was when tagged. After a deletion, old -> new positions of these
+        // messages tell exactly how every stored message number has to move.
+        msg.extra.lm_at = i;
         // Fingerprint of the summarized text, so a change made by another extension (which may
         // only announce MESSAGE_UPDATED, not MESSAGE_EDITED) can still be told apart from a redraw.
         msg.extra.lm_sig = hashString(String(msg.mes ?? ''));
@@ -651,6 +654,125 @@ function retagFromRanges(memory) {
     memory.tagVersion = 1;
 }
 
+// ---------------------------------------------------------------- moving message numbers
+// Events, archived scenes, changes and hooks keep their own message numbers, which may be a
+// small part of the memory node that now owns them (an event from one episode inside a merged
+// chapter). After a deletion they must move with their own messages, not be stretched to the
+// owner's range. Every summarized message remembers where it was (extra.lm_at); comparing
+// that with where it is now gives the move for any number.
+function positionMap(chat) {
+    const olds = [];
+    const now = new Map();
+    chat.forEach((m, i) => {
+        const at = m?.extra?.lm_at;
+        if (Number.isInteger(at) && !now.has(at)) { now.set(at, i); olds.push(at); }
+    });
+    olds.sort((a, b) => a - b);
+    // Last known position at or below x / at or above x, by binary search.
+    const below = (x) => { let lo = 0, hi = olds.length - 1, r = -1; while (lo <= hi) { const mid = (lo + hi) >> 1; if (olds[mid] <= x) { r = mid; lo = mid + 1; } else hi = mid - 1; } return r; };
+    return {
+        size: olds.length,
+        // A range [from, to]: its first and last surviving message. null when none survived.
+        range(from, to) {
+            let a = below(from - 1) + 1;
+            const b = below(to);
+            if (a > b || a >= olds.length || olds[a] > to) return null;
+            return [now.get(olds[a]), now.get(olds[b])];
+        },
+        // One number (also one outside the summarized part): moved like its nearest known
+        // neighbour below, or kept when nothing below it moved.
+        point(x) {
+            const k = below(x);
+            if (k < 0) return x;
+            if (olds[k] === x) return now.get(x);
+            return x - (olds[k] - now.get(olds[k]));
+        },
+    };
+}
+
+function stampPositions(chat) {
+    let changed = false;
+    chat.forEach((m, i) => {
+        if (m?.extra?.lm_owner && m.extra.lm_at !== i) { m.extra.lm_at = i; changed = true; }
+    });
+    return changed;
+}
+
+// Moves every stored message number after a deletion. `before` is each node's range before the
+// deletion, used only for messages tagged by older versions that have no stored position.
+function remapStoredNumbers(memory, map, before, byId) {
+    const viaNode = (from, to, ownerId) => {
+        const old = before.get(ownerId);
+        const node = byId.get(ownerId);
+        if (!old || !node || node.from < 0) return null;
+        const d = node.from - old.from;
+        const clamp = (x) => Math.max(node.from, Math.min(node.to, x));
+        return [clamp(from + d), clamp(to + d)];
+    };
+    const move = (from, to, ownerId) => {
+        if (!(from >= 0) || !(to >= 0)) return null;
+        if (map.size) {
+            const r = map.range(from, to);
+            if (r) return r;
+            // All of its own messages are gone: keep it beside where they were.
+            const p = map.point(from);
+            return [p, Math.max(p, map.point(to))];
+        }
+        return viaNode(from, to, ownerId);
+    };
+    for (const e of memory.events || []) {
+        const r = move(e.from, e.to, e.episodeId);
+        if (r) [e.from, e.to] = r;
+    }
+    for (const a of memory.archive || []) {
+        const r = move(a.from, a.to, a.ownerId);
+        if (r) [a.from, a.to] = r;
+    }
+    for (const x of memory.shifts || []) {
+        const r = move(x.start, x.end, x.episodeId);
+        if (r) [x.start, x.end] = r;
+    }
+    if (map.size) for (const h of memory.hooks || []) if (h.from >= 0) h.from = map.point(h.from);
+}
+
+// Older versions stretched every event inside a merged chapter to the whole chapter's range
+// after any deletion. An event is made right after its episode (both ids start with the time
+// they were made), and the merged episodes are kept in the 보관함 with their own ranges, so
+// each stretched event is given back the range of the episode made just before it.
+function repairStretchedEvents(memory) {
+    const chapters = new Map((memory.timeline || []).filter(n => n.tier !== 'episode' && n.from >= 0).map(n => [n.id, n]));
+    if (!chapters.size) return 0;
+    const born = (id) => { const t = parseInt(String(id || '').slice(0, 8), 36); return Number.isFinite(t) ? t : NaN; };
+    // Merged episodes of each chapter, also through chapters merged into it.
+    const parentOf = new Map((memory.archive || []).map(a => [a.id, a.ownerId]));
+    const top = (id) => { const seen = new Set(); while (parentOf.get(id) && !seen.has(id)) { seen.add(id); id = parentOf.get(id); } return id; };
+    let fixed = 0;
+    for (const [cid, ch] of chapters) {
+        const eps = (memory.archive || []).filter(a => a.tier === 'episode' || (!a.tier && a.kind === 'timeline'))
+            .filter(a => a.from >= 0 && top(a.id) === cid && Number.isFinite(born(a.id)))
+            .sort((a, b) => born(a.id) - born(b.id));
+        if (eps.length < 2) continue;
+        // The 보관함 keeps the ranges from merge time; earlier deletions moved the chapter since.
+        const shift = ch.from - Math.min(...eps.map(a => a.from));
+        for (const e of memory.events || []) {
+            if (e.episodeId !== cid || e.from !== ch.from || e.to !== ch.to) continue;
+            const t = born(e.id);
+            if (!Number.isFinite(t)) continue;
+            let ep = null;
+            for (const a of eps) if (born(a.id) <= t + 1000) ep = a;
+            // An event made long after its episode is not one of its own.
+            if (!ep || t - born(ep.id) > 30 * 60 * 1000) continue;
+            const from = Math.max(ch.from, ep.from + shift);
+            const to = Math.min(ch.to, ep.to + shift);
+            if (from > to || (from === e.from && to === e.to)) continue;
+            e.from = from;
+            e.to = to;
+            fixed++;
+        }
+    }
+    return fixed;
+}
+
 // After messages are deleted: drop memories whose messages are all gone, flag partly
 // deleted ones for re-summarizing, and recompute ranges from the surviving tags.
 async function reconcileAfterDeletion() {
@@ -672,6 +794,8 @@ async function reconcileAfterDeletion() {
     let staled = 0;
     const removedIds = new Set();
     const keep = [];
+    const before = new Map(memory.timeline.map(n => [n.id, { from: n.from, to: n.to }]));
+    const positions = positionMap(chat);
     for (const node of memory.timeline) {
         if (node.from < 0) {
             keep.push(node);
@@ -716,19 +840,17 @@ async function reconcileAfterDeletion() {
         memory.shifts = (memory.shifts || []).filter(x => !removedIds.has(x.episodeId));
         memory.archive = memory.archive.filter(a => !removedIds.has(a.ownerId));
     }
-    const byId = new Map(memory.timeline.map(n => [n.id, n]));
-    for (const e of memory.events) {
-        const n = byId.get(e.episodeId);
-        if (n && n.from >= 0) {
-            e.from = n.from;
-            e.to = n.to;
-        }
-    }
+    // Each event, archived scene and change moves with its own messages; it is never stretched
+    // to the range of the chapter that now holds it.
+    remapStoredNumbers(memory, positions, before, new Map(memory.timeline.map(n => [n.id, n])));
+    // Saved right away: a stale stored position would move the same numbers twice next time.
+    const restamped = stampPositions(chat);
     let maxOwned = -1;
     for (const list of owned.values()) maxOwned = Math.max(maxOwned, list[list.length - 1]);
     memory.cursor = maxOwned >= 0 ? maxOwned : Math.min(memory.cursor, chat.length - 1, removed ? -1 : memory.cursor);
     memory.hiddenRanges = listToRanges(hidden);
     const rewound = rewindIfTailHidden(memory);
+    if (restamped) await ctx().saveChat?.();
     await ctx().saveMetadata();
     // Background bookkeeping: the activity log and the timeline badges say it, no pop-up.
     if (removed || staled) logActivity('forget', `지운 메시지의 기억 ${removed}개를 지움 · 일부가 지워진 기억 ${staled}개에 다시 요약 표시`, staled ? 'warn' : 'ok');
@@ -8702,7 +8824,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.0.1';
+const EXT_VERSION = '2.0.2';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -16838,6 +16960,16 @@ function onChatChanged() {
         c.saveChat?.();
         c.saveMetadataDebounced?.();
     }
+    // Events stretched to a whole chapter by older versions get their own range back, once.
+    if (existing && !existing.eventRangesFixed) {
+        const fixed = repairStretchedEvents(existing);
+        existing.eventRangesFixed = 1;
+        if (fixed) logActivity('forget', `챕터 범위로 늘어나 있던 사건 ${fixed}개의 메시지 번호를 원래 에피소드 범위로 되돌렸어요`, 'ok');
+        c.saveMetadataDebounced?.();
+    }
+    // Summarized messages from older versions learn where they are, so later deletions can move
+    // every stored message number exactly.
+    if (existing && stampPositions(c.chat || [])) c.saveChat?.();
     refreshInjection();
     updateStatus();
     syncRecallMute();

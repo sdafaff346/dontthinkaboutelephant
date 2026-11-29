@@ -152,6 +152,16 @@ function onChatChanged() {
         c.saveChat?.();
         c.saveMetadataDebounced?.();
     }
+    // Events stretched to a whole chapter by older versions get their own range back, once.
+    if (existing && !existing.eventRangesFixed) {
+        const fixed = repairStretchedEvents(existing);
+        existing.eventRangesFixed = 1;
+        if (fixed) logActivity('forget', `챕터 범위로 늘어나 있던 사건 ${fixed}개의 메시지 번호를 원래 에피소드 범위로 되돌렸어요`, 'ok');
+        c.saveMetadataDebounced?.();
+    }
+    // Summarized messages from older versions learn where they are, so later deletions can move
+    // every stored message number exactly.
+    if (existing && stampPositions(c.chat || [])) c.saveChat?.();
     refreshInjection();
     updateStatus();
     syncRecallMute();
