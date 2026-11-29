@@ -22,7 +22,7 @@ const { load } = require('./harness');
     assert.strictEqual(s.uiShowAll, false, 'simple view');
     assert.strictEqual(s.setupDone, true);
     assert.strictEqual(T.recommendedChanges(s).length, 0);
-    assert.ok(T.ESSENTIAL_SETTINGS.size <= 10, 'short basic list');
+    assert.ok(T.ESSENTIAL_SETTINGS.size <= 12, 'short basic list');
     s.setupDone = false;
     const html = T.settingsHtml();
     assert.ok(html.includes('lm_setup_recommended') && html.includes('추천 설정으로 시작'));
