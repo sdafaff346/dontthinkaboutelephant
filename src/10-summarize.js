@@ -1,0 +1,939 @@
+// ---------------------------------------------------------------- summarize a batch
+
+const EVENTS_FORMAT = `
+<events>
+[JSON array of the distinct meaningful events in this transcript; can be empty]
+</events>
+
+Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["..."],"place":"...","items":["..."],"keywords":["..."],"importance":<1-5>}
+Extract as many events as actually happened (zero for pure small talk, several for eventful scenes). Make each event self-contained: name the characters instead of using pronouns, so it is understandable on its own months later.
+`;
+
+function voicesFormat() {
+    const { name1 } = ctx();
+    return `
+<voices>
+[JSON array, one object per AI-played character who speaks in this transcript; [] if none]
+</voices>
+
+Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 저, 나, 소인, 본좌); omit when not shown or nothing but a plain 'I'>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 너, 당신, 자네, 그대), a name form with its honorific (-씨, -님, -さん, -ちゃん, -君, 선배, 오빠, 형, 언니), a title, a nickname or a pet name>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
+Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
+"self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
+`;
+}
+
+// Relationship kinds for the 관계·변화 chart. The model picks one per relation entry.
+const REL_TONES = {
+    love: '사랑',
+    crush: '짝사랑·호감',
+    family: '가족',
+    friend: '우정',
+    ally: '동료·편',
+    rival: '라이벌',
+    hostile: '적대',
+    work: '일·계약',
+    complicated: '복잡',
+    other: '기타',
+};
+const SHIFT_KINDS = { relation: '관계', emotion: '감정', change: '변화' };
+
+// The chart is read in Korean even when the notes are kept in English.
+function relationLabelGuide(text = RELATION_LABEL_GUIDE) {
+    return text.replace('{{labelLang}}', getSettings().relLabelKorean ? 'Korean (even when everything else is written in another language)' : 'the summary language');
+}
+
+// How to caption a relation for the chart. Shared by summaries and the backfill tool.
+const RELATION_LABEL_GUIDE = `"label" is what A is to B in 1-4 words, short enough for a line on a TV drama relationship chart, written in {{labelLang}}. Name the emotional core of the whole relationship as the story so far shows it, not just this scene: read what A says, does, avoids and hides. When the feelings are mixed, say both sides in one phrase (e.g. "reluctant attraction", "resentful dependence", "jealous admiration", "hate laced with longing", "contract fiancée", "secret crush", "childhood rival"). State it plainly from the evidence: no hedging words (maybe, possibly, unclear), no question marks, no "unknown". "tone" is one of ${Object.keys(REL_TONES).join(', ')}; use complicated for mixed feelings. Record relationships between the people in the story (including NPCs, party members and leaders of groups), never with a narrator, system, game master or the card itself.`;
+
+const CHANGES_FORMAT = `
+<changes>
+[JSON array of lasting changes this transcript clearly shows; [] if none]
+</changes>
+
+Each change: {"kind":"relation|emotion|change","who":"<character>","toward":"<the other character; empty for kind change>","from":"<before, 2-8 words>","to":"<after, 2-8 words>","why":"<the cause, one short sentence>"}
+- relation: how two people stand with each other changed (strangers -> allies, friends -> lovers, partners -> enemies).
+- emotion: what a character feels toward someone clearly changed (wary -> trusting, adoring -> hurt).
+- change: any other lasting change to one character: status, job, home, body, belongings, goal, belief, a secret coming out.
+A mood that lasts one line is not a change. Write who/toward names exactly as in the transcript.
+`;
+
+// Which blocks a summary reply holds, in order. Shared by the system prompt, the user prompt
+// and the parse-retry reminder so they never disagree.
+function summaryBlocks() {
+    const s = getSettings();
+    return ['episode', 'ledger', s.eventsEnabled && 'events', s.changesEnabled && 'changes', s.voiceEnabled && 'voices', s.hooksEnabled && 'hooks'].filter(Boolean);
+}
+
+// A tiny filled reply. Light models copy shapes far more reliably than they follow
+// descriptions, so this shows every block once with invented people.
+function summaryExample() {
+    const s = getSettings();
+    const parts = [`<episode>
+title: Kang returns the stolen letter
+when: Day 4, night
+importance: 3
+keywords: Kang, Rin, letter, harbor warehouse
+summary:
+Kang found Rin at the harbor warehouse and gave back the letter he had taken. Rin read it, burned it, and told him she would not forgive him yet. Kang promised to bring her the key by the next full moon.
+</episode>`, `<ledger>
+[{"op":"set","cat":"relation","key":"Kang -> Rin","value":"Wants her forgiveness; calls her by name, polite speech.",${s.changesEnabled ? '"label":"guilty ex-partner","tone":"complicated",' : ''}"importance":3},
+{"op":"set","cat":"thread","key":"Kang's promise","value":"Kang must bring Rin the key.","due":"next full moon","importance":4}]
+</ledger>`];
+    if (s.eventsEnabled) parts.push(`<events>
+[{"text":"Kang returned the stolen letter to Rin at the harbor warehouse, and Rin burned it.","when":"Day 4, night","characters":["Kang","Rin"],"place":"harbor warehouse","items":["letter"],"keywords":["letter","burned"],"importance":3}]
+</events>`);
+    if (s.changesEnabled) parts.push(`<changes>
+[{"kind":"emotion","who":"Rin","toward":"Kang","from":"cold anger","to":"wary, half-softened","why":"He returned the letter on his own."}]
+</changes>`);
+    if (s.voiceEnabled) parts.push(`<voices>
+[{"name":"Rin","quotes":["Not yet. Ask me again at the full moon."]${s.addressEnabled ? ',"calls":[{"to":"Kang","term":"sailor"}]' : ''}}]
+</voices>`);
+    if (s.hooksEnabled) parts.push(`<hooks>
+[]
+</hooks>`);
+    return parts.join('\n');
+}
+
+// Said right under the English example so it does not pull the summary into English.
+function exampleLanguageNote() {
+    const lang = fixedSummaryLanguage();
+    const what = `the summary, ledger values${getSettings().changesEnabled ? ', relation labels, changes' : ''} and events`;
+    return lang
+        ? `Write ${what} in ${lang}.`
+        : `Write ${what} in the language of the transcript, not in English (unless the transcript itself is in English).`;
+}
+
+function summarySystemPrompt() {
+    const s = getSettings();
+    const blocks = summaryBlocks();
+    return `${baseArchivistRules()}
+- Length: ${DETAIL[s.detail] ?? DETAIL.standard}
+
+=== OUTPUT FORMAT ===
+Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b => `<${b}>`).join(' ')}. Nothing before the first block, nothing after the last.
+
+<episode>
+title: <short title, at most 10 words>
+when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); leave empty if unknown>
+importance: <one number 1-5. 5 = story-defining (confession, death, betrayal, major reveal, lasting vow); 3 = meaningful development; 1 = filler or small talk>
+keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms>
+summary:
+<the summary>
+</episode>
+Keep the labels title / when / importance / keywords / summary in English exactly as shown, even when you write the content in another language.
+
+<ledger>
+[JSON array of update operations]
+</ledger>
+${s.eventsEnabled ? EVENTS_FORMAT : ''}${s.changesEnabled ? CHANGES_FORMAT : ''}${s.voiceEnabled ? voicesFormat() : ''}${s.hooksEnabled ? hooksFormat() : ''}
+The ledger is a structured fact sheet (shown as <current_ledger>). Operations:
+{"op":"set","cat":"<category>","key":"<entity or short label>","value":"<concise current fact>","importance":<1-5>}
+  Creates or replaces the entry with this cat + key. Write the complete updated value, merging old and new information.
+  Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline.${s.changesEnabled ? `
+  For cat "relation" also give "label" and "tone". ${relationLabelGuide()} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}
+{"op":"close","cat":"thread","key":"<key>"}  Marks a thread or promise as resolved.
+{"op":"delete","cat":"<category>","key":"<key>"}  Removes an entry that is no longer true or relevant.
+{"op":"scene","time":"...","place":"...","present":"...","mood":"..."}  The situation at the END of this transcript.
+
+${getPrompt('ledger')}
+
+=== EXAMPLE OF THE SHAPE ===
+Invented people, shown only for the format. Never copy its names or content.
+${summaryExample()}
+The example is in English only to show the shape. ${exampleLanguageNote()}
+
+=== COMMON MISTAKES (avoid all of them) ===
+1. Continuing the story or writing new dialogue. You only record what the transcript already shows.
+2. Text outside the blocks: no greeting, no explanation, no markdown code fences (\`\`\`).
+3. Broken JSON: use double quotes, no trailing commas, no comments. Write [] for an empty block; never leave a block out.
+4. Forgetting a closing tag such as </episode> or </ledger>.
+5. Guessing: if something is not in the transcript, leave it out.${extraRules()}`;
+}
+
+function summaryUserPrompt(memory, batch, lore = '') {
+    const parts = [];
+    const frame = frameText(memory.frame);
+    if (frame) parts.push(`<story_frame>\n${frame}\n</story_frame>`);
+    if (lore) parts.push(`<lorebook_reference>\nReference only: use it for correct names, terms and world facts. Do not summarize it as events.\n${lore}\n</lorebook_reference>`);
+    const before = [];
+    if (memory.saga.text.trim()) before.push(memory.saga.text.trim());
+    const recent = timelineText(memory, { lastN: 2 });
+    if (recent) before.push(recent);
+    if (before.length) parts.push(`<story_so_far>\nAlready recorded. Do not summarize it again; use it only to understand the transcript.\n${before.join('\n\n')}\n</story_so_far>`);
+    const transcript = batch.lines.join('\n');
+    const ledger = ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, transcript) }, { includeClosed: false });
+    parts.push(`<current_ledger>\n${ledger || '(empty)'}\n</current_ledger>`);
+    const s = getSettings();
+    if (s.voiceEnabled) {
+        const cast = castText({ ...memory, cast: relevantCast(memory, transcript) }, { quotes: false });
+        parts.push(`<cast>\nEstablished personality and speech of each character. Reference only; keep summaries faithful to it.\n${cast || '(empty)'}\n</cast>`);
+    }
+    if (s.hooksEnabled) parts.push(`<open_hooks>\nSetups from earlier that have not been paid off yet. Resolve one only if this transcript pays it off.\n${openHooksText(memory) || '(none)'}\n</open_hooks>`);
+    parts.push(`<transcript messages="#${batch.from}-#${batch.to}">\n${batch.lines.join('\n\n')}\n</transcript>`);
+    const voice = ensembleCardName(memory);
+    if (voice) parts.push(`The speaker label "${voice}" is a narrator, simulation or game card that writes for several characters. Attribute every line and action to the character named in the text, never to "${voice}", and do not record "${voice}" as a character.`);
+    if (batchHasStar(batch)) parts.push('Messages marked ★ were flagged by the user as important. Record what happens in them in full detail, keep their key lines word for word, and rate this episode importance 4 or higher.');
+    if (batch.notes) parts.push(`<reviewer_notes>\nA fact check of an earlier summary of this transcript found these mistakes (written in Korean for the user; they do not change the language you write in). Avoid them and stay strictly faithful to the transcript:\n${batch.notes}\n</reviewer_notes>`);
+    parts.push(summaryChecklist(batch));
+    return parts.join('\n\n');
+}
+
+// A long chat's ledger and cast are mostly about people and things not in this stretch of
+// the story. Sending all of it with every batch was the bulk of the summary cost. A small
+// ledger is still sent whole; a big one keeps what this transcript mentions, what matters most
+// and what is still open. (Entries that are not shown are left as they are.)
+const LEDGER_SEND_ALL = 40;
+
+function mentionedIn(text, key) {
+    const t = String(text || '').toLowerCase();
+    return String(key || '').toLowerCase().split(/\s*(?:<->|->|[,/·()])\s*/).map(x => x.trim()).filter(x => x.length >= 1)
+        .some(x => (x.length >= 2 || /[\uAC00-\uD7AF]/.test(x)) && t.includes(x));
+}
+
+function relevantLedgerEntries(memory, transcript) {
+    const open = memory.ledger.entries.filter(e => e.status !== 'closed');
+    if (open.length <= LEDGER_SEND_ALL) return memory.ledger.entries;
+    const keep = open.filter(e => e.pinned || e.importance >= 5 || e.cat === 'thread' || e.cat === 'divergence' || mentionedIn(transcript, e.key));
+    return keep.slice(0, 80);
+}
+
+function relevantCast(memory, transcript) {
+    const cast = memory.cast || [];
+    if (cast.length <= 4) return cast;
+    const me = normName(ctx().name1 || '');
+    return cast.filter(m => normName(m.name) === me || mentionedIn(transcript, m.name) || (m.aliases || []).some(a => mentionedIn(transcript, a)));
+}
+
+// The last thing the model reads. Small models weigh the end of the prompt most, so the
+// format rules are repeated here as a short checklist.
+function summaryChecklist(batch) {
+    const blocks = summaryBlocks();
+    return `Now write the ${blocks.length} blocks for the transcript (#${batch.from}-#${batch.to}) only. Before you answer, check:
+- [ ] The reply starts with <episode> and ends with </${blocks[blocks.length - 1]}>, with ${blocks.map(b => `<${b}>`).join(', ')} in that order.
+- [ ] The summary covers the whole transcript from start to end, in order, and adds nothing that is not in it.
+- [ ] Every JSON block is a valid array (use [] when there is nothing).
+- [ ] Names are spelled exactly as in the transcript.`;
+}
+
+// Names small models use instead of the ones asked for.
+const LEDGER_CAT_ALIASES = {
+    characters: 'character', person: 'character', people: 'character', npc: 'character',
+    relations: 'relation', relationship: 'relation', relationships: 'relation',
+    threads: 'thread', plot: 'thread', goal: 'thread', goals: 'thread', promise: 'thread', promises: 'thread', quest: 'thread',
+    facts: 'fact', world: 'fact', secret: 'fact', secrets: 'fact', lore: 'fact',
+    items: 'item', object: 'item', objects: 'item',
+    divergences: 'divergence',
+};
+const LEDGER_OP_ALIASES = {
+    set: 'set', update: 'set', add: 'set', upsert: 'set', create: 'set', modify: 'set', change: 'set', new: 'set', edit: 'set',
+    close: 'close', resolve: 'close', resolved: 'close', complete: 'close', done: 'close', finish: 'close',
+    delete: 'delete', remove: 'delete', drop: 'delete',
+    scene: 'scene',
+};
+
+function ledgerCat(raw) {
+    const c = String(raw || '').toLowerCase().trim();
+    return LEDGER_CAT_ALIASES[c] || c;
+}
+
+function ledgerOpKind(op) {
+    const k = String(op.op ?? op.action ?? '').toLowerCase().trim();
+    if (LEDGER_OP_ALIASES[k]) return LEDGER_OP_ALIASES[k];
+    // {"cat":..., "key":..., "value":...} with no op at all means set.
+    if (!k && op.key && op.value) return 'set';
+    return k;
+}
+
+// "깡→린", "깡->린", "깡 - > 린" are one relation: written as "A -> B" (or "A <-> B").
+function relationKey(raw) {
+    const key = String(raw || '').replace(/\s+/g, ' ').trim();
+    const both = /\s*(?:<->|<=>|↔|⇔)\s*/;
+    if (both.test(key)) return key.split(both).map(x => x.trim()).filter(Boolean).join(' <-> ');
+    const parts = key.split(/\s*(?:-\s*->|-\s*>|=>|→|⇒|➔|➜|>>)\s*/).map(x => x.trim()).filter(Boolean);
+    return parts.length === 2 ? `${parts[0]} -> ${parts[1]}` : key;
+}
+
+// The short caption and kind of a relation entry, for the 관계·변화 chart.
+function relationTag(cat, op) {
+    if (cat !== 'relation' || !op) return {};
+    const label = typeof op.label === 'string'
+        ? op.label.replace(/["“”]/g, '').replace(/\s*[?？]+/g, '').replace(/^(unknown|none|n\/a|unclear|모름|불명|없음)$/i, '').replace(/\s+/g, ' ').trim().slice(0, 60)
+        : '';
+    const tone = String(op.tone || '').toLowerCase().trim();
+    return { label, tone: REL_TONES[tone] ? tone : '' };
+}
+
+function applyLedgerOps(memory, ops, atIndex) {
+    if (!Array.isArray(ops)) return 0;
+    let applied = 0;
+    const entries = memory.ledger.entries;
+    const same = (cat, a, b) => (cat === 'relation' ? relationKey(a) : String(a)).toLowerCase() === String(b).toLowerCase();
+    const find = (cat, key) => entries.find(e => e.cat === cat && same(cat, e.key, key));
+    for (const op of ops) {
+        if (!op || typeof op !== 'object') continue;
+        const kind = ledgerOpKind(op);
+        if (kind === 'scene') {
+            for (const field of ['time', 'place', 'present', 'mood']) {
+                const v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
+                if (typeof v === 'string' && v.trim()) memory.ledger.scene[field] = v.trim();
+            }
+            if (Number.isInteger(atIndex)) memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, atIndex);
+            applied++;
+            continue;
+        }
+        const cat = ledgerCat(op.cat ?? op.category);
+        const key = cat === 'relation' ? relationKey(op.key) : String(op.key || '').trim();
+        if (!CATEGORIES[cat] || cat === 'note' || !key) continue;
+        const existing = find(cat, key);
+        const knownBy = Array.isArray(op.knownBy) ? toList(op.knownBy) : null;
+        const due = typeof op.due === 'string' ? op.due.trim().slice(0, 80) : null;
+        const rel = relationTag(cat, op);
+        if (kind === 'set') {
+            const value = String(op.value ?? '').trim();
+            if (!value) continue;
+            if (existing) {
+                if (existing.pinned) continue;
+                existing.value = value;
+                existing.importance = clampInt(op.importance, 1, 5, existing.importance);
+                existing.updatedAt = atIndex;
+                existing.status = 'open';
+                if (knownBy) existing.knownBy = knownBy;
+                if (due !== null) existing.due = due;
+                if (rel.label) existing.label = rel.label;
+                if (rel.tone) existing.tone = rel.tone;
+            } else {
+                entries.push({
+                    id: newId(),
+                    cat,
+                    key,
+                    value,
+                    importance: clampInt(op.importance, 1, 5, 3),
+                    pinned: false,
+                    status: 'open',
+                    updatedAt: atIndex,
+                    knownBy: knownBy || [],
+                    due: due || '',
+                    ...(rel.label ? { label: rel.label } : {}),
+                    ...(rel.tone ? { tone: rel.tone } : {}),
+                });
+            }
+            applied++;
+        } else if (kind === 'close' && existing) {
+            existing.status = 'closed';
+            existing.updatedAt = atIndex;
+            applied++;
+        } else if (kind === 'delete' && existing && !existing.pinned) {
+            archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
+            entries.splice(entries.indexOf(existing), 1);
+            applied++;
+        }
+    }
+    return applied;
+}
+
+// ---------------------------------------------------------------- undo live updates of deleted replies
+// "현재 상태 실시간 갱신" changes the fact sheet after every reply. When that reply is deleted
+// or swiped away, those changes should go too. Each live update remembers what it changed
+// (before/after of the touched entries and the scene) and is tagged on the message
+// (extra.lm_turn). When the tagged reply is no longer in the chat, the change is rolled back,
+// newest first, but only where nothing later changed the same entry again.
+const ledgerKey = (cat, key) => {
+    const c = ledgerCat(cat);
+    return `${c}|${(c === 'relation' ? relationKey(key) : String(key).trim()).toLowerCase()}`;
+};
+
+function ledgerSnapshot(memory, ops) {
+    const entries = {};
+    for (const op of ops || []) {
+        const kind = op && typeof op === 'object' ? ledgerOpKind(op) : '';
+        if (kind === 'scene' || !(op?.cat ?? op?.category) || !op?.key) continue;
+        const k = ledgerKey(op.cat ?? op.category, op.key);
+        if (k in entries) continue;
+        const e = memory.ledger.entries.find(x => ledgerKey(x.cat, x.key) === k);
+        entries[k] = e ? structuredClone(e) : null;
+    }
+    return { scene: structuredClone(memory.ledger.scene || {}), entries };
+}
+
+function recordLiveTurn(memory, msg, messageId, ops, before) {
+    if (!getSettings().liveStateUndo) return;
+    const after = ledgerSnapshot(memory, ops);
+    const id = newId();
+    msg.extra = msg.extra || {};
+    msg.extra.lm_turn = id;
+    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after }].slice(-40);
+}
+
+function undoRemovedLiveTurns() {
+    const memory = getMemory(false);
+    if (!memory?.liveTurns?.length) return 0;
+    const shown = new Set(ctx().chat.map(m => m?.extra?.lm_turn).filter(Boolean));
+    // Swiping back to a reply whose changes were rolled back applies them again.
+    let redone = 0;
+    for (const t of memory.liveTurns) {
+        if (!t.reverted || !shown.has(t.id) || !Array.isArray(t.ops)) continue;
+        t.before = ledgerSnapshot(memory, t.ops);
+        applyLedgerOps(memory, t.ops, t.at);
+        t.after = ledgerSnapshot(memory, t.ops);
+        t.reverted = false;
+        redone++;
+    }
+    const gone = memory.liveTurns.filter(t => !t.reverted && !shown.has(t.id));
+    if (!gone.length && !redone) return 0;
+    const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    let restored = 0;
+    for (const turn of gone.slice().reverse()) {
+        for (const [k, prev] of Object.entries(turn.before.entries)) {
+            const entries = memory.ledger.entries;
+            const idx = entries.findIndex(x => ledgerKey(x.cat, x.key) === k);
+            const now = idx >= 0 ? entries[idx] : null;
+            if (!same(now, turn.after.entries[k])) continue; // changed again later: keep the newer state
+            if (same(prev, turn.after.entries[k])) continue; // this reply did not really change it
+            if (prev === null) { if (idx >= 0) entries.splice(idx, 1); }
+            else if (idx >= 0) entries[idx] = structuredClone(prev);
+            else entries.push(structuredClone(prev));
+            restored++;
+        }
+        if (same(memory.ledger.scene, turn.after.scene) && !same(turn.before.scene, turn.after.scene)) {
+            memory.ledger.scene = structuredClone(turn.before.scene);
+            restored++;
+        }
+    }
+    for (const t of gone) t.reverted = true;
+    if (redone) logActivity('check', `다시 보이는 답변의 자동 메모 ${redone}건을 다시 적용했어요`);
+    if (restored || redone) {
+        ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : persistChat();
+        refreshInjection();
+        updateStatus();
+    }
+    if (restored) {
+        const where = [...new Set(gone.map(t => `#${t.at}`))].join(', ');
+        // Quiet on purpose: this happens on every reroll, so it only goes to the activity log.
+        logActivity('check', `지워지거나 바뀐 답변(${where})에서 실시간으로 바꿨던 기록 ${restored}건을 되돌렸어요`);
+    }
+    return restored;
+}
+
+function planBatches(start, end, { includeHidden = false } = {}) {
+    const s = getSettings();
+    const { chat } = ctx();
+    // Chat-app and call messages are short, so allow more of them per request (the token
+    // limit still applies).
+    const medium = storyMedium(getMemory(false)?.frame);
+    const maxMessages = ['messenger', 'phone'].includes(medium) ? Math.min(150, s.batchMessages * 3) : s.batchMessages;
+    const batches = [];
+    let current = null;
+    for (let i = start; i <= end; i++) {
+        const msg = chat[i];
+        // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
+        if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
+        const line = messageLine(msg, i);
+        const tokens = estTokens(line);
+        if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
+            batches.push(current);
+            current = null;
+        }
+        if (!current) current = { from: i, to: i, lines: [], indices: [], tokens: 0 };
+        current.lines.push(line);
+        current.indices.push(i);
+        current.tokens += tokens;
+        current.to = i;
+    }
+    if (current) batches.push(current);
+    // Each batch covers up to the start of the next one so skipped messages count as processed.
+    for (let b = 0; b < batches.length; b++) {
+        batches[b].from = b === 0 ? start : batches[b - 1].to + 1;
+        batches[b].to = b < batches.length - 1 ? batches[b + 1].from - 1 : end;
+    }
+    return batches;
+}
+
+function toList(value) {
+    if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean).slice(0, 12);
+    if (typeof value === 'string') return value.split(/[,，、]/).map(v => v.trim()).filter(Boolean).slice(0, 12);
+    return [];
+}
+
+function parseEvents(block) {
+    if (!block || !getSettings().eventsEnabled) return [];
+    const parsed = parseJsonLenient(block) || [];
+    return parsed
+        .filter(e => e && typeof e === 'object' && String(e.text || '').trim())
+        .slice(0, 40)
+        .map(e => ({
+            text: String(e.text).trim(),
+            characters: toList(e.characters),
+            place: String(e.place || '').trim(),
+            items: toList(e.items),
+            keywords: toList(e.keywords),
+            when: String(e.when || '').trim().slice(0, 80),
+            importance: clampInt(e.importance, 1, 5, 3),
+        }));
+}
+
+function addEvents(memory, events, batch, episodeId) {
+    for (const e of events) {
+        memory.events.push({ id: newId(), from: batch.from, to: batch.to, episodeId, ...e });
+    }
+    const max = getSettings().eventMax;
+    if (memory.events.length > max) {
+        const ranked = [...memory.events].sort((a, b) => (a.importance - b.importance) || (a.from - b.from));
+        const drop = new Set(ranked.slice(0, memory.events.length - max).map(e => e.id));
+        memory.events = memory.events.filter(e => !drop.has(e.id));
+    }
+}
+
+function normShift(c) {
+    if (!c || typeof c !== 'object') return null;
+    const clip = (v, n) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+    const kind = String(c.kind || c.type || '').toLowerCase().trim();
+    const out = {
+        kind: SHIFT_KINDS[kind] ? kind : 'change',
+        who: clip(c.who || c.character || c.name, 60),
+        toward: clip(c.toward || c.target || c.with, 60),
+        before: clip(c.from ?? c.before, 120),
+        after: clip(c.to ?? c.after, 120),
+        why: clip(c.why || c.cause || c.reason, 240),
+    };
+    if (out.kind === 'change') out.toward = out.toward && out.toward !== out.who ? out.toward : '';
+    return out.who && (out.after || out.before) ? out : null;
+}
+
+function parseChanges(block) {
+    if (!block || !getSettings().changesEnabled) return [];
+    return (parseJsonLenient(block) || []).map(normShift).filter(Boolean).slice(0, 20);
+}
+
+// Changes found in a summarized stretch. Stored like events: tied to the episode that found
+// them so deleting, rewinding or re-summarizing that episode removes them too.
+function addShifts(memory, changes, batch, episodeId) {
+    if (!Array.isArray(changes) || !changes.length) return;
+    if (!Array.isArray(memory.shifts)) memory.shifts = [];
+    for (const c of changes) memory.shifts.push({ id: newId(), start: batch.from, end: batch.to, episodeId, ...c });
+    if (memory.shifts.length > 3000) memory.shifts = memory.shifts.slice(-3000);
+}
+
+function snapshot(memory) {
+    const { history, archive, ...rest } = memory;
+    return JSON.stringify(rest);
+}
+
+function pushHistory(memory, label) {
+    const max = getSettings().maxUndo;
+    if (max <= 0) return;
+    memory.history.push({ label, at: Date.now(), snap: snapshot(memory) });
+    // Inside a job the steps are folded into one entry at the end, so don't trim yet:
+    // trimming here could throw away the snapshot from before the job.
+    if (undoGroupDepth) return;
+    while (memory.history.length > max) memory.history.shift();
+}
+
+// One button press = one undo. A full compress saves a snapshot per batch, and the
+// clean-up and key-fact steps that follow add more; without grouping, 되돌리기 only undid
+// the last of those (often the clean-up), so the hidden originals didn't come back.
+let undoGroupDepth = 0;
+
+function beginUndoGroup(memory) {
+    undoGroupDepth++;
+    return { memory, len: memory?.history?.length ?? 0 };
+}
+
+function endUndoGroup(memory, mark, label) {
+    undoGroupDepth = Math.max(0, undoGroupDepth - 1);
+    const h = memory?.history;
+    if (!h) return;
+    if (memory === mark.memory && h.length > mark.len) {
+        const first = h[mark.len];
+        h.splice(mark.len, h.length - mark.len, { ...first, label: label || first.label });
+    }
+    if (undoGroupDepth) return;
+    const max = getSettings().maxUndo;
+    while (h.length > Math.max(max, 0)) h.shift();
+}
+
+// When a model blocks a batch, the trigger is usually one scene. Halving the batch
+// isolates it, so the rest of the story still gets remembered.
+async function summarizeBatch(memory, batch, depth = 0) {
+    try {
+        return await summarizeBatchOnce(memory, batch);
+    } catch (err) {
+        const s = getSettings();
+        if (isBlockError(err) && depth > 0 && (depth >= 3 || batch.lines.length < 4)) {
+            // Keep a marked gap instead of losing the whole batch; it can be re-summarized
+            // later with another model from the timeline ("다시 요약").
+            logActivity('compress', `#${batch.from}~#${batch.to}는 모델이 끝내 거부해서 빈칸으로 표시했어요`, 'warn');
+            return {
+                node: { title: `#${batch.from}-#${batch.to}`, when: '', importance: 2, keywords: [], text: `(Messages #${batch.from}-#${batch.to} could not be summarized by the model.)`, blocked: true },
+                ops: [], events: [], voices: [], hooks: [], changes: [],
+            };
+        }
+        if (!isBlockError(err) || !s.splitOnBlock || depth >= 3 || batch.lines.length < 4 || abortController?.signal.aborted) {
+            if (isBlockError(err)) {
+                const e = new BlockedError(`#${batch.from}~#${batch.to} 구간을 모델이 거부했어요. ${errorDetail(err)}`);
+                e.cause = err;
+                throw e;
+            }
+            throw err;
+        }
+        const mid = Math.ceil(batch.lines.length / 2);
+        const part = (lines, indices, from, to) => ({ ...batch, lines, indices, from, to });
+        const a = part(batch.lines.slice(0, mid), batch.indices.slice(0, mid), batch.from, batch.indices[mid] - 1);
+        const b = part(batch.lines.slice(mid), batch.indices.slice(mid), batch.indices[mid], batch.to);
+        logActivity('compress', `#${batch.from}~#${batch.to}가 거부돼서 둘로 나눠 다시 요약해요`, 'warn');
+        setProgress(`거부된 구간을 나눠서 다시 요약 중 (#${a.from}~#${a.to})`);
+        const ra = await summarizeBatch(memory, a, depth + 1);
+        setProgress(`거부된 구간을 나눠서 다시 요약 중 (#${b.from}~#${b.to})`);
+        const rb = await summarizeBatch(memory, b, depth + 1);
+        if (ra.node.blocked && rb.node.blocked && depth === 0) {
+            const e = new BlockedError(`#${batch.from}~#${batch.to} 구간을 모델이 전부 거부했어요. ${errorDetail(err)}`);
+            e.cause = err;
+            throw e;
+        }
+        const real = [ra, rb].filter(r => !r.node.blocked);
+        return {
+            node: {
+                blocked: real.length === 0,
+                stale: ra.node.blocked || rb.node.blocked || !!ra.node.stale || !!rb.node.stale,
+                title: (real[0] || ra).node.title,
+                when: [ra.node.when, rb.node.when].filter(Boolean).join(' ~ '),
+                importance: Math.max(ra.node.importance, rb.node.importance),
+                keywords: [...new Set([...ra.node.keywords, ...rb.node.keywords])].slice(0, 16),
+                text: `${ra.node.text}\n\n${rb.node.text}`,
+            },
+            ops: [...(ra.ops || []), ...(rb.ops || [])],
+            events: [...(ra.events || []), ...(rb.events || [])],
+            voices: [...(ra.voices || []), ...(rb.voices || [])],
+            hooks: [...(ra.hooks || []), ...(rb.hooks || [])],
+            changes: [...(ra.changes || []), ...(rb.changes || [])],
+        };
+    }
+}
+
+async function summarizeBatchOnce(memory, batch) {
+    const system = summarySystemPrompt();
+    const user = summaryUserPrompt(memory, batch, await loreFor(batch.lines.join('\n')));
+    let node = null;
+    let ops = null;
+    let events = [];
+    let voices = null;
+    let hooks = null;
+    let changes = [];
+    for (let attempt = 0; attempt < 2 && !node; attempt++) {
+        const reminder = attempt > 0 ? '\n\nIMPORTANT: your previous reply could not be read because the <episode> block was missing or broken. Start your reply with <episode>, write the lines title:, when:, importance:, keywords: and summary: exactly as in the format, close it with </episode>, then write <ledger>[...]</ledger>. No other text.' : '';
+        const out = await callModel(system, user + reminder, { task: 'compress', writesMemory: true, expectTag: 'episode' });
+        node = parseNodeBlock(extractTag(out, 'episode'));
+        if (!node && attempt > 0) {
+            // Fall back to treating the whole reply as the summary text, unless it is a refusal.
+            const fallback = out.replace(/<(ledger|events|changes|voices|hooks)>[\s\S]*?(<\/\1>|$)/gi, '').trim();
+            if (looksRefused(fallback)) throw new BlockedError(`모델이 요약을 거절했어요: "${fallback.slice(0, 80)}"`, 'refused');
+            if (fallback.length >= 40) node = { title: `#${batch.from}-#${batch.to}`, importance: 3, keywords: [], text: fallback };
+        }
+        ops = parseJsonLenient(extractTag(out, 'ledger') || '');
+        events = parseEvents(extractTag(out, 'events'));
+        voices = parseJsonLenient(extractTag(out, 'voices') || '');
+        hooks = getSettings().hooksEnabled ? parseJsonLenient(extractTag(out, 'hooks') || '') : null;
+        changes = parseChanges(extractTag(out, 'changes'));
+        const blocks = summaryBlocks();
+        const last = blocks.filter(b => new RegExp(`<${b}>`, 'i').test(out)).pop();
+        if (node && last && !new RegExp(`</${last}>`, 'i').test(out)) {
+            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 중간에 잘렸어요. 완성된 부분만 저장했어요. 자주 그러면 설정 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
+        }
+    }
+    if (!node) throw new Error('요약 응답을 해석하지 못했습니다.');
+    // The status bars written in the messages give the exact in-story time.
+    const span = statusSpan(batch.indices);
+    if (span) node.when = span;
+    return { node, ops, events, voices, hooks: Array.isArray(hooks) ? hooks : [], changes };
+}
+
+// ---------------------------------------------------------------- compress command
+
+function unsummarizedRange() {
+    const s = getSettings();
+    const { chat } = ctx();
+    const memory = getMemory(false);
+    const cursor = memory ? memory.cursor : -1;
+    const start = cursor + 1;
+    const end = chat.length - 1 - s.keepRecent;
+    return { start, end, count: Math.max(0, end - start + 1) };
+}
+
+function stillSameChat(chatId) {
+    return ctx().getCurrentChatId() === chatId;
+}
+
+async function runCompress({ all = false, auto = false, skipGaps = false } = {}) {
+    if (busy) return auto ? undefined : toastr.warning('이미 작업 중입니다.');
+    if (!hasChat()) return auto ? undefined : toastr.warning('채팅을 먼저 열어주세요.');
+    if (bgRunningFor()) return auto ? undefined : toastr.info('이 채팅은 지금 백그라운드에서 압축하고 있어요. 끝나면 기억에 넣어요.', APP_NAME);
+    const s = getSettings();
+    // A pressed 압축 offers the gaps a deleted memory left; auto compress never fills them on its own.
+    if (!auto && !skipGaps) {
+        const gaps = summaryGaps(getMemory(false));
+        if (gaps.length) {
+            const fill = await lmConfirm('요약이 빠진 구간',
+                `중간에 요약이 빠진 구간이 있어요: ${gapLabel(gaps)}. 기억을 지웠을 때 생겨요.<br><br>이 구간을 먼저 다시 요약할까요?`,
+                { okButton: '빈 구간 먼저 요약', cancelButton: '뒤쪽만 압축' });
+            if (fill) {
+                await runFillGaps({ asked: true });
+                if (summaryGaps(getMemory(false)).length) return;
+            }
+            return runCompress({ all, auto, skipGaps: true });
+        }
+    }
+    const { start, end, count } = unsummarizedRange();
+    if (count <= 0) return auto ? undefined : toastr.info(`압축할 메시지가 없습니다. (최근 ${s.keepRecent}개는 원본 유지)`);
+
+    let includeHidden = false;
+    let batches = planBatches(start, end);
+    if (!batches.length) {
+        if (auto) return;
+        const hiddenCount = ctx().chat.slice(start, end + 1).filter(m => m?.is_system && String(m.mes ?? '').trim()).length;
+        if (!hiddenCount) return toastr.info('요약할 내용이 없습니다.');
+        const ok = await lmConfirm(
+            '숨겨진 메시지만 있어요',
+            `메시지 #${start}~#${end}가 모두 이미 숨김 상태라 요약할 게 없었어요. 다른 확장이나 /hide 명령으로 숨겨진 것 같아요. (이전 버전 st-long-memory 폴더가 남아 있다면 지워주세요.)\n\n숨겨진 메시지 ${hiddenCount}개도 포함해서 요약할까요?`,
+        );
+        if (!ok) return;
+        includeHidden = true;
+        batches = planBatches(start, end, { includeHidden: true });
+        if (!batches.length) return toastr.info('요약할 내용이 없습니다.');
+    }
+    if (!all || auto) batches = batches.slice(0, 1);
+    if (batches.length > 1) {
+        const est = estimateCompress(batches);
+        const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && getSettings().bgCompress && !bgQueuedFor();
+        const ok = await lmConfirm(
+            '전체 압축',
+            `메시지 #${start}~#${end}를 ${batches.length}번에 나눠 요약합니다.\n\n예상: ${estimateText(est)}\n(글자 수로 어림한 값이라 실제와 조금 달라요. 1M 토큰당 요금을 곱하면 대략의 비용이에요.)\n\n진행할까요?${canBg ? '\n\n"백그라운드로"를 누르면 다른 채팅에서 대화하면서 요약할 수 있어요.' : ''}`,
+            canBg ? { customButtons: [{ text: '백그라운드로', result: 2, appendAtEnd: true }] } : {},
+        );
+        if (ok === 2) return startBackgroundCompress({ asked: true });
+        if (!ok) return;
+    }
+
+    const chatId = ctx().getCurrentChatId();
+    busy = true;
+    abortController = new AbortController();
+    compressIsAuto = auto;
+    compressYielded = false;
+    setBusyUI(true);
+    let done = 0;
+    let gaps = 0;
+    let reviews = 0;
+    let dirty = false;
+    let lastSave = Date.now();
+    const undoMark = beginUndoGroup(getMemory(true));
+    try {
+        await maybeSeedCast(chatId);
+        // Several stretches at a time: the requests are what take the time, so a long run sends
+        // a few together and files the answers in story order. Each one is written against the
+        // memory as it was when its group started.
+        const usesProfile = !!taskProfile('compress');
+        let par = batches.length > 1 && usesProfile && !(s.previewBeforeSave && !auto) ? clampInt(s.compressParallel, 1, 4, 2) : 1;
+        const RATE_RE = /\b429\b|rate.?limit|too many requests|quota|resource.?exhausted|overloaded|\b503\b|\b529\b/i;
+        const startedAt = Date.now();
+        const eta = () => {
+            if (!done) return '';
+            const left = (batches.length - done) * ((Date.now() - startedAt) / done);
+            return left > 45000 ? ` · 약 ${Math.max(1, Math.round(left / 60000))}분 남음` : left > 0 ? ' · 곧 끝나요' : '';
+        };
+        let stopRun = false;
+        for (let w = 0; w < batches.length && !stopRun;) {
+            if (abortController.signal.aborted || !stillSameChat(chatId)) break;
+            const wave = batches.slice(w, w + par);
+            w += wave.length;
+            const lastOf = wave[wave.length - 1];
+            setProgress(wave.length > 1
+                ? `요약 중 ${done + 1}~${done + wave.length}/${batches.length} (#${wave[0].from}~#${lastOf.to})${eta()}`
+                : `요약 중 ${done + 1}/${batches.length} (#${wave[0].from}~#${wave[0].to})${eta()}`);
+            const memory = getMemory(true);
+            const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
+            const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
+            const settled = wave.length > 1 ? await Promise.allSettled(wave.map(one)) : [await one(wave[0]).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }))];
+            for (let k = 0; k < wave.length; k++) {
+                const batch = wave[k];
+                // Sending several at once ran into the provider's limit: go one at a time from here.
+                if (settled[k].status === 'rejected' && wave.length > 1 && RATE_RE.test(errorDetail(settled[k].reason)) && !abortController.signal.aborted) {
+                    if (par > 1) logActivity(auto ? 'auto' : 'compress', 'API 한도에 걸려서 남은 구간은 하나씩 보내요', 'warn');
+                    par = 1;
+                    setProgress(`한도에 걸려 잠시 쉬었다가 다시 요약 중 (#${batch.from}~#${batch.to})`);
+                    await sleep(6000);
+                    settled[k] = await one(batch).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }));
+                }
+                // Stop at the first stretch that failed, after saving the ones before it.
+                if (settled[k].status === 'rejected') {
+                    if (dirty && stillSameChat(chatId)) { try { await persistChat(); dirty = false; } catch { /* reported below */ } }
+                    throw settled[k].reason;
+                }
+                let summary = settled[k].value;
+                if (s.previewBeforeSave && !auto) {
+                    let stop = false;
+                    for (;;) {
+                        const choice = await previewEpisode(summary, batch);
+                        if (choice.action === 'retry') {
+                            setProgress(`다시 요약 중 (#${batch.from}~#${batch.to})`);
+                            summary = await summarizeBatch(memory, batch);
+                            continue;
+                        }
+                        if (choice.action === 'stop') stop = true;
+                        else summary.node = choice.node;
+                        break;
+                    }
+                    if (stop) { stopRun = true; break; }
+                }
+                if (!stillSameChat(chatId)) { stopRun = true; break; }
+                const { node, ops, events, voices, hooks, changes } = summary;
+                markStarredNode(node, batch);
+                pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
+                const episodeId = newId();
+                addEvents(memory, events, batch, episodeId);
+                addShifts(memory, changes, batch, episodeId);
+                memory.timeline.push({
+                    id: episodeId,
+                    tier: 'episode',
+                    from: batch.from,
+                    to: batch.to,
+                    title: node.title,
+                    when: node.when || '',
+                    text: node.text,
+                    importance: node.importance,
+                    keywords: node.keywords,
+                    pinned: false,
+                    condensed: 0,
+                    includeHidden,
+                    stale: !!node.stale,
+                    starred: !!node.starred,
+                    review: node.review || null,
+                    verified: !!node.verified,
+                    shiftScan: !!s.changesEnabled,
+                });
+                if (node.stale) gaps++;
+                if (node.review) reviews++;
+                applyLedgerOps(memory, ops, batch.to);
+                if (s.hooksEnabled) applyHookOps(memory, hooks, batch, hooksShown);
+                if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
+                memory.cursor = batch.to;
+                tagMessages(rangeIndices(batch.from, batch.to), episodeId);
+                memory.timeline[memory.timeline.length - 1].msgCount = batch.to - batch.from + 1;
+                if (s.hideSummarized) {
+                    const toHide = batch.indices.filter(i => !ctx().chat[i]?.is_system);
+                    setHidden(toHide, true);
+                    for (const i of toHide) {
+                        memory.hiddenRanges = addRange(memory.hiddenRanges, i, i);
+                        ctx().chat[i].extra.lm_hidden = true;
+                    }
+                }
+                done++;
+                dirty = true;
+            }
+            if (!done) continue;
+            // Writing a big chat file after every batch is what makes long runs stutter;
+            // save every 20 seconds and once at the end instead.
+            if (done === batches.length || Date.now() - lastSave > 20000) {
+                await persistChat();
+                dirty = false;
+                lastSave = Date.now();
+            }
+            refreshInjection();
+            updateStatus();
+            if (s.autoCompact && !stopRun) await compactInternal(chatId, { force: false });
+            await sleep(0);
+        }
+        if (done) {
+            if (!auto) toastr.success(`${done}개 구간을 기억에 저장했습니다.`);
+            if (reviews && auto) logActivity('auto', `검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "검토 필요"를 표시했어요`, 'warn');
+            else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "검토 필요"를 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
+            if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
+            const last = batches[done - 1];
+            logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);
+        }
+        if (done && stillSameChat(chatId)) {
+            await maybePickCanon(getMemory(true), chatId);
+            dirty = true;
+        }
+        if (done) await maybeAutoBackup(done);
+        if (done && stillSameChat(chatId)) syncAfter();
+    } catch (err) {
+        if (String(err?.message) === 'aborted') {
+            if (auto && compressYielded) {
+                logActivity('auto', `새 답변 생성이 시작돼서 자동 압축을 잠시 멈췄어요 (${done}개 구간 완료). 답변이 오면 이어서 해요`, 'warn');
+            } else if (!stillSameChat(chatId)) {
+                logActivity(auto ? 'auto' : 'compress', `채팅을 바꿔서 압축을 멈췄어요 (${done}개 구간 완료)`, 'warn');
+            } else {
+                toastr.info(`중지했습니다. (${done}개 구간 완료)`);
+                logActivity(auto ? 'auto' : 'compress', `중지 (${done}개 구간 완료)`, 'warn');
+            }
+        }
+        else {
+            reportError('압축 실패', err);
+        }
+    } finally {
+        const lastBatch = batches[Math.max(done, 1) - 1];
+        endUndoGroup(stillSameChat(chatId) ? getMemory(false) : null, undoMark,
+            done > 1 ? `압축 #${batches[0].from}-#${lastBatch.to} (${done}개 구간)` : done ? `압축 #${batches[0].from}-#${lastBatch.to}` : '');
+        if (dirty && stillSameChat(chatId)) {
+            try { await persistChat(); } catch (err) { console.warn(LOG_PREFIX, 'final save failed', err); }
+        }
+        if (auto && done && !compressYielded) autoYields = 0;
+        busy = false;
+        abortController = null;
+        compressIsAuto = false;
+        runPendingTurn();
+        setBusyUI(false);
+        setProgress('');
+        refreshInjection();
+        updateStatus();
+    }
+}
+
+// ---------------------------------------------------------------- preview before saving
+
+const PREVIEW_RETRY = 1001;
+
+async function previewEpisode(summary, batch) {
+    const c = ctx();
+    const { node, events, ops } = summary;
+    const root = document.createElement('div');
+    root.innerHTML = `
+<div class="lm-root lm-manager lm-preview">
+  <div class="lm-manager-head">
+    <h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>새 기억 확인</h3>
+    <span class="lm-range">#${batch.from}~#${batch.to}</span>
+  </div>
+  <p class="lm-hint lm-pane-intro">저장하기 전에 고칠 곳이 있으면 고쳐주세요. 마음에 안 들면 다시 요약할 수 있어요.</p>
+  <div class="lm-node-body">
+    <div class="lm-node-meta"><span class="lm-chip lm-chip-episode">에피소드</span><span class="lm-spacer"></span>${impControl(node.importance)}</div>
+    <input class="text_pole lm-title" value="${esc(node.title)}" aria-label="제목">
+    <input class="text_pole lm-when" value="${esc(node.when || '')}" placeholder="작중 시간 (예: 3일째 저녁)" aria-label="작중 시간">
+    <textarea class="text_pole lm-text" rows="9" aria-label="내용">${esc(node.text)}</textarea>
+    <input class="text_pole lm-kw" value="${esc((node.keywords || []).join(', '))}" placeholder="회상 키워드" aria-label="회상 키워드">
+  </div>
+  <p class="lm-hint">함께 찾은 사건 ${events?.length || 0}개와 기록부 변경 ${ops?.length || 0}건도 같이 저장돼요.</p>
+</div>`;
+    applyThemeMode(root.firstElementChild);
+    const popup = new c.Popup(root, c.POPUP_TYPE.CONFIRM, '', {
+        okButton: '저장',
+        cancelButton: '여기서 멈추기',
+        wide: true,
+        allowVerticalScrolling: true,
+        leftAlign: true,
+        customButtons: [{ text: '다시 요약', result: PREVIEW_RETRY, icon: 'fa-rotate' }],
+    });
+    const result = await popup.show();
+    if (result === PREVIEW_RETRY) return { action: 'retry' };
+    if (result !== c.POPUP_RESULT.AFFIRMATIVE) return { action: 'stop' };
+    const body = root.querySelector('.lm-node-body');
+    return {
+        action: 'save',
+        node: {
+            ...node,
+            title: body.querySelector('.lm-title').value.trim() || node.title,
+            when: body.querySelector('.lm-when').value.trim(),
+            text: body.querySelector('.lm-text').value.trim() || node.text,
+            keywords: body.querySelector('.lm-kw').value.split(/[,，、]/).map(k => k.trim()).filter(k => k.length >= 2),
+            importance: readImp(body),
+        },
+    };
+}
+
