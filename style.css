@@ -2625,7 +2625,7 @@
 .lm-count { font-size: 12px; }
 .lm-root .lm-tag { font-size: 12px; }
 @media (max-width: 600px) {
-    .lm-manager .lm-tabs-line .lm-count { font-size: 10.5px; line-height: 1.45; }
+    .lm-manager .lm-tabs-line .lm-count { font-size: 12px; line-height: 1.3; }
 }
 
 .lm-only-narrow { font-weight: 600; color: var(--lm-accent-ink); }
@@ -2781,3 +2781,30 @@
 .lm-quick-item svg { width: 18px; height: 18px; flex: 0 0 auto; color: var(--lm-accent-ink, currentColor); }
 .lm-fix-list { display: grid; gap: 6px; margin: 10px 0; text-align: left; }
 .lm-fix-list > div { padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, .12); font-size: 13.5px; line-height: 1.5; word-break: break-word; }
+
+/* ---------- forms of address ---------- */
+.lm-root .lm-cast-address { display: grid; gap: 6px; }
+.lm-root .lm-addr-row { display: grid; grid-template-columns: 9.5em minmax(0, 1fr); align-items: start; gap: 4px 10px; margin: 0; }
+.lm-root .lm-addr-row > span { font-size: 12.5px; color: var(--lm-muted); padding-top: 7px; }
+.lm-root .lm-addr-row .text_pole { margin: 0; min-width: 0; width: 100%; }
+@media (max-width: 520px) { .lm-root .lm-addr-row { grid-template-columns: 1fr; } .lm-root .lm-addr-row > span { padding-top: 0; } }
+.lm-addr-wrap { overflow-x: auto; border-radius: var(--lm-r); box-shadow: inset 0 0 0 1px var(--lm-line); background: var(--lm-card); }
+.lm-addr-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.lm-addr-table th, .lm-addr-table td { padding: 9px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--lm-line); min-width: 5.2em; word-break: keep-all; overflow-wrap: break-word; }
+.lm-addr-table .lm-addr-term em { display: block; margin-left: 0; }
+.lm-addr-table thead th { font-size: 12px; font-weight: 600; color: var(--lm-muted); background: var(--lm-sunken); }
+.lm-addr-table tbody th { font-weight: 700; color: var(--lm-text); position: sticky; left: 0; background: var(--lm-card); }
+.lm-addr-table tr:last-child th, .lm-addr-table tr:last-child td { border-bottom: 0; }
+.lm-addr-term { display: block; color: var(--lm-text); font-weight: 600; }
+.lm-addr-term.sub { font-weight: 400; color: var(--lm-muted); margin-top: 2px; }
+.lm-addr-term em { font-style: normal; font-weight: 400; font-size: 12px; color: var(--lm-muted); margin-left: 6px; }
+.lm-addr-me { color: var(--lm-accent-ink); font-weight: 600; }
+.lm-addr-self, .lm-addr-none { color: var(--lm-muted); }
+.lm-addr-cards { display: none; gap: 8px; }
+.lm-addr-card { padding: 11px 13px; border-radius: var(--lm-r); background: var(--lm-card); box-shadow: inset 0 0 0 1px var(--lm-line); }
+.lm-addr-who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 6px; font-size: 14.5px; }
+.lm-addr-who .lm-addr-me { font-size: 12.5px; }
+.lm-addr-line { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 8px; padding: 5px 0; border-top: 1px solid var(--lm-line); font-size: 13.5px; }
+.lm-addr-to { color: var(--lm-muted); overflow-wrap: anywhere; }
+.lm-addr-to::after { content: '에게'; }
+@media (max-width: 640px) { .lm-addr-wrap { display: none; } .lm-addr-cards { display: grid; } }
