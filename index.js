@@ -99,6 +99,8 @@ const defaultSettings = Object.freeze({
     batchTokens: 24000,
     maxOutputTokens: 4096,
     retries: 2,
+    compressParallel: 2,
+    callTimeoutSec: 180,
     stripHtml: true,
     hideSummarized: true,
     memoryBudget: 8000,
@@ -184,6 +186,7 @@ const defaultSettings = Object.freeze({
     indexAllMessages: true,
     voiceEnabled: true,
     voiceQuotes: 3,
+    addressEnabled: true,
     voiceKeep: 12,
     checkCharacter: true,
     checkContextTokens: 12000,
@@ -2011,6 +2014,10 @@ function mergeCastMembers(a, b) {
     const rest = a.quotes.filter(q => !q.pinned).sort((x, y) => (x.at ?? -1) - (y.at ?? -1));
     a.quotes = [...pinned, ...lastN(rest, keep - pinned.length)];
     a.growth = [...(a.growth || []), ...(b.growth || [])].sort((x, y) => (x.at ?? -1) - (y.at ?? -1)).slice(-8);
+    if (!a.self && b.self) a.self = b.self;
+    const calls = [...(a.calls || [])];
+    for (const c of b.calls || []) if (!calls.some(x => normName(x.to) === normName(c.to) && normName(x.term) === normName(c.term))) calls.push(c);
+    if (calls.length) a.calls = calls;
 }
 
 // Folds existing duplicates (same character under a Korean and a romanized name) into one.
@@ -2065,7 +2072,123 @@ function linesBy(lines, name) {
     return own.length ? own : lines;
 }
 
-function applyVoices(memory, voices, batch) {
+// ---------------------------------------------------------------- forms of address
+// What a character calls themself (俺 / 오레, 僕 / 보쿠, 私 / 와타시, 저, 소인 ...) and what they call
+// each other person (お前 / 오마에, 貴様 / 키사마, 君 / 키미, 너, 당신, "깡 군", "선배", a pet name).
+// A long chat loses these first: the personality stays but 오레 quietly turns into 와타시, or a
+// nickname only one person uses spreads to everyone. They are kept per speaker and per person
+// addressed, only when the word is really in that character's lines, and a term the user typed
+// in is never replaced.
+const ADDRESS_MAX_PER_TARGET = 4;
+
+function cleanTerm(t) {
+    return String(t ?? '').replace(/^[\s"'“”‘’「」『』]+|[\s"'“”‘’「」『』.,!?~]+$/g, '').trim();
+}
+
+function termShown(text, term) {
+    const a = String(text || '').toLowerCase();
+    const b = String(term || '').toLowerCase();
+    return !!b && (a.includes(b) || a.replace(/\s+/g, '').includes(b.replace(/\s+/g, '')));
+}
+
+function addressTarget(memory, to) {
+    const { name1 } = ctx();
+    const raw = cleanTerm(to);
+    if (!raw) return '';
+    if (/^\{\{user\}\}$/i.test(raw) || normName(raw) === normName(name1) || /^(user|the user|유저|나)$/i.test(raw)) return name1 || raw;
+    return castFind(memory, raw)?.name || raw;
+}
+
+// Returns what changed: { added: [{to, term}], replaced: [{to, before, after}] }
+function applyAddress(memory, member, v, ownText, at) {
+    const out = { added: [], replaced: [] };
+    if (!member || member.lockSpeech) return out;
+    const selfTerms = String(v.self ?? '').split(/[\/,、，]| or /).map(cleanTerm).filter(t => t && t.length <= 16 && termShown(ownText, t));
+    if (selfTerms.length) {
+        const old = String(member.self || '').split('/').map(cleanTerm).filter(Boolean);
+        const merged = [...new Set([...selfTerms, ...old])].slice(0, 3);
+        if (merged.join(' / ') !== old.join(' / ')) {
+            member.self = merged.join(' / ');
+            out.added.push({ to: '', term: selfTerms[0] });
+        }
+    }
+    const calls = Array.isArray(v.calls) ? v.calls : [];
+    member.calls = Array.isArray(member.calls) ? member.calls : [];
+    for (const c of calls.slice(0, 12)) {
+        if (!c || typeof c !== 'object') continue;
+        const to = addressTarget(memory, c.to);
+        const term = cleanTerm(c.term);
+        if (!to || !term || term.length > 24 || normName(to) === normName(member.name)) continue;
+        // Only words that are really in this character's lines: no guessed honorifics.
+        if (!termShown(ownText, term)) continue;
+        const note = cleanTerm(c.note).slice(0, 40);
+        const forTarget = member.calls.filter(x => normName(x.to) === normName(to));
+        const same = forTarget.find(x => normName(x.term) === normName(term));
+        if (same) {
+            same.last = at;
+            same.n = (same.n || 1) + 1;
+            if (note && !same.note) same.note = note;
+            continue;
+        }
+        const before = forTarget.filter(x => !x.note).sort((a, b) => (b.last ?? -1) - (a.last ?? -1))[0];
+        member.calls.push({ to, term, note, first: at, last: at, n: 1 });
+        out.added.push({ to, term });
+        if (before && !note) out.replaced.push({ to, before: before.term, after: term });
+        // Keep the newest few per person; what the user typed in stays.
+        const list = member.calls.filter(x => normName(x.to) === normName(to));
+        if (list.length > ADDRESS_MAX_PER_TARGET) {
+            const drop = list.filter(x => !x.manual).sort((a, b) => (Number(!!a.note) - Number(!!b.note)) || ((a.last ?? -1) - (b.last ?? -1)))[0];
+            if (drop) member.calls.splice(member.calls.indexOf(drop), 1);
+        }
+    }
+    return out;
+}
+
+// "self 보쿠; 깡 → 깡 군 (when angry: 키사마); Me → 선배"
+function addressLine(member, { names = null } = {}) {
+    const parts = [];
+    if (member.self) parts.push(`calls themself "${member.self}"`);
+    const byTarget = new Map();
+    for (const c of member.calls || []) {
+        if (names && !names.has(normName(c.to))) continue;
+        if (!byTarget.has(c.to)) byTarget.set(c.to, []);
+        byTarget.get(c.to).push(c);
+    }
+    for (const [to, list] of byTarget) {
+        const plain = list.filter(x => !x.note).sort((a, b) => (Number(!!b.manual) - Number(!!a.manual)) || ((b.last ?? -1) - (a.last ?? -1)));
+        const noted = list.filter(x => x.note);
+        const main = plain[0] || noted[0];
+        const extra = [
+            ...plain.slice(1, 2).map(x => ((main.last ?? 0) - (x.last ?? 0) > 60 ? `earlier "${x.term}"` : `also "${x.term}"`)),
+            ...noted.filter(x => x !== main).slice(0, 2).map(x => `${x.note}: "${x.term}"`),
+        ];
+        parts.push(`calls ${to} "${main.term}"${main.note && main === noted[0] && !plain.length ? ` (${main.note})` : ''}${extra.length ? ` (${extra.join('; ')})` : ''}`);
+    }
+    return parts.join('; ');
+}
+
+// For the note next to the newest messages: the people in the scene, and only the terms they
+// use for each other and for the user.
+function addressNowText(memory) {
+    if (!getSettings().addressEnabled || !getSettings().voiceEnabled) return '';
+    const present = new Set(presentNames(memory));
+    const { name1 } = ctx();
+    let members = (memory.cast || []).filter(m => m.self || m.calls?.length);
+    if (!members.length) return '';
+    if (present.size) {
+        const here = members.filter(m => memberNames(m).some(n => present.has(normName(n))));
+        if (here.length) members = here;
+    }
+    const names = present.size ? new Set([...present, normName(name1)]) : null;
+    const lines = members.slice(0, 6).map(m => {
+        const line = addressLine(m, { names }) || addressLine(m);
+        return line ? `${m.name}: ${line}` : '';
+    }).filter(Boolean);
+    if (!lines.length) return '';
+    return `Forms of address (use exactly these words, in this script; they change only when the story changes them): ${lines.join(' | ')}`;
+}
+
+function applyVoices(memory, voices, batch, episodeId = '') {
     if (!Array.isArray(voices)) return 0;
     const { name1 } = ctx();
     let changed = 0;
@@ -2077,9 +2200,20 @@ function applyVoices(memory, voices, batch) {
         const quotes = Array.isArray(v.quotes) ? v.quotes : [];
         const speech = typeof v.speech === 'string' ? v.speech.trim() : '';
         const growth = typeof v.growth === 'string' ? v.growth.trim() : '';
-        if (!exists && !quotes.length && !speech) continue;
+        const hasAddress = getSettings().addressEnabled && (v.self || (Array.isArray(v.calls) && v.calls.length));
+        if (!exists && !quotes.length && !speech && !hasAddress) continue;
         const member = castGet(memory, name);
-        changed += addQuotes(member, quotes, linesBy(batch.lines, name).join('\n'), batch.to);
+        const ownText = linesBy(batch.lines, name).join('\n');
+        if (hasAddress) {
+            const res = applyAddress(memory, member, v, ownText, batch.to);
+            changed += res.added.length;
+            // A changed form of address is a moment in the relationship: note it with the changes.
+            for (const r of res.replaced) {
+                memory.shifts = memory.shifts || [];
+                memory.shifts.push({ id: newId(), kind: 'change', who: member.name, toward: r.to, before: `"${r.before}"`, after: `"${r.after}"`, why: '호칭', start: batch.from, end: batch.to, episodeId });
+            }
+        }
+        changed += addQuotes(member, quotes, ownText, batch.to);
         if (speech && !member.lockSpeech && speech.length >= 6) {
             member.speech = speech.slice(0, 500);
             changed++;
@@ -2112,7 +2246,7 @@ function trimCast(memory, limit = null) {
 
 function castText(memory, { quotes = true, stable = false } = {}) {
     const s = getSettings();
-    const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || m.growth.length));
+    const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || m.growth.length || m.self || m.calls?.length));
     if (!members.length) return '';
     // The stable block must not change when someone walks into the scene, so it keeps the
     // cast in its own order and treats nobody as "present" (present people get the full
@@ -2128,6 +2262,10 @@ function castText(memory, { quotes = true, stable = false } = {}) {
         const cut = (t, n) => (brief && t.length > n ? `${t.slice(0, n).trim()}…` : t);
         if (m.core) lines.push(`- Core personality (constant; the story does not change it): ${cut(m.core.replace(/\n+/g, ' / '), 220)}`);
         if (m.speech) lines.push(`- Speech: ${cut(m.speech.replace(/\n+/g, ' / '), 140)}`);
+        if (s.addressEnabled && (m.self || m.calls?.length)) {
+            const addr = addressLine(m);
+            if (addr) lines.push(`- Forms of address (exact words, keep the script): ${addr}`);
+        }
         if (m.growth.length) lines.push(`- Development in this story (gradual, keeps the core): ${m.growth.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
         if (quotes && s.voiceQuotes > 0 && m.quotes.length) {
             const n = isPresent(m) || members.length <= 2 ? (tight ? Math.min(2, s.voiceQuotes) : s.voiceQuotes) : 1;
@@ -2516,7 +2654,9 @@ function latestFeelings(memory, max = 4) {
 const STALE_AFTER = 6;
 
 function stateAt(memory) {
-    return Math.max(memory.cursor ?? -1, memory.ledger?.scene?.at ?? -1);
+    // Messages deleted from the end can leave the mark past the last message.
+    const last = (ctx().chat?.length || 0) - 1;
+    return Math.min(last, Math.max(memory.cursor ?? -1, memory.ledger?.scene?.at ?? -1));
 }
 
 function messagesSince(index) {
@@ -2598,6 +2738,8 @@ function buildNowText(memory) {
     if (feelings) lines.push(`Where feelings stand (show them through behaviour; they keep changing only as the story does): ${feelings}`);
     const secrets = secretsText(memory);
     if (secrets) lines.push(secrets);
+    const address = addressNowText(memory);
+    if (address) lines.push(address);
     const threads = memory.ledger.entries.filter(e => e.cat === 'thread' && e.status !== 'closed').sort((a, b) => b.importance - a.importance).slice(0, 6).map(e => e.key);
     if (threads.length) lines.push(`${stale ? `Open threads as of message #${at} (some may have been settled since; do not restart them)` : 'Open threads'}: ${threads.join('; ')}`);
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
@@ -4120,9 +4262,18 @@ async function callModelOnce(systemText, userText, { retries = null, expectTag =
     let sentReasoning = {};
     // The answer check passes its own signal so a new reply can cut it short; summaries use the
     // signal of the running compress job.
-    const sig = signal ?? abortController?.signal ?? null;
+    const outer = signal ?? abortController?.signal ?? null;
+    // A request that never answers used to hold a whole compress run for as long as the browser
+    // kept the connection. Give each try a time limit of its own and count it as a failed try.
+    const limitMs = Math.max(0, Number(s.callTimeoutSec) || 0) * 1000;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        if (sig?.aborted) throw new Error('aborted');
+        if (outer?.aborted) throw new Error('aborted');
+        const tryCtl = new AbortController();
+        const onOuter = () => tryCtl.abort();
+        outer?.addEventListener('abort', onOuter, { once: true });
+        let timedOut = false;
+        const timer = limitMs ? setTimeout(() => { timedOut = true; tryCtl.abort(); }, limitMs) : null;
+        const sig = tryCtl.signal;
         try {
             let raw;
             if (profileId) {
@@ -4156,8 +4307,12 @@ async function callModelOnce(systemText, userText, { retries = null, expectTag =
             }
             return cleaned;
         } catch (err) {
-            lastError = err;
-            if (sig?.aborted) throw new Error('aborted');
+            lastError = timedOut ? new Error(`모델이 ${Math.round(limitMs / 1000)}초 동안 답하지 않았어요`) : err;
+            if (outer?.aborted) throw new Error('aborted');
+            if (timedOut) {
+                console.warn(LOG_PREFIX, `request timed out (attempt ${attempt + 1})`);
+                continue;
+            }
             // A blocked request fails the same way every time; do not burn retries on it.
             if (isBlockError(err)) break;
             if (profileId) {
@@ -4213,6 +4368,9 @@ async function callModelOnce(systemText, userText, { retries = null, expectTag =
             }
             console.warn(LOG_PREFIX, `request failed (attempt ${attempt + 1})`, err);
             if (attempt < maxRetries) await sleep(1500 * (attempt + 1));
+        } finally {
+            if (timer) clearTimeout(timer);
+            outer?.removeEventListener('abort', onOuter);
         }
     }
     throw lastError ?? new Error('request failed');
@@ -5135,18 +5293,22 @@ async function harvestVoices() {
     pushHistory(memory, '말투 다시 모으기');
     let speechDone = 0;
     let quotesDone = 0;
+    let addressDone = 0;
     const names = [];
     try {
         for (let k = 0; k < speakers.length; k++) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
             const sp = speakers[k];
-            setProgress(`원본 대사에서 말투 모으는 중 ${k + 1}/${speakers.length} (${sp.name})`);
+            const s_addr = getSettings().addressEnabled ? ',"self":"...","calls":[{"to":"...","term":"...","note":"..."}]' : '';
+            setProgress(`원본 대사에서 말투·호칭 모으는 중 ${k + 1}/${speakers.length} (${sp.name})`);
             const system = `${getPrompt('voice', { name: sp.name })}
 
 Reply with only:
 <voice>
-{"speech":"...","quotes":["..."]}
-</voice>`;
+{"speech":"...","quotes":["..."]${s_addr}}
+</voice>${s_addr ? `
+"self": the first-person word ${sp.name} uses for themself in these lines, copied exactly in its script (俺 or 오레, 僕 or 보쿠, 私 or 와타시, 저, 나, 소인 ...); omit if not shown.
+"calls": what ${sp.name} calls each other person in these lines, one object per person and term: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, 너, 당신, 자네), a name with its honorific, a title, a nickname or a pet name. "to" is the person's name (use ${ctx().name1} for the user's character). Add "note" only for a term that is not the usual one (when angry, in private, teasing). Copy the words from the lines; never guess or translate them.` : ''}`;
             const user = `<samples character="${esc(sp.name)}"${sp.total ? ` note="${sp.items.length} of ${sp.total} messages, spread across the whole story"` : ''}>
 ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
 </samples>`;
@@ -5167,17 +5329,18 @@ ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
                 speechDone++;
             }
             quotesDone += addQuotesFromSamples(member, parsed.quotes, sp.items);
+            if (s_addr) addressDone += applyAddress(memory, member, parsed, sp.items.map(it => it.text).join('\n'), sp.items[sp.items.length - 1]?.i ?? memory.cursor).added.length;
             names.push(sp.name);
         }
         if (!stillSameChat(chatId)) return;
         memory.castSeeded = true;
         await ctx().saveMetadata();
         refreshInjection();
-        if (!speechDone && !quotesDone) {
+        if (!speechDone && !quotesDone && !addressDone) {
             logActivity('compress', '원본에서 말투를 모았지만 새로 바뀐 게 없어요');
             toastr.info('새로 채운 말투나 대사 샘플이 없어요. 이미 다 채워져 있거나, AI 답을 읽지 못했어요.', '말투 모으기');
         } else {
-            const msg = `${names.join(', ')} · 말투 ${speechDone}명 · 대사 샘플 ${quotesDone}줄`;
+            const msg = `${names.join(', ')} · 말투 ${speechDone}명 · 대사 샘플 ${quotesDone}줄${addressDone ? ` · 호칭 ${addressDone}개` : ''}`;
             logActivity('compress', `원본에서 말투 다시 모음: ${msg}`);
             toastr.success(msg, '말투를 다시 모았어요');
         }
@@ -5488,8 +5651,9 @@ function voicesFormat() {
 [JSON array, one object per AI-played character who speaks in this transcript; [] if none]
 </voices>
 
-Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"}
-Do not include "${name1}" (the user's character). Never paraphrase or translate quotes; if no line fits, use an empty array.
+Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 저, 나, 소인, 본좌); omit when not shown or nothing but a plain 'I'>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 너, 당신, 자네, 그대), a name form with its honorific (-씨, -님, -さん, -ちゃん, -君, 선배, 오빠, 형, 언니), a title, a nickname or a pet name>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
+Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
+"self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
 `;
 }
 
@@ -5557,7 +5721,7 @@ Kang found Rin at the harbor warehouse and gave back the letter he had taken. Ri
 [{"kind":"emotion","who":"Rin","toward":"Kang","from":"cold anger","to":"wary, half-softened","why":"He returned the letter on his own."}]
 </changes>`);
     if (s.voiceEnabled) parts.push(`<voices>
-[{"name":"Rin","quotes":["Not yet. Ask me again at the full moon."]}]
+[{"name":"Rin","quotes":["Not yet. Ask me again at the full moon."]${s.addressEnabled ? ',"calls":[{"to":"Kang","term":"sailor"}]' : ''}}]
 </voices>`);
     if (s.hooksEnabled) parts.push(`<hooks>
 []
@@ -6136,6 +6300,7 @@ function stillSameChat(chatId) {
 async function runCompress({ all = false, auto = false, skipGaps = false } = {}) {
     if (busy) return auto ? undefined : toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return auto ? undefined : toastr.warning('채팅을 먼저 열어주세요.');
+    if (bgRunningFor()) return auto ? undefined : toastr.info('이 채팅은 지금 백그라운드에서 압축하고 있어요. 끝나면 기억에 넣어요.', APP_NAME);
     const s = getSettings();
     // A pressed 압축 offers the gaps a deleted memory left; auto compress never fills them on its own.
     if (!auto && !skipGaps) {
@@ -6172,10 +6337,13 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     if (!all || auto) batches = batches.slice(0, 1);
     if (batches.length > 1) {
         const est = estimateCompress(batches);
+        const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && bgJob?.state !== 'running';
         const ok = await lmConfirm(
             '전체 압축',
-            `메시지 #${start}~#${end}를 ${batches.length}번에 나눠 요약합니다.\n\n예상: ${estimateText(est)}\n(글자 수로 어림한 값이라 실제와 조금 달라요. 1M 토큰당 요금을 곱하면 대략의 비용이에요.)\n\n진행할까요?`,
+            `메시지 #${start}~#${end}를 ${batches.length}번에 나눠 요약합니다.\n\n예상: ${estimateText(est)}\n(글자 수로 어림한 값이라 실제와 조금 달라요. 1M 토큰당 요금을 곱하면 대략의 비용이에요.)\n\n진행할까요?${canBg ? '\n\n"백그라운드로"를 누르면 다른 채팅에서 대화하면서 요약할 수 있어요.' : ''}`,
+            canBg ? { customButtons: [{ text: '백그라운드로', result: 2, appendAtEnd: true }] } : {},
         );
+        if (ok === 2) return startBackgroundCompress({ asked: true });
         if (!ok) return;
     }
 
@@ -6193,71 +6361,108 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     const undoMark = beginUndoGroup(getMemory(true));
     try {
         await maybeSeedCast(chatId);
-        for (const batch of batches) {
+        // Several stretches at a time: the requests are what take the time, so a long run sends
+        // a few together and files the answers in story order. Each one is written against the
+        // memory as it was when its group started.
+        const usesProfile = !!taskProfile('compress');
+        let par = batches.length > 1 && usesProfile && !(s.previewBeforeSave && !auto) ? clampInt(s.compressParallel, 1, 4, 2) : 1;
+        const RATE_RE = /\b429\b|rate.?limit|too many requests|quota|resource.?exhausted|overloaded|\b503\b|\b529\b/i;
+        const startedAt = Date.now();
+        const eta = () => {
+            if (!done) return '';
+            const left = (batches.length - done) * ((Date.now() - startedAt) / done);
+            return left > 45000 ? ` · 약 ${Math.max(1, Math.round(left / 60000))}분 남음` : left > 0 ? ' · 곧 끝나요' : '';
+        };
+        let stopRun = false;
+        for (let w = 0; w < batches.length && !stopRun;) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
-            setProgress(`요약 중 ${done + 1}/${batches.length} (#${batch.from}~#${batch.to})`);
+            const wave = batches.slice(w, w + par);
+            w += wave.length;
+            const lastOf = wave[wave.length - 1];
+            setProgress(wave.length > 1
+                ? `요약 중 ${done + 1}~${done + wave.length}/${batches.length} (#${wave[0].from}~#${lastOf.to})${eta()}`
+                : `요약 중 ${done + 1}/${batches.length} (#${wave[0].from}~#${wave[0].to})${eta()}`);
             const memory = getMemory(true);
-            let summary = await summarizeBatch(memory, batch);
-            summary = await verifyAfterSummary(memory, batch, summary);
-            if (s.previewBeforeSave && !auto) {
-                let stop = false;
-                for (;;) {
-                    const choice = await previewEpisode(summary, batch);
-                    if (choice.action === 'retry') {
-                        setProgress(`다시 요약 중 (#${batch.from}~#${batch.to})`);
-                        summary = await summarizeBatch(memory, batch);
-                        continue;
+            const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
+            const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
+            const settled = wave.length > 1 ? await Promise.allSettled(wave.map(one)) : [await one(wave[0]).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }))];
+            for (let k = 0; k < wave.length; k++) {
+                const batch = wave[k];
+                // Sending several at once ran into the provider's limit: go one at a time from here.
+                if (settled[k].status === 'rejected' && wave.length > 1 && RATE_RE.test(errorDetail(settled[k].reason)) && !abortController.signal.aborted) {
+                    if (par > 1) logActivity(auto ? 'auto' : 'compress', 'API 한도에 걸려서 남은 구간은 하나씩 보내요', 'warn');
+                    par = 1;
+                    setProgress(`한도에 걸려 잠시 쉬었다가 다시 요약 중 (#${batch.from}~#${batch.to})`);
+                    await sleep(6000);
+                    settled[k] = await one(batch).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }));
+                }
+                // Stop at the first stretch that failed, after saving the ones before it.
+                if (settled[k].status === 'rejected') {
+                    if (dirty && stillSameChat(chatId)) { try { await persistChat(); dirty = false; } catch { /* reported below */ } }
+                    throw settled[k].reason;
+                }
+                let summary = settled[k].value;
+                if (s.previewBeforeSave && !auto) {
+                    let stop = false;
+                    for (;;) {
+                        const choice = await previewEpisode(summary, batch);
+                        if (choice.action === 'retry') {
+                            setProgress(`다시 요약 중 (#${batch.from}~#${batch.to})`);
+                            summary = await summarizeBatch(memory, batch);
+                            continue;
+                        }
+                        if (choice.action === 'stop') stop = true;
+                        else summary.node = choice.node;
+                        break;
                     }
-                    if (choice.action === 'stop') stop = true;
-                    else summary.node = choice.node;
-                    break;
+                    if (stop) { stopRun = true; break; }
                 }
-                if (stop) break;
-            }
-            const { node, ops, events, voices, hooks, changes } = summary;
-            if (!stillSameChat(chatId)) break;
-            markStarredNode(node, batch);
-            pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
-            const episodeId = newId();
-            addEvents(memory, events, batch, episodeId);
-            addShifts(memory, changes, batch, episodeId);
-            memory.timeline.push({
-                id: episodeId,
-                tier: 'episode',
-                from: batch.from,
-                to: batch.to,
-                title: node.title,
-                when: node.when || '',
-                text: node.text,
-                importance: node.importance,
-                keywords: node.keywords,
-                pinned: false,
-                condensed: 0,
-                includeHidden,
-                stale: !!node.stale,
-                starred: !!node.starred,
-                review: node.review || null,
-                verified: !!node.verified,
-                shiftScan: !!s.changesEnabled,
-            });
-            if (node.stale) gaps++;
-            if (node.review) reviews++;
-            applyLedgerOps(memory, ops, batch.to);
-            if (s.hooksEnabled) applyHookOps(memory, hooks, batch);
-            if (s.voiceEnabled) applyVoices(memory, voices, batch);
-            memory.cursor = batch.to;
-            tagMessages(rangeIndices(batch.from, batch.to), episodeId);
-            memory.timeline[memory.timeline.length - 1].msgCount = batch.to - batch.from + 1;
-            if (s.hideSummarized) {
-                const toHide = batch.indices.filter(i => !ctx().chat[i]?.is_system);
-                setHidden(toHide, true);
-                for (const i of toHide) {
-                    memory.hiddenRanges = addRange(memory.hiddenRanges, i, i);
-                    ctx().chat[i].extra.lm_hidden = true;
+                if (!stillSameChat(chatId)) { stopRun = true; break; }
+                const { node, ops, events, voices, hooks, changes } = summary;
+                markStarredNode(node, batch);
+                pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
+                const episodeId = newId();
+                addEvents(memory, events, batch, episodeId);
+                addShifts(memory, changes, batch, episodeId);
+                memory.timeline.push({
+                    id: episodeId,
+                    tier: 'episode',
+                    from: batch.from,
+                    to: batch.to,
+                    title: node.title,
+                    when: node.when || '',
+                    text: node.text,
+                    importance: node.importance,
+                    keywords: node.keywords,
+                    pinned: false,
+                    condensed: 0,
+                    includeHidden,
+                    stale: !!node.stale,
+                    starred: !!node.starred,
+                    review: node.review || null,
+                    verified: !!node.verified,
+                    shiftScan: !!s.changesEnabled,
+                });
+                if (node.stale) gaps++;
+                if (node.review) reviews++;
+                applyLedgerOps(memory, ops, batch.to);
+                if (s.hooksEnabled) applyHookOps(memory, hooks, batch, hooksShown);
+                if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
+                memory.cursor = batch.to;
+                tagMessages(rangeIndices(batch.from, batch.to), episodeId);
+                memory.timeline[memory.timeline.length - 1].msgCount = batch.to - batch.from + 1;
+                if (s.hideSummarized) {
+                    const toHide = batch.indices.filter(i => !ctx().chat[i]?.is_system);
+                    setHidden(toHide, true);
+                    for (const i of toHide) {
+                        memory.hiddenRanges = addRange(memory.hiddenRanges, i, i);
+                        ctx().chat[i].extra.lm_hidden = true;
+                    }
                 }
+                done++;
+                dirty = true;
             }
-            done++;
-            dirty = true;
+            if (!done) continue;
             // Writing a big chat file after every batch is what makes long runs stutter;
             // save every 20 seconds and once at the end instead.
             if (done === batches.length || Date.now() - lastSave > 20000) {
@@ -6267,7 +6472,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
             }
             refreshInjection();
             updateStatus();
-            if (s.autoCompact) await compactInternal(chatId, { force: false });
+            if (s.autoCompact && !stopRun) await compactInternal(chatId, { force: false });
             await sleep(0);
         }
         if (done) {
@@ -6627,7 +6832,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     const memNow = getMemory(false);
     const every = Math.max(1, Number(s.liveEvery) || 1);
     const sinceState = memNow ? repliesSince(stateAt(memNow), messageId) : 0;
-    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && (every <= 1 || doCheck || sinceState >= every);
+    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor() && (every <= 1 || doCheck || sinceState >= every);
     // A request that never came back used to leave the check "running" forever, so no later
     // reply was ever checked. Give up on it after the timeout.
     if (turnBusy && Date.now() - turnStartedAt > TURN_TIMEOUT_MS + 10000) turnBusy = false;
@@ -6784,6 +6989,10 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(String(op.cat || '').toLowerCase());
             });
             const before = ledgerSnapshot(memory, ops);
+            // "Nothing changed" is an answer too: the notes are up to date as of this reply, so
+            // the next memo waits its turn instead of asking again after every reply.
+            memory.ledger.scene = memory.ledger.scene || {};
+            memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, messageId);
             if (applyLedgerOps(memory, ops, messageId)) {
                 recordLiveTurn(memory, msg, messageId, ops, before);
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
@@ -7256,7 +7465,11 @@ function carryOver(memory) {
     (m.cast || []).forEach(member => {
         member.quotes.forEach(q => { if (q.at >= 0) q.at = -2; });
         member.growth.forEach(g => { g.at = -1; });
+        // Message numbers mean nothing in the new chat; keep only which term was the newer one.
+        const top = Math.max(0, ...(member.calls || []).filter(c => !c.manual).map(c => c.last ?? 0));
+        (member.calls || []).forEach(c => { c.first = -1; if (!c.manual) c.last = (c.last ?? 0) - top - 1; });
     });
+    if (m.ledger.scene) delete m.ledger.scene.at;
     Object.assign(m, { cursor: -1, hiddenRanges: [], history: [], opsSinceBackup: 0, tagVersion: 1 });
     return m;
 }
@@ -7537,7 +7750,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '1.9.94';
+const EXT_VERSION = '1.9.95';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9445,6 +9658,7 @@ function settingsHtml() {
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
           ${group('함께 챙길 것', '캐해·검수·복선')}
           ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
+          ${checkRow('addressEnabled', '호칭 기억', '캐릭터가 자기를 부르는 말(보쿠·오레·와타시·저…)과 남을 부르는 말(오마에·키미·○○ 군·애칭·별명)을 대사에서 모아 지키게 해요. 캐해 보존이 켜져 있어야 해요')}
           ${checkRow('previewBeforeSave', '저장 전에 미리보기', '직접 압축할 때마다 결과를 보고 고치거나 다시 요약해요. 자동 압축은 대화가 끊기지 않게 바로 저장해요')}
           ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약을 원본과 한 번 더 대조해서 지어낸 내용이나 빠진 중요 장면을 찾아요. 구간마다 API를 한 번 더 써요')}
           ${checkRow('hooksEnabled', '복선 추적', '나중에 회수될 암시·수수께끼·약속을 따로 모아 두고, 안 풀린 것은 AI가 잊지 않게 알려줘요. 기억장 → 복선 탭')}
@@ -9453,6 +9667,8 @@ function settingsHtml() {
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}
             ${numberRow('maxOutputTokens', '응답 최대 토큰', 256, 131072, '생각(추론) 모델은 8000 이상을 추천해요')}
             ${numberRow('retries', '재시도 횟수', 0, 10)}
+            ${numberRow('compressParallel', '전체 압축 때 동시에 요약할 구간 수', 1, 4, '추천 2. 구간을 몇 개씩 한꺼번에 보내서 전체 압축이 그만큼 빨리 끝나요. 요약 모델(연결 프로필)을 골랐을 때만 적용돼요. API 한도에 자주 걸리면 1로 낮추세요')}
+            ${numberRow('callTimeoutSec', '모델 응답 기다리는 시간 (초)', 0, 1200, '이 시간 안에 답이 없으면 끊고 다시 보내요. 0이면 끝까지 기다려요. 느린 모델이면 늘리세요')}
             ${checkRow('hideSummarized', '요약한 원본은 AI에게서 숨기기', '채팅창에는 흐리게 남고, 되돌리기로 복구돼요')}
             ${checkRow('stripHtml', 'HTML과 상태창 태그 빼고 요약')}
             ${checkRow('eventsEnabled', '사건도 따로 추출', '누가, 어디서, 무엇을, 왜. 회상 검색의 기본 단위가 돼요')}
@@ -10167,6 +10383,7 @@ function bindSettings(root) {
     });
     root.querySelector('#lm_live').addEventListener('click', (event) => {
         if (event.target.closest('[data-lm-embed-test]')) testEmbedding();
+        if (event.target.closest('[data-lm-bg-stop]')) stopBackgroundCompress();
     });
     root.querySelector('#lm_btn_embed_test').addEventListener('click', () => testEmbedding());
     root.querySelector('#lm_btn_google_recall')?.addEventListener('click', () => enableGoogleRecall());
@@ -10452,6 +10669,13 @@ function renderLive() {
     const s = getSettings();
     const memory = getMemory(false);
     const rows = [];
+
+    if (bgJob?.state === 'running' || bgJob?.state === 'stopping') {
+        const here = bgJob.chatId === ctx().getCurrentChatId();
+        rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝나면 그 채팅을 열 때 기억에 넣어요</span>`));
+    } else if (bgNotice && Date.now() - bgNotice.at < 6 * 3600 * 1000) {
+        rows.push(liveRow(bgNotice.level === 'err' ? 'err' : bgNotice.level === 'warn' ? 'warn' : 'on', '백그라운드 압축', `${esc(bgNotice.label)} · ${esc(bgNotice.text)}`, bgNotice.at));
+    }
 
     const tokens = memory ? estTokens(buildMemoryText(memory)) : 0;
     const inj = activity.last.inject;
@@ -10819,6 +11043,29 @@ function quoteRow(q, i) {
     </div>`;
 }
 
+// "깡: 깡 군" / "깡: 키사마 (화났을 때)", one per line.
+function callsToText(calls) {
+    return (calls || []).map(c => `${c.to}: ${c.term}${c.note ? ` (${c.note})` : ''}`).join('\n');
+}
+
+function textToCalls(text, old = []) {
+    const out = [];
+    for (const raw of String(text || '').split('\n')) {
+        const line = raw.trim();
+        if (!line) continue;
+        const m = line.match(/^(.+?)\s*(?:[:：]|→|->|=>)\s*(.+?)(?:\s*[（(]([^（()）]*)[)）])?$/);
+        if (!m) continue;
+        const to = m[1].trim();
+        const term = m[2].trim();
+        const note = (m[3] || '').trim();
+        if (!to || !term) continue;
+        const prev = old.find(c => normName(c.to) === normName(to) && normName(c.term) === normName(term));
+        // A line the user wrote or changed is theirs: it is not replaced or pushed out later.
+        out.push(prev ? { ...prev, note } : { to, term, note, first: -1, last: Number.MAX_SAFE_INTEGER, n: 1, manual: true });
+    }
+    return out;
+}
+
 function castCard(m) {
     return `
 <div class="lm-cast lm-item" data-cast-id="${esc(m.id)}">
@@ -10826,15 +11073,19 @@ function castCard(m) {
     ${selBox()}
     <input class="text_pole lm-cast-name lm-quiet lm-title" value="${esc(m.name)}" placeholder="이름" aria-label="이름">
     <span class="lm-ctl">
-      ${iconToggle('lm-lock', 'shield', '말투 자동 갱신 막기 (요약이 말투 설명을 바꾸지 않아요)', m.lockSpeech)}
+      ${iconToggle('lm-lock', 'shield', '말투·호칭 자동 갱신 막기 (요약이 말투 설명과 호칭을 바꾸지 않아요)', m.lockSpeech)}
       ${deleteButton()}
     </span>
   </div>
   ${m.aliases?.length ? `<p class="lm-hint lm-cast-alias">다른 이름: ${esc(m.aliases.join(', '))} (같은 인물로 합쳐 둔 이름이에요)</p>` : ''}
   <label class="lm-cast-field"><span class="lm-quiet-k">핵심 캐해</span><span class="lm-hint">요약이 절대 바꾸지 않는 기준이에요. AI가 늘 이 성격을 지켜요</span>
     <textarea class="text_pole lm-cast-core lm-quiet" rows="${m.core ? 4 : 2}" placeholder="성격, 가치관, 결점, 사람을 대하는 방식, 절대 하지 않을 일">${esc(m.core)}</textarea></label>
-  <label class="lm-cast-field"><span class="lm-quiet-k">말투 · 호칭</span>
-    <textarea class="text_pole lm-cast-speech lm-quiet" rows="2" placeholder="예: 반말, 1인칭 '나', 끝을 흐리는 버릇, 유저를 '선배'라고 부름">${esc(m.speech)}</textarea></label>
+  <label class="lm-cast-field"><span class="lm-quiet-k">말투</span>
+    <textarea class="text_pole lm-cast-speech lm-quiet" rows="2" placeholder="예: 반말, 끝을 흐리는 버릇, 화나면 말이 짧아짐">${esc(m.speech)}</textarea></label>
+  <div class="lm-cast-field lm-cast-address"><span class="lm-quiet-k">호칭</span><span class="lm-hint">실제 대사에 나온 말만 모아요. 직접 적은 건 요약이 바꾸지 않아요</span>
+    <label class="lm-addr-row"><span>자기를 부르는 말</span><input class="text_pole lm-cast-self lm-quiet" value="${esc(m.self || '')}" placeholder="예: 보쿠 · 오레 · 와타시 · 저 · 소인"></label>
+    <label class="lm-addr-row lm-addr-calls"><span>남을 부르는 말</span><textarea class="text_pole lm-cast-calls lm-quiet" rows="${Math.max(2, Math.min(6, (m.calls || []).length + 1))}" placeholder="한 줄에 하나 · 대상: 호칭 (언제)&#10;깡: 깡 군&#10;깡: 키사마 (화났을 때)&#10;미루: 오마에">${esc(callsToText(m.calls))}</textarea></label>
+  </div>
   <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요</span>
     <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 유저에게 처음으로 약한 모습을 보인 뒤 조금 더 솔직해짐">${esc(m.growth.map(g => g.text).join('\n'))}</textarea></label>
   <div class="lm-cast-field"><span class="lm-quiet-k">대사 샘플 ${m.quotes.length ? `<em>${m.quotes.length}</em>` : ''}</span><span class="lm-hint">실제로 한 말만 모아요. AI는 이 말투를 따라가되 그대로 반복하지 않아요</span>
@@ -11570,6 +11821,7 @@ function managerHtml(memory) {
       ${tool('lm_cast_extract', 'sparkle', '캐릭터 카드에서 캐해 정리', 'lm-toolbtn-accent', '카드 설명·성격·예시 대화를 읽고 핵심 캐해와 말투를 채워요. 이미 적힌 칸은 건드리지 않아요')}
       ${tool('lm_cast_harvest', 'ask', '원본 대사에서 말투 다시 모으기', '', '숨겨진 원본 메시지에서 캐릭터마다 대사를 골고루 뽑아 말투 설명과 대사 샘플을 채워요. 다시 요약하지 않아요')}
       ${tool('lm_cast_clean', 'ledger', '인물 기록 정리', '', '기록부 인물 항목에서 성격을 새로 규정한 표현을 걷어내요. 적용 전에 미리 보여줘요')}
+      ${tool('lm_address_table', 'table', '호칭표', '', '누가 누구를 뭐라고 부르는지 한눈에 봐요')}
       ${tool('lm_cast_add', 'plus', '인물 추가')}
     </div>
     <div class="lm-health" id="lm_cast_health">${castHealthHtml(memory)}</div>
@@ -11746,6 +11998,8 @@ function collectManager(root, memory) {
                 name: card.querySelector('.lm-cast-name').value.trim(),
                 core: card.querySelector('.lm-cast-core').value.trim(),
                 speech: card.querySelector('.lm-cast-speech').value.trim(),
+                self: (card.querySelector('.lm-cast-self')?.value ?? original.self ?? '').trim(),
+                calls: card.querySelector('.lm-cast-calls') ? textToCalls(card.querySelector('.lm-cast-calls').value, original.calls || []) : (original.calls || []),
                 lockSpeech: card.querySelector('.lm-lock').checked,
                 growth: card.querySelector('.lm-cast-growth').value.split('\n').map(t => t.trim()).filter(Boolean)
                     .map(text => ({ text, at: oldGrowth.get(text) ?? memory.cursor })),
@@ -12095,6 +12349,10 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             const row = qPin.closest('.lm-quote-row');
             row.classList.toggle('lm-q-pinned');
             qPin.classList.toggle('on', row.classList.contains('lm-q-pinned'));
+            return;
+        }
+        if (event.target.closest('#lm_address_table')) {
+            await openAddressTable(collectManager(root, memory));
             return;
         }
         if (event.target.closest('#lm_cast_add')) {
@@ -12536,10 +12794,12 @@ function openHooksText(memory, limit = 30) {
         .join('\n');
 }
 
-function applyHookOps(memory, ops, batch) {
+function applyHookOps(memory, ops, batch, shownThen = null) {
     if (!Array.isArray(ops)) return 0;
     memory.hooks = memory.hooks || [];
-    const shown = shownHooks(memory);
+    // H-numbers mean the list the model was shown. When several stretches were summarized at
+    // once, an earlier answer may have changed the list since.
+    const shown = shownThen || shownHooks(memory);
     const hookById = (raw) => {
         const id = String(raw || '').trim().replace(/^\[|\]$/g, '');
         const k = id.match(/^H(\d+)$/i);
@@ -13431,6 +13691,53 @@ async function toggleTranslation(root, btn) {
 
 function needsTranslation(memory) {
     return !sameLanguage(memoryLanguage(memory), 'Korean');
+}
+
+// ---------------------------------------------------------------- 호칭표
+// Who calls whom what, as one table: speakers down the side, the people they address across.
+function addressTableHtml(memory) {
+    const { name1 } = ctx();
+    const members = (memory.cast || []).filter(m => m.name && (m.self || m.calls?.length));
+    if (!members.length) return '<div class="lm-empty">아직 모인 호칭이 없어요. 압축하면 대사에서 저절로 모이고, 캐릭터 탭의 "원본에서 말투 다시 모으기"로 지난 대화에서 한 번에 모을 수도 있어요.</div>';
+    const targets = [];
+    const seen = new Set();
+    const add = (n) => { const k = normName(n); if (k && !seen.has(k)) { seen.add(k); targets.push(n); } };
+    if (members.some(m => (m.calls || []).some(c => normName(c.to) === normName(name1)))) add(name1);
+    for (const m of memory.cast || []) if (members.some(x => (x.calls || []).some(c => normName(c.to) === normName(m.name)))) add(m.name);
+    for (const m of members) for (const c of m.calls || []) add(c.to);
+    const cell = (m, to) => {
+        if (normName(m.name) === normName(to)) return '<td class="lm-addr-self">·</td>';
+        const list = (m.calls || []).filter(c => normName(c.to) === normName(to))
+            .sort((a, b) => (Number(!!a.note) - Number(!!b.note)) || ((b.last ?? -1) - (a.last ?? -1)));
+        if (!list.length) return '<td class="lm-addr-none"></td>';
+        return `<td>${list.map((c, i) => `<span class="lm-addr-term${i ? ' sub' : ''}">${esc(c.term)}${c.note ? `<em>${esc(c.note)}</em>` : ''}</span>`).join('')}</td>`;
+    };
+    const cards = members.map(m => {
+        const rows = targets.filter(t => (m.calls || []).some(c => normName(c.to) === normName(t)))
+            .map(t => `<div class="lm-addr-line"><span class="lm-addr-to">${esc(t)}</span><div class="lm-addr-terms">${cell(m, t).replace(/^<td[^>]*>|<\/td>$/g, '')}</div></div>`).join('');
+        return `<div class="lm-addr-card"><div class="lm-addr-who"><b>${esc(m.name)}</b>${m.self ? `<span class="lm-addr-me">자기: ${esc(m.self)}</span>` : ''}</div>${rows || '<span class="lm-hint">남을 부르는 말은 아직 없어요</span>'}</div>`;
+    }).join('');
+    return `
+<div class="lm-addr-wrap">
+  <table class="lm-addr-table">
+    <thead><tr><th>말하는 사람</th><th>자기</th>${targets.map(t => `<th>${esc(t)}에게</th>`).join('')}</tr></thead>
+    <tbody>${members.map(m => `<tr><th>${esc(m.name)}</th><td class="lm-addr-me">${esc(m.self || '')}</td>${targets.map(t => cell(m, t)).join('')}</tr>`).join('')}</tbody>
+  </table>
+</div>
+<div class="lm-addr-cards">${cards}</div>`;
+}
+
+async function openAddressTable(memory = getMemory(false)) {
+    if (!memory) return toastr.info('채팅을 먼저 열어 주세요.');
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<div class="lm-root lm-manager lm-addr">
+  <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>호칭표</h3></div>
+  <p class="lm-hint lm-pane-intro">가로줄의 인물이 세로줄의 인물을 부르는 말이에요. 작은 글씨는 그 말을 쓰는 때예요. 고치려면 캐릭터 탭의 '호칭' 칸에서 바꾸세요.</p>
+  ${addressTableHtml(memory)}
+</div>`;
+    applyThemeMode(wrap.firstElementChild);
+    const c = ctx();
+    await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: false, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
 async function openRelationMap(memory = getMemory(false)) {
@@ -14424,6 +14731,8 @@ function registerCommands() {
     simple('lm-fix', '말로 기억을 고칩니다. 예: <code>/lm-fix 지금은 3월이야</code>. 고칠 곳을 먼저 보여주고 확인하면 고쳐요.', async (v) => { await fixMemoryByWords(v); return ''; });
     simple('lm-bible', '인물·설정·줄거리·타임라인·기록부를 스토리 바이블(.md)로 내려받습니다.', () => { downloadStoryBible(); return ''; });
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
+    simple('lm-compress-bg', '지금 채팅을 백그라운드에서 압축합니다. 시작한 뒤 다른 채팅으로 가도 계속돼요.', async () => { await startBackgroundCompress(); return ''; });
+    simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
     simple('lm-relations', '기록부의 관계 항목으로 인물 관계도를 그립니다.', () => { openRelationMap(); return ''; });
@@ -14839,6 +15148,8 @@ function storyBibleMarkdown(memory) {
             out.push(`### ${m.name}${m.aliases?.length ? ` (${m.aliases.join(', ')})` : ''}`, '');
             if (m.core) out.push(m.core, '');
             if (m.speech) out.push(`- 말투: ${m.speech}`);
+            if (m.self) out.push(`- 자기를 부르는 말: ${m.self}`);
+            for (const c of m.calls || []) out.push(`- ${c.to}에게: ${c.term}${c.note ? ` (${c.note})` : ''}`);
             for (const q of (m.quotes || []).slice(0, 3)) out.push(`- ❝${typeof q === 'string' ? q : q.text}❞`);
             out.push('');
         }
@@ -14872,6 +15183,274 @@ function downloadStoryBible(memory = getMemory(false)) {
     downloadFile(`elephant-bible-${fileSafe(ctx().getCurrentChatId())}.md`, storyBibleMarkdown(memory), 'text/markdown');
 }
 
+// ---------------------------------------------------------------- compress in the background
+// "다른 채팅 하면서 이 채팅 요약": the job works on a copy of the chat taken when it starts,
+// inside a hidden frame that runs a second copy of this script against that copy. Nothing in
+// SillyTavern knows about it, so the user can open any other chat. The finished memory is
+// kept on this device and put into the chat the next time it is open (right away if it still
+// is). The chat itself is only written while it is open, the same way a normal compress does.
+const SELF_URL = (() => {
+    try {
+        const m = String(new Error().stack || '').match(/(https?:\/\/[^\s()]+\/index\.js)/);
+        if (m) return m[1];
+    } catch { /* below */ }
+    try {
+        return [...document.scripts].map(x => x.src).find(src => /\/index\.js(\?|$)/.test(src) && /elephant|long.?memory/i.test(src)) || '';
+    } catch { return ''; }
+})();
+
+let bgJob = null;      // the running job: { chatId, label, frame, win, total, baseCursor, state, timer, lastSaved }
+let bgNotice = null;   // the last finished job, for the status row
+
+function bgKey(chatId) {
+    return `lm_bg_${hashString(String(chatId))}`;
+}
+
+function bgRunningFor(chatId = ctx().getCurrentChatId?.()) {
+    return !!bgJob && bgJob.state === 'running' && bgJob.chatId === chatId;
+}
+
+// What a compress or an edit in the memory book changes. (Character notes are left out: opening
+// a chat can fill them in from the card, which is not a change the user made.)
+function memoryFingerprint(memory) {
+    if (!memory) return '';
+    return String(hashString(JSON.stringify([
+        memory.cursor,
+        memory.saga?.text || '',
+        (memory.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
+        (memory.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
+    ])));
+}
+
+function messageHashes(chat, upTo) {
+    const out = [];
+    for (let i = 0; i <= upTo && i < chat.length; i++) out.push(hashString(String(chat[i]?.mes ?? '')));
+    return out;
+}
+
+// For the copy of this script that runs inside the frame.
+function detachedStatus() {
+    const memory = getMemory(false);
+    return { busy, progress: activity.progress || '', cursor: memory?.cursor ?? -1 };
+}
+
+function bgSnapshot(job) {
+    const memory = job.win.getMemory(false);
+    if (!memory) return null;
+    const { history, ...data } = memory;
+    return {
+        chatId: job.chatId,
+        label: job.label,
+        at: Date.now(),
+        baseLen: job.baseLen,
+        baseCursor: job.baseCursor,
+        baseFp: job.baseFp,
+        hashes: job.hashes.slice(0, memory.cursor + 1),
+        memory: JSON.parse(JSON.stringify(data)),
+    };
+}
+
+async function bgSave(result) {
+    try { await store()?.setItem(bgKey(result.chatId), result); } catch (err) { console.warn(LOG_PREFIX, 'background result not stored', err); }
+}
+
+async function startBackgroundCompress({ asked = false } = {}) {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    if (busy) return toastr.warning('이미 작업 중입니다.');
+    if (bgJob?.state === 'running') return toastr.info(`지금 "${bgJob.label}" 채팅을 백그라운드에서 압축하고 있어요. 끝난 뒤에 다시 눌러 주세요.`, APP_NAME, { timeOut: 8000 });
+    if (!SELF_URL) return toastr.warning('이 브라우저에서는 백그라운드 압축을 시작할 수 없어요. 보통 압축을 써 주세요.');
+    const { start, end, count } = unsummarizedRange();
+    const batches = count > 0 ? planBatches(start, end) : [];
+    if (!batches.length) return toastr.info(`압축할 메시지가 없습니다. (최근 ${getSettings().keepRecent}개는 원본 유지)`);
+    const c = SillyTavern.getContext();
+    const label = c.groupId ? (c.groups?.find(g => g.id === c.groupId)?.name || '그룹') : (c.name2 || '채팅');
+    const est = estimateCompress(batches);
+    const ok = asked || await lmConfirm('백그라운드로 압축',
+        `<p><b>${esc(label)}</b> 채팅의 #${start}~#${end}를 ${batches.length}구간으로 요약해요. 예상: ${estimateText(est)}</p>
+<p>시작한 뒤에는 다른 채팅으로 가서 대화해도 계속돼요. 끝나면 알려 드리고, 이 채팅을 열었을 때 기억에 넣어요.</p>
+<p class="lm-hint">실리태번 탭은 열어 두세요. 탭을 닫으면 그때까지 끝난 구간만 남아요. 요약이 도는 동안 이 채팅의 기억은 고치지 않는 게 좋아요.</p>`,
+        { okButton: '백그라운드로 시작', cancelButton: '그만두기' });
+    if (!ok) return;
+
+    const chatId = c.getCurrentChatId();
+    const chat = structuredClone(c.chat.map(m => ({ ...m, swipes: undefined, swipe_info: undefined })));
+    const meta = structuredClone(c.chatMetadata || {});
+    const settings = structuredClone(getSettings());
+    Object.assign(settings, { previewBeforeSave: false, vectorEnabled: false, webFont: false, quickButton: false, checkContradictions: false, liveStateUpdate: false, autoBackupEvery: 0, autoCompress: false });
+    const name1 = c.name1;
+    const name2 = c.name2;
+    const fixed = {
+        chat,
+        chatMetadata: meta,
+        name1,
+        name2,
+        characterId: c.characterId,
+        groupId: c.groupId,
+        extensionSettings: new Proxy({}, { get: (_t, k) => (k === MODULE ? settings : SillyTavern.getContext().extensionSettings[k]), has: (_t, k) => k === MODULE || k in SillyTavern.getContext().extensionSettings }),
+        getCurrentChatId: () => chatId,
+        saveSettingsDebounced() {},
+        saveMetadataDebounced() {},
+        async saveMetadata() {},
+        async saveChat() {},
+        setExtensionPrompt() {},
+        eventSource: { on() {}, once() {}, removeListener() {}, emit: async () => {} },
+        substituteParams: (t) => String(t ?? '').replace(/\{\{user\}\}/gi, name1 || '').replace(/\{\{char\}\}/gi, name2 || ''),
+        Popup: Object.assign(function Popup() { this.show = async () => null; }, { show: { confirm: async () => true, input: async () => null, text: async () => null } }),
+        callGenericPopup: async () => null,
+        executeSlashCommandsWithOptions: async () => ({}),
+        loader: null,
+    };
+    // Anything else (model calls, request headers, world info, the character list) is the real thing.
+    const fake = new Proxy(fixed, { get: (t, k) => (k in t ? t[k] : SillyTavern.getContext()[k]) });
+
+    const frame = document.createElement('iframe');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.tabIndex = -1;
+    frame.style.cssText = 'position:fixed;width:0;height:0;border:0;visibility:hidden;';
+    document.body.appendChild(frame);
+    const win = frame.contentWindow;
+    const errors = [];
+    const quiet = () => ({ hide() {}, remove() {} });
+    win.__LM_DETACHED__ = true;
+    win.SillyTavern = { getContext: () => fake, libs: SillyTavern.libs };
+    win.toastr = { success: quiet, info: quiet, warning: (m, t) => { errors.push(`${t || ''} ${m || ''}`.trim()); return quiet(); }, error: (m, t) => { errors.push(`${t || ''} ${m || ''}`.trim()); return quiet(); }, clear() {}, remove() {} };
+    win.moment = globalThis.moment;
+    try {
+        await new Promise((resolve, reject) => {
+            const sc = win.document.createElement('script');
+            sc.src = SELF_URL;
+            sc.onload = resolve;
+            sc.onerror = () => reject(new Error('스크립트를 불러오지 못했어요'));
+            (win.document.head || win.document.documentElement).appendChild(sc);
+        });
+        if (typeof win.runCompress !== 'function' || typeof win.getMemory !== 'function') throw new Error('백그라운드 작업을 준비하지 못했어요');
+    } catch (err) {
+        frame.remove();
+        return reportError('백그라운드 압축을 시작하지 못했어요', err);
+    }
+
+    const baseMemory = getMemory(true);
+    const job = bgJob = {
+        chatId, label, frame, win, errors,
+        total: batches.length,
+        baseLen: chat.length,
+        baseCursor: baseMemory.cursor,
+        baseFp: memoryFingerprint(baseMemory),
+        hashes: messageHashes(chat, end),
+        target: end,
+        state: 'running',
+        startedAt: Date.now(),
+        lastSaved: baseMemory.cursor,
+        progress: '',
+    };
+    bgNotice = null;
+    logActivity('compress', `백그라운드 압축 시작 · ${label} · #${start}~#${end} (${batches.length}구간)`);
+    toastr.info('백그라운드에서 압축을 시작했어요. 다른 채팅으로 가도 계속돼요.', APP_NAME);
+    // Keep what is done so far, so closing the tab loses only the stretch in progress.
+    job.timer = setInterval(() => {
+        try {
+            const st = win.detachedStatus();
+            job.progress = st.progress;
+            if (st.cursor > job.lastSaved) {
+                job.lastSaved = st.cursor;
+                const snap = bgSnapshot(job);
+                if (snap) bgSave({ ...snap, partial: true });
+            }
+        } catch { /* frame is going away */ }
+        renderLive();
+    }, 2000);
+    renderLive();
+    updateStatus();
+
+    win.runCompress({ all: true, skipGaps: true }).catch(err => errors.push(errorDetail(err))).then(async () => {
+        clearInterval(job.timer);
+        let result = null;
+        try { result = bgSnapshot(job); } catch (err) { errors.push(errorDetail(err)); }
+        try { frame.remove(); } catch { /* gone */ }
+        const stopped = job.state === 'stopping';
+        const advanced = !!result && result.memory.cursor > job.baseCursor;
+        job.state = 'done';
+        bgJob = null;
+        const reached = result?.memory.cursor ?? job.baseCursor;
+        const whole = reached >= job.target;
+        if (!advanced) {
+            bgNotice = { label, text: stopped ? '중지했어요. 끝난 구간이 없어요' : `끝내지 못했어요${errors.length ? ` · ${errors[errors.length - 1].replace(/<[^>]+>/g, ' ').slice(0, 120)}` : ''}`, level: 'err', at: Date.now() };
+            try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
+            logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
+            if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
+            renderLive();
+            return;
+        }
+        await bgSave(result);
+        const tail = whole ? '' : stopped ? ' (중지해서 여기까지만)' : ` (#${reached}까지만 끝났어요${errors.length ? `: ${errors[errors.length - 1].replace(/<[^>]+>/g, ' ').slice(0, 100)}` : ''})`;
+        if (ctx().getCurrentChatId?.() === chatId) {
+            // Another job may be running in this chat right now; try again a few times.
+            let applied = await applyBackgroundResult({ quiet: false });
+            for (let k = 0; k < 6 && !applied && ctx().getCurrentChatId?.() === chatId && busy; k++) {
+                await sleep(5000);
+                applied = await applyBackgroundResult({ quiet: false });
+            }
+            if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
+        } else {
+            bgNotice = { label, text: `요약이 끝났어요${tail}. 그 채팅을 열면 기억에 넣어요`, level: whole ? 'ok' : 'warn', at: Date.now(), chatId };
+            toastr.success(`${esc(label)} 채팅 요약이 끝났어요${esc(tail)}. 그 채팅을 열면 기억에 넣어요.`, APP_NAME, { timeOut: 12000 });
+            logActivity('compress', `백그라운드 압축 끝 · ${label}${tail}`);
+        }
+        renderLive();
+        updateStatus();
+    });
+}
+
+function stopBackgroundCompress() {
+    if (!bgJob || bgJob.state !== 'running') return;
+    bgJob.state = 'stopping';
+    try { bgJob.win.runStop({ quiet: true }); } catch { /* frame gone */ }
+    toastr.info('백그라운드 압축을 멈추는 중이에요. 끝난 구간은 남아요.', APP_NAME);
+    renderLive();
+}
+
+// Puts a finished background result into the open chat, if there is one for it and the chat
+// still is what the job summarized.
+async function applyBackgroundResult({ quiet = true } = {}) {
+    const lf = store();
+    if (!lf || !hasChat() || globalThis.__LM_DETACHED__) return false;
+    const chatId = ctx().getCurrentChatId();
+    if (bgRunningFor(chatId) || bgJob?.state === 'stopping') return false;
+    let result = null;
+    try { result = await lf.getItem(bgKey(chatId)); } catch { return false; }
+    if (!result || result.chatId !== chatId || !result.memory) return false;
+    if (ctx().getCurrentChatId() !== chatId || busy) return false;
+    const drop = async () => { try { await lf.removeItem(bgKey(chatId)); } catch { /* fine */ } };
+    const memory = getMemory(true);
+    const { chat } = ctx();
+    const cursor = result.memory.cursor;
+    if (cursor <= memory.cursor) { await drop(); return false; }
+    // The messages it summarized must still be there, unchanged.
+    const same = chat.length > cursor && result.hashes.every((h, i) => hashString(String(chat[i]?.mes ?? '')) === h);
+    if (!same) {
+        await drop();
+        toastr.warning('백그라운드로 요약한 뒤에 그 구간의 메시지가 바뀌거나 지워져서, 그 요약은 넣지 않았어요. 다시 압축해 주세요.', APP_NAME, { timeOut: 12000 });
+        logActivity('compress', '백그라운드 압축 결과를 넣지 않았어요: 요약한 메시지가 그 뒤에 바뀌었어요', 'warn');
+        return false;
+    }
+    if (memoryFingerprint(memory) !== result.baseFp) {
+        const ok = await lmConfirm('백그라운드 압축 결과',
+            `<p>백그라운드 압축이 도는 동안 이 채팅의 기억이 바뀌었어요. 결과를 넣으면 그 사이 바꾼 내용은 백그라운드 결과로 바뀌어요.</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
+            { okButton: '결과 넣기', cancelButton: '버리기' });
+        if (!ok) { await drop(); return false; }
+        if (ctx().getCurrentChatId() !== chatId) return false;
+    }
+    // Usage counted in this chat meanwhile is kept on top of what the job used.
+    await restoreMemory(result.memory, `백그라운드 압축 #${result.baseCursor + 1}-#${cursor}`);
+    await drop();
+    if (bgNotice?.chatId === chatId) bgNotice = null;
+    decorateAll();
+    logActivity('compress', `백그라운드 압축 결과를 기억에 넣었어요 · #${result.baseCursor + 1}~#${cursor}${result.partial ? ' (끝난 구간까지)' : ''}`);
+    toastr.success(`백그라운드에서 요약한 #${result.baseCursor + 1}~#${cursor}를 기억에 넣었어요.`, APP_NAME, { timeOut: quiet ? 6000 : 9000 });
+    renderLive();
+    return true;
+}
+
 // ---------------------------------------------------------------- button by the chat input
 // The extension panel is far away on a phone. A small button next to the input opens the
 // things people use while chatting.
@@ -14880,6 +15459,7 @@ function quickMenuItems() {
     const pending = memory ? unsummarizedRange().count : null;
     return [
         ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
+        ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgJob?.state === 'running' ? toastr.info(`"${bgJob.label}" 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
         ['manager', 'book', '기억장', () => openManager()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
@@ -14968,6 +15548,7 @@ function addWandMenu() {
         menu.appendChild(item);
     };
     make('lm_wand_compress', 'fa-feather-pointed', '코끼리: 기억 압축', () => runCompress({ all: false }));
+    make('lm_wand_bg', 'fa-layer-group', '코끼리: 백그라운드로 압축', () => startBackgroundCompress());
     make('lm_wand_manager', 'fa-book-open', '코끼리: 기억장 열기', () => openManager());
     make('lm_wand_ask', 'fa-circle-question', '코끼리에게 묻기', () => openAsk());
     make('lm_wand_fix', 'fa-pen-to-square', '코끼리: 말로 기억 고치기', () => fixMemoryByWords());
@@ -14979,6 +15560,7 @@ function addWandMenu() {
 function onChatChanged() {
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
+    setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
     // Work started for the previous chat must not keep running (or holding locks) in this one.
     turnController?.abort();
     pendingTurn = null;
@@ -15141,6 +15723,8 @@ function guarded(label, fn) {
 }
 
 (function init() {
+    // A copy running inside the background frame only lends its functions.
+    if (globalThis.__LM_DETACHED__) return;
     getSettings();
     try { checkLocalEmbedCrash(); } catch (err) { console.warn(LOG_PREFIX, 'local embed check failed', err); }
     const { eventSource, event_types } = ctx();
