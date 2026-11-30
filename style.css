@@ -2818,3 +2818,64 @@
 .lm-addr-to { color: var(--lm-muted); overflow-wrap: anywhere; }
 .lm-addr-to::after { content: '에게'; }
 @media (max-width: 640px) { .lm-addr-wrap { display: none; } .lm-addr-cards { display: grid; } }
+
+/* ---- relationship chart v2: round faces, name and role pills, one line style per kind ---- */
+.lm-root .lm-rel-frame .lm-rel-stage {
+    background:
+        radial-gradient(circle, color-mix(in srgb, var(--lm-line-strong) 70%, transparent) 1.1px, transparent 1.4px) 0 0 / 20px 20px,
+        var(--lm-sunken);
+}
+.lm-root .lm-rel-node .lm-rel-halo { fill: var(--lm-card); stroke: var(--lm-line); stroke-width: 1; filter: drop-shadow(0 2px 4px rgba(28, 24, 36, .18)); transition: stroke .2s; }
+.lm-root .lm-rel-node .lm-rel-face { stroke: none; }
+.lm-root .lm-rel-node.me .lm-rel-halo,
+.lm-root .lm-rel-node.hub .lm-rel-halo { stroke: var(--lm-accent); stroke-width: 2.5; }
+.lm-root .lm-rel-node.picked .lm-rel-halo,
+.lm-root .lm-rel-node:focus-visible .lm-rel-halo { stroke: var(--lm-accent); stroke-width: 3.5; }
+.lm-root .lm-rel-node .lm-rel-initial { fill: #2B2733; font-size: 20px; font-weight: 800; stroke: none; pointer-events: none; }
+.lm-root .lm-rel-node rect.lm-rel-namebg { fill: var(--lm-card); stroke: var(--lm-line-strong); stroke-width: 1.2; filter: drop-shadow(0 1px 2px rgba(28, 24, 36, .14)); }
+.lm-root .lm-rel-node.me rect.lm-rel-namebg { fill: var(--lm-card); stroke: var(--lm-accent); }
+.lm-root .lm-rel-node .lm-rel-name { fill: var(--lm-text); font-size: 14px; font-weight: 800; stroke: none; }
+.lm-root .lm-rel-node.me .lm-rel-name { fill: var(--lm-text); }
+.lm-root .lm-rel-node rect.lm-rel-rolebg { fill: color-mix(in srgb, var(--lm-sunken) 70%, var(--lm-card)); stroke: var(--lm-line-strong); stroke-width: 1; stroke-dasharray: 3 3; filter: none; }
+.lm-root .lm-rel-node .lm-rel-role { fill: var(--lm-muted); font-size: 12px; font-weight: 600; pointer-events: none; }
+
+.lm-root .lm-rel-edge .lm-rel-line { stroke: var(--lm-tone); stroke-width: 2.6; opacity: .9; stroke-linecap: round; stroke-linejoin: round; }
+.lm-root .lm-rel-edge.tone-crush .lm-rel-line { stroke-dasharray: 8 6; }
+.lm-root .lm-rel-edge.tone-work .lm-rel-line { stroke-dasharray: .1 7; stroke-width: 3.4; }
+.lm-root .lm-rel-edge.tone-complicated .lm-rel-line { stroke-dasharray: 10 5 2 5; }
+.lm-root .lm-rel-edge.tone-other .lm-rel-line { stroke-dasharray: 2 5; }
+.lm-root .lm-rel-edge.imp-4 .lm-rel-line,
+.lm-root .lm-rel-edge.imp-5 .lm-rel-line { stroke-width: 3.2; opacity: 1; }
+.lm-root .lm-rel-edge.closed .lm-rel-line { opacity: .35; }
+.lm-root .lm-rel-edge.lit .lm-rel-line { opacity: 1; stroke-width: 4; }
+
+.lm-root .lm-rel-tag rect { fill: var(--lm-card); stroke: var(--lm-tone); stroke-width: 1.6; filter: drop-shadow(0 1px 3px rgba(28, 24, 36, .16)); }
+.lm-root .lm-rel-tag text { fill: color-mix(in srgb, var(--lm-tone) 82%, var(--lm-text)); font-size: 14px; font-weight: 800; letter-spacing: -0.01em; }
+.lm-root .lm-rel-ico { color: var(--lm-tone); }
+.lm-root .lm-rel-ico .f { fill: currentColor; stroke: none; }
+.lm-root .lm-rel-ico .s { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.lm-root .lm-rel-tag.lit rect { fill: var(--lm-tone); }
+.lm-root .lm-rel-tag.lit text { fill: var(--lm-card); }
+.lm-root .lm-rel-tag.lit .lm-rel-ico { color: var(--lm-card); }
+.lm-root .lm-rel-tag:focus-visible rect { stroke-width: 3; }
+.lm-root .lm-rel-tag { outline: none; }
+
+.lm-root .lm-rel-legend { gap: 8px 16px; font-size: 12.5px; }
+.lm-root .lm-rel-legend > span { display: inline-flex; align-items: center; gap: 5px; color: var(--lm-text); font-weight: 600; }
+.lm-root .lm-rel-legend svg .lm-rel-line { fill: none; stroke: var(--lm-tone); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.lm-root .lm-rel-legend i { display: none; }
+
+.lm-root .lm-rel-wire-tag { display: inline-flex; align-items: center; gap: 5px; background: var(--lm-card); border-width: 1.5px; }
+.lm-root .lm-rel-wire-tag svg { flex: 0 0 auto; }
+.lm-root .lm-rel-card.tone-work .lm-rel-wire-line { background: radial-gradient(circle, currentColor 1.4px, transparent 1.8px) 0 50% / 7px 4px repeat-x; height: 4px; }
+.lm-root .lm-rel-card.tone-rival .lm-rel-wire-line { height: 8px; background: linear-gradient(135deg, transparent 35%, currentColor 35% 52%, transparent 52%) 0 0 / 8px 8px repeat-x, linear-gradient(45deg, transparent 48%, currentColor 48% 65%, transparent 65%) 4px 0 / 8px 8px repeat-x; }
+.lm-root .lm-rel-card.tone-hostile .lm-rel-wire-line { height: 6px; background: radial-gradient(circle at 50% 100%, transparent 3px, currentColor 3.2px 4.6px, transparent 4.8px) 0 0 / 10px 6px repeat-x; }
+.lm-root .lm-rel-svg.lm-rel-sm .lm-rel-tag text { font-size: 17px; }
+.lm-root .lm-rel-svg.lm-rel-sm .lm-rel-name { font-size: 17px; }
+.lm-root .lm-rel-svg.lm-rel-sm .lm-rel-role { font-size: 14.5px; }
+.lm-root .lm-rel-svg.lm-rel-sm .lm-rel-initial { font-size: 24px; }
+@media (max-width: 600px) {
+    .lm-root .lm-rel-under { flex-direction: column; align-items: stretch; }
+    .lm-root .lm-rel-under .lm-rel-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; margin: 2px 0 0; }
+    .lm-root .lm-rel-under .lm-rel-zoom { align-self: flex-end; }
+}
