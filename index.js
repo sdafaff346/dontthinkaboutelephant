@@ -8824,7 +8824,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.0.2';
+const EXT_VERSION = '2.0.3';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -14225,7 +14225,7 @@ function fitLabel(text, max = 170) {
 // After a translation swaps caption text: shorten again and resize each caption's pill.
 function fitRelationTags(root) {
     root.querySelectorAll('.lm-rel-tag').forEach(g => {
-        const text = g.querySelector('text');
+        const text = g.querySelector('text[data-tr]');
         const rect = g.querySelector('rect');
         if (!text || !rect) return;
         const full = text.textContent;
@@ -14233,10 +14233,14 @@ function fitRelationTags(root) {
         text.textContent = short;
         const title = g.querySelector('title');
         if (title) title.textContent = full;
-        const w = labelWidth(short) + 18;
-        const cx = Number(text.getAttribute('x'));
-        rect.setAttribute('x', (cx - w / 2).toFixed(1));
+        const w = labelWidth(short) + 40;
+        const cx = Number(rect.getAttribute('x')) + Number(rect.getAttribute('width')) / 2;
+        const leftX = cx - w / 2;
+        rect.setAttribute('x', leftX.toFixed(1));
         rect.setAttribute('width', w.toFixed(1));
+        text.setAttribute('x', (leftX + 30).toFixed(1));
+        const ico = g.querySelector('g.lm-rel-ico');
+        if (ico) ico.setAttribute('transform', ico.getAttribute('transform').replace(/translate\([\d.-]+/, `translate(${(leftX + 11).toFixed(1)}`));
     });
 }
 
@@ -14293,7 +14297,7 @@ function egoGraph(graph, key) {
     return { nodes, edges, center: key };
 }
 
-function relationLayout(graph, size) {
+function relationLayout(graph, size, tall = false) {
     const pos = new Map();
     const list = [...graph.nodes].sort((a, b) => b.deg - a.deg);
     if (!list.length) return pos;
@@ -14301,8 +14305,13 @@ function relationLayout(graph, size) {
     // Two people: side by side with room for a caption on each line, which reads better than
     // one above the other on a narrow phone.
     if (list.length === 2) {
-        pos.set(list[0].key, { x: c - 170, y: c });
-        pos.set(list[1].key, { x: c + 170, y: c });
+        if (tall) {
+            pos.set(list[0].key, { x: c, y: c - 150 });
+            pos.set(list[1].key, { x: c, y: c + 150 });
+        } else {
+            pos.set(list[0].key, { x: c - 170, y: c });
+            pos.set(list[1].key, { x: c + 170, y: c });
+        }
         return pos;
     }
     const me = normName(ctx().name1 || '');
@@ -14326,7 +14335,9 @@ function relationLayout(graph, size) {
     const place = (order) => {
         order.forEach((n, i) => {
             const a = start + (i * 2 * Math.PI) / order.length;
-            pos.set(n.key, { x: c + r * Math.cos(a), y: c + r * Math.sin(a) });
+            // A phone screen is tall: an upright oval keeps the chart narrow, so it is scaled
+            // down less and its writing stays readable.
+            pos.set(n.key, tall ? { x: c + r * (order.length <= 5 ? 1.1 : 0.82) * Math.cos(a), y: c + r * (order.length <= 5 ? 1.15 : 1.38) * Math.sin(a) } : { x: c + r * Math.cos(a), y: c + r * Math.sin(a) });
         });
     };
     // Fewer crossings and no line straight through the person in the middle: try swapping
@@ -14373,25 +14384,109 @@ function relationLayout(graph, size) {
     return pos;
 }
 
+// Each kind of relationship is told apart by the line itself, not by color alone: hearts at the
+// ends for love, a dashed line for a crush, a zigzag for rivals, a wave for hostility, dots for
+// work, a dash-dot for "complicated". A small drawn icon sits in each caption.
+const REL_ICON_PATHS = {
+    love: '<path d="M6 10.4 1.9 6.4a2.5 2.5 0 0 1 4.1-3.1 2.5 2.5 0 0 1 4.1 3.1Z" class="f"/>',
+    crush: '<path d="M6 10.4 1.9 6.4a2.5 2.5 0 0 1 4.1-3.1 2.5 2.5 0 0 1 4.1 3.1Z" class="s"/>',
+    family: '<path d="M1.8 6.2 6 2.2l4.2 4M3 5.4v5h6v-5" class="s"/>',
+    friend: '<path d="m6 1.4 1.4 3 3.2.3-2.4 2.1.7 3.2L6 8.4 3.1 10l.7-3.2-2.4-2.1 3.2-.3Z" class="f"/>',
+    ally: '<path d="M6 1.4 10 3v3c0 2.4-1.8 4-4 4.8C3.8 10 2 8.4 2 6V3Z" class="f"/>',
+    rival: '<path d="M7 .9 2.6 6.9h3.2l-.9 4.2 4.5-6.1H6.2Z" class="f"/>',
+    hostile: '<path d="m2.6 2.6 6.8 6.8m0-6.8-6.8 6.8" class="s"/>',
+    work: '<path d="M2 4.2h8v6H2zM4.4 4.2V2.6h3.2v1.6" class="s"/>',
+    complicated: '<path d="M1.6 6c1.2-3.2 3.2-3.2 4.4 0s3.2 3.2 4.4 0c-1.2-3.2-3.2-3.2-4.4 0s-3.2 3.2-4.4 0Z" class="s"/>',
+    other: '<circle cx="6" cy="6" r="2.4" class="f"/>',
+};
+const REL_ROLE = { love: '연인', crush: '짝사랑·호감', family: '가족', friend: '친구', ally: '동료', rival: '라이벌', hostile: '적', work: '일·계약', complicated: '복잡한 사이' };
+
+function relIconSvg(tone, size = 14) {
+    return `<svg class="lm-rel-ico tone-${tone}" viewBox="0 0 12 12" width="${size}" height="${size}" aria-hidden="true">${REL_ICON_PATHS[tone] || REL_ICON_PATHS.other}</svg>`;
+}
+
+// Soft fills for the round faces, picked from the name so a person keeps their color.
+const REL_FACES = ['#F7C6D6', '#C7E2F7', '#D8CCF6', '#FFD7B3', '#CBEBC6', '#FBE7A3', '#F3C7EA', '#BFE5E1', '#E8D6C3'];
+function relFace(key) {
+    let h = 0;
+    for (const ch of String(key)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+    return REL_FACES[h % REL_FACES.length];
+}
+
+// First letter shown in the face: the first syllable / kanji / letter of the name.
+function relInitial(name) {
+    const first = [...String(name || '').trim()][0] || '?';
+    return /[a-z]/i.test(first) ? first.toUpperCase() : first;
+}
+
+// A path along the quadratic curve s0 -> c -> e0, drawn plain, as a zigzag or as a wave. The
+// first and last bit stay straight so the end markers sit cleanly.
+function relPath(s0, c, e0, shape) {
+    const pt = (u) => ({
+        x: (1 - u) * (1 - u) * s0.x + 2 * (1 - u) * u * c.x + u * u * e0.x,
+        y: (1 - u) * (1 - u) * s0.y + 2 * (1 - u) * u * c.y + u * u * e0.y,
+    });
+    if (shape !== 'zigzag' && shape !== 'wave') {
+        return `M${s0.x.toFixed(1)} ${s0.y.toFixed(1)} Q${c.x.toFixed(1)} ${c.y.toFixed(1)} ${e0.x.toFixed(1)} ${e0.y.toFixed(1)}`;
+    }
+    const len = Math.hypot(e0.x - s0.x, e0.y - s0.y) + Math.hypot(c.x - (s0.x + e0.x) / 2, c.y - (s0.y + e0.y) / 2);
+    const wave = shape === 'zigzag' ? 12 : 20;
+    const amp = shape === 'zigzag' ? 5 : 4;
+    const steps = Math.max(12, Math.round(len / (shape === 'zigzag' ? wave / 2 : 4)));
+    const out = [];
+    for (let k = 0; k <= steps; k++) {
+        const u = k / steps;
+        const p = pt(u);
+        const q = pt(Math.min(1, u + 0.001));
+        const tx = q.x - p.x;
+        const ty = q.y - p.y;
+        const tl = Math.hypot(tx, ty) || 1;
+        const nx = -ty / tl;
+        const ny = tx / tl;
+        const d = u * len;
+        const edge = Math.min(u, 1 - u) * len;
+        const fade = Math.max(0, Math.min(1, (edge - 10) / 10));
+        let off = 0;
+        if (shape === 'zigzag') off = (k % 2 ? 1 : -1) * amp * fade;
+        else off = Math.sin((d / wave) * 2 * Math.PI) * amp * fade;
+        out.push(`${k ? 'L' : 'M'}${(p.x + nx * off).toFixed(1)} ${(p.y + ny * off).toFixed(1)}`);
+    }
+    return out.join('');
+}
+
+const REL_SHAPE = { rival: 'zigzag', hostile: 'wave' };
+const REL_FACE_R = 26;
+
 function relationSvg(graph) {
     const n = graph.nodes.length;
-    const size = Math.max(480, Math.min(820, n * 70));
-    const pos = relationLayout(graph, size);
-    const marker = `lm-arrow-${newId()}`;
+    // On a phone the chart is drawn tighter and with bigger letters, so that once it is scaled
+    // down to the screen the names and captions are still readable.
+    const phone = typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 600;
+    const F = phone ? 1.22 : 1;
+    const size = phone ? Math.max(440, Math.min(700, n * 84)) : Math.max(520, Math.min(940, n * 92));
+    const pos = relationLayout(graph, size, phone && n > 2);
+    const uid = newId();
     const me = normName(ctx().name1 || '');
     const pairKey = (a, b) => `${a}|${b}`;
     const directed = new Set(graph.edges.filter(e => !e.both).map(e => pairKey(e.ka, e.kb)));
-    const boxW = (name) => Math.max(60, Math.min(140, labelWidth(name) * 1.1 + 26));
-    const BOX_H = 38;
-    // Where a line from p toward q leaves the name box around p.
-    const exit = (p, ux, uy, w) => {
-        const tx = Math.abs(ux) > 1e-6 ? (w / 2 + 4) / Math.abs(ux) : Infinity;
-        const ty = Math.abs(uy) > 1e-6 ? (BOX_H / 2 + 4) / Math.abs(uy) : Infinity;
-        const t = Math.min(tx, ty);
-        return { x: p.x + ux * t, y: p.y + uy * t };
+    const R = Math.round(REL_FACE_R * (phone ? 1.08 : 1));
+    const NAME_H = Math.round(26 * F);
+    const ROLE_H = Math.round(22 * F);
+    const nameOf = (nm) => (nm.length > 8 ? `${nm.slice(0, 7)}…` : nm);
+    const nameW = (nm) => Math.max(44, labelWidth(nameOf(nm)) * 1.02 * F + 22);
+    const roleW = (role) => labelWidth(role) * 0.86 * F + 18;
+    // The person in the middle (the user, or the one picked) names everyone else's role by their
+    // relationship to them.
+    const hubKey = graph.center || (graph.nodes.some(nd => nd.key === me) ? me : '');
+    const roleOf = (key) => {
+        if (!hubKey) return '';
+        if (key === hubKey) return key === me ? '나' : '중심';
+        const e = graph.edges.find(x => (x.ka === hubKey && x.kb === key) || (x.kb === hubKey && x.ka === key));
+        return e && e.tone && REL_ROLE[e.tone] ? REL_ROLE[e.tone] : '';
     };
     const names = new Map(graph.nodes.map(nd => [nd.key, nd.name]));
     const labels = [];
+    const tones = new Set();
     const edges = graph.edges.map((e, k) => {
         const i = e.idx ?? k;
         const p = pos.get(e.ka);
@@ -14402,83 +14497,133 @@ function relationSvg(graph) {
         const len = Math.hypot(dx, dy) || 1;
         const ux = dx / len;
         const uy = dy / len;
-        // A->B and B->A both drawn: bend each to its own side so the two captions don't collide.
         const twin = !e.both && directed.has(pairKey(e.kb, e.ka));
-        // Wider pairs bend more, so their two captions sit clearly above and below each other.
         const bend = e.both ? 0 : twin ? Math.max(44, len * 0.22) : 12;
-        const s0 = exit(p, ux, uy, boxW(names.get(e.ka) || ''));
-        const e0 = exit(q, -ux, -uy, boxW(names.get(e.kb) || ''));
-        const cx = (s0.x + e0.x) / 2 - uy * bend;
-        const cy = (s0.y + e0.y) / 2 + ux * bend;
-        const d = `M${s0.x.toFixed(1)} ${s0.y.toFixed(1)} Q${cx.toFixed(1)} ${cy.toFixed(1)} ${e0.x.toFixed(1)} ${e0.y.toFixed(1)}`;
+        // A line leaving a person downward would run under their name pill and hide its end:
+        // it starts below the pills instead.
+        const out = (key, vx, vy) => {
+            const nm = names.get(key) || '';
+            const half = Math.max(nameW(nm), roleOf(key) ? roleW(roleOf(key)) : 0) / 2 + 4;
+            const bottom = R + 8 + NAME_H + (roleOf(key) ? 4 + ROLE_H : 0) + 6;
+            if (vy > 0) {
+                const dTop = (R + 6) / vy;
+                if (Math.abs(vx * dTop) < half) {
+                    const dBottom = bottom / vy;
+                    const dSide = Math.abs(vx) > 1e-6 ? half / Math.abs(vx) : Infinity;
+                    return Math.min(dBottom, Math.max(dSide, R + 9));
+                }
+            }
+            return R + 9;
+        };
+        const ga = out(e.ka, ux, uy);
+        const gb = out(e.kb, -ux, -uy);
+        if (ga + gb > len - 20) return '';
+        const s0 = { x: p.x + ux * ga, y: p.y + uy * ga };
+        const e0 = { x: q.x - ux * gb, y: q.y - uy * gb };
+        const c = { x: (s0.x + e0.x) / 2 - uy * bend, y: (s0.y + e0.y) / 2 + ux * bend };
         const tone = e.tone || 'other';
+        tones.add(tone);
+        const d = relPath(s0, c, e0, REL_SHAPE[tone]);
+        const hitD = relPath(s0, c, e0, '');
         const cls = `lm-rel-edge tone-${tone} imp-${e.importance}${e.closed ? ' closed' : ''}`;
         const text = edgeLabel(e);
         if (text) {
-            // On the curve: the middle, or nearer its own start when the reverse line is drawn too,
-            // so the two captions of a pair sit apart along the line.
             const t = twin && Math.abs(ux) < 0.7 ? 0.36 : 0.5;
             const pt = (u) => ({
-                x: (1 - u) * (1 - u) * s0.x + 2 * (1 - u) * u * cx + u * u * e0.x,
-                y: (1 - u) * (1 - u) * s0.y + 2 * (1 - u) * u * cy + u * u * e0.y,
+                x: (1 - u) * (1 - u) * s0.x + 2 * (1 - u) * u * c.x + u * u * e0.x,
+                y: (1 - u) * (1 - u) * s0.y + 2 * (1 - u) * u * c.y + u * u * e0.y,
             });
             const short = fitLabel(text);
-            labels.push({ i, e, tone, text, short, w: labelWidth(short) + 18, pt, t, ...pt(t) });
+            labels.push({ i, e, tone, text, short, w: labelWidth(short) * F + 40, pt, t, nx: -uy, ny: ux, ...pt(t) });
         }
-        const mk = `${marker}-${tone}`;
-        return `<g class="${cls}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}"><path class="lm-rel-hit" d="${d}"/><path class="lm-rel-line" d="${d}" marker-end="url(#${mk})"${e.both ? ` marker-start="url(#${mk})"` : ''}/></g>`;
+        const end = `url(#lm-rel-${uid}-${tone === 'love' ? 'heart' : 'arrow'}-${tone})`;
+        return `<g class="${cls}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}"><path class="lm-rel-hit" d="${hitD}"/><path class="lm-rel-line" d="${d}" marker-end="${end}"${e.both ? ` marker-start="${end}"` : ''}/></g>`;
     }).join('');
-    const tones = [...new Set(graph.edges.map(e => e.tone || 'other'))];
-    // Slide a caption along its line while it covers another caption or a name box.
-    const H = 24;
-    const boxes = graph.nodes.map(nd => { const p = pos.get(nd.key); const w = boxW(nd.name.length > 8 ? `${nd.name.slice(0, 7)}…` : nd.name); return p ? { x: p.x, y: p.y, w, h: BOX_H } : null; }).filter(Boolean);
+    // Captions slide along their line while they cover another caption, a face or a name.
+    const H = Math.round(28 * F);
+    const boxes = [];
+    for (const nd of graph.nodes) {
+        const p = pos.get(nd.key);
+        if (!p) continue;
+        boxes.push({ x: p.x, y: p.y, w: R * 2 + 12, h: R * 2 + 12 });
+        boxes.push({ x: p.x, y: p.y + R + 8 + NAME_H / 2, w: nameW(nd.name), h: NAME_H });
+        if (roleOf(nd.key)) boxes.push({ x: p.x, y: p.y + R + 12 + NAME_H + ROLE_H / 2, w: roleW(roleOf(nd.key)), h: ROLE_H });
+    }
     const hits = (a, b) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 2;
+    // Overlap of two boxes, for picking the least bad spot when no spot is free.
+    const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w / 2, b.x + b.w / 2) - Math.max(a.x - a.w / 2, b.x - b.w / 2)) * Math.max(0, Math.min(a.y + a.h / 2, b.y + b.h / 2) - Math.max(a.y - a.h / 2, b.y - b.h / 2));
     const placed = [];
     for (const l of labels) {
-        const tries = [0, -0.1, 0.1, -0.18, 0.18, -0.25, 0.25];
-        for (const dt of tries) {
-            const u = Math.max(0.15, Math.min(0.85, l.t + dt));
-            const q = { ...l.pt(u), w: l.w, h: H };
-            if (![...placed, ...boxes].some(o => hits(q, o))) { Object.assign(l, q); break; }
+        let best = null;
+        const tries = [];
+        for (const dt of [0, -0.1, 0.1, -0.18, 0.18, -0.26, 0.26, -0.33, 0.33]) tries.push([dt, 0]);
+        // Still covered: lift the caption off its line, to one side and then the other.
+        for (const side of [1, -1]) for (const dt of [0, -0.12, 0.12, -0.24, 0.24]) tries.push([dt, side * (H * 0.9 + 2)]);
+        for (const [dt, off] of tries) {
+            const u = Math.max(0.12, Math.min(0.88, l.t + dt));
+            const c0 = l.pt(u);
+            const q = { x: c0.x + l.nx * off, y: c0.y + l.ny * off, w: l.w, h: H };
+            const cover = [...placed, ...boxes].reduce((sum, o) => sum + overlap(q, o), 0);
+            if (!best || cover < best.cover - 0.5) best = { ...q, cover };
+            if (cover === 0) break;
         }
+        Object.assign(l, { x: best.x, y: best.y });
         placed.push({ x: l.x, y: l.y, w: l.w, h: H });
     }
-    // The full caption stays in data-orig (translation reads it) and in a tooltip; the drawing
-    // shows a shortened one so a long caption can't stretch the chart.
-    const tags = labels.map(({ i, e, tone, text, short, w, x, y }) => `<g class="lm-rel-tag tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}"><title>${esc(text)}</title><rect x="${(x - w / 2).toFixed(1)}" y="${(y - H / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${H}" rx="12"/><text x="${x.toFixed(1)}" y="${(y + 5).toFixed(1)}" text-anchor="middle" data-tr data-orig="${esc(text)}">${esc(short)}</text></g>`);
+    const tags = labels.map(({ i, e, tone, text, short, w, x, y }) => {
+        const left = x - w / 2;
+        return `<g class="lm-rel-tag tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}" tabindex="0" role="button" aria-label="${esc(`${names.get(e.ka) || ''} ${names.get(e.kb) || ''}: ${text}`)}"><title>${esc(text)}</title><rect x="${left.toFixed(1)}" y="${(y - H / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${H}" rx="${H / 2}"/><g class="lm-rel-ico tone-${tone}" transform="translate(${(left + 11).toFixed(1)} ${(y - 7 * F).toFixed(1)}) scale(${(1.17 * F).toFixed(2)})">${REL_ICON_PATHS[tone] || REL_ICON_PATHS.other}</g><text x="${(left + 30 * F).toFixed(1)}" y="${(y + 5 * F).toFixed(1)}" data-tr data-orig="${esc(text)}">${esc(short)}</text></g>`;
+    });
     const nodes = graph.nodes.map(nd => {
         const p = pos.get(nd.key);
         if (!p) return '';
-        const label = nd.name.length > 8 ? `${nd.name.slice(0, 7)}…` : nd.name;
-        const w = boxW(label);
-        return `<g class="lm-rel-node${nd.key === me ? ' me' : ''}" data-node="${esc(nd.key)}" tabindex="0" role="button" aria-label="${esc(nd.name)}">
-  <rect x="${(p.x - w / 2).toFixed(1)}" y="${(p.y - BOX_H / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${BOX_H}" rx="10"/>
-  <text class="lm-rel-name" x="${p.x.toFixed(1)}" y="${(p.y + 6).toFixed(1)}" text-anchor="middle">${esc(label)}</text>
+        const label = nameOf(nd.name);
+        const w = nameW(nd.name);
+        const role = roleOf(nd.key);
+        const ny = p.y + R + 8;
+        const rw = roleW(role);
+        const ry = ny + NAME_H + 4;
+        return `<g class="lm-rel-node${nd.key === me ? ' me' : ''}${nd.key === hubKey ? ' hub' : ''}" data-node="${esc(nd.key)}" tabindex="0" role="button" aria-label="${esc(nd.name)}">
+  <circle class="lm-rel-halo" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${R + 4}"/>
+  <circle class="lm-rel-face" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${R}" style="fill:${relFace(nd.key)}"/>
+  <text class="lm-rel-initial" x="${p.x.toFixed(1)}" y="${(p.y + 7 * F).toFixed(1)}" text-anchor="middle">${esc(relInitial(nd.name))}</text>
+  <rect class="lm-rel-namebg" x="${(p.x - w / 2).toFixed(1)}" y="${ny.toFixed(1)}" width="${w.toFixed(1)}" height="${NAME_H}" rx="${NAME_H / 2}"/>
+  <text class="lm-rel-name" x="${p.x.toFixed(1)}" y="${(ny + NAME_H / 2 + 5 * F).toFixed(1)}" text-anchor="middle">${esc(label)}</text>
+  ${role ? `<rect class="lm-rel-rolebg" x="${(p.x - rw / 2).toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${ROLE_H}" rx="${ROLE_H / 2}"/><text class="lm-rel-role" x="${p.x.toFixed(1)}" y="${(ry + ROLE_H / 2 + 4.3 * F).toFixed(1)}" text-anchor="middle">${esc(role)}</text>` : ''}
   <title>${esc(nd.name)}</title>
 </g>`;
     }).join('');
-    // Frame everything drawn: name boxes and captions, with a little air. A floor on the size
-    // keeps a two-person chart from being blown up to fill the whole screen.
-    const rects = [...boxes.map(b => ({ x: b.x, y: b.y, w: b.w, h: b.h })), ...labels.map(l => ({ x: l.x, y: l.y, w: l.w, h: H }))];
+    const rects = [...boxes, ...labels.map(l => ({ x: l.x, y: l.y, w: l.w, h: H }))];
     let left = Math.min(...rects.map(r => r.x - r.w / 2)) - 24;
     let right = Math.max(...rects.map(r => r.x + r.w / 2)) + 24;
     let top = Math.min(...rects.map(r => r.y - r.h / 2)) - 24;
     let bottom = Math.max(...rects.map(r => r.y + r.h / 2)) + 24;
     const MIN_W = 420;
-    const MIN_H = 200;
+    const MIN_H = 220;
     if (right - left < MIN_W) { const pad = (MIN_W - (right - left)) / 2; left -= pad; right += pad; }
     if (bottom - top < MIN_H) { const pad = (MIN_H - (bottom - top)) / 2; top -= pad; bottom += pad; }
     const width = right - left;
     const height = bottom - top;
-    return `<svg class="lm-rel-svg" viewBox="${left.toFixed(0)} ${top.toFixed(0)} ${width.toFixed(0)} ${height.toFixed(0)}" style="--lm-rel-max:${Math.round(width * 1.25)}px" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="인물 관계도">
-<defs>${tones.map(t => `<marker id="${marker}-${t}" class="lm-rel-mk tone-${t}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>`).join('')}</defs>
+    const defs = [...tones].map(t => {
+        const id = `lm-rel-${uid}-${t === 'love' ? 'heart' : 'arrow'}-${t}`;
+        return t === 'love'
+            ? `<marker id="${id}" class="lm-rel-mk tone-${t}" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="13" markerHeight="13" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M6 10.4 1.9 6.4a2.5 2.5 0 0 1 4.1-3.1 2.5 2.5 0 0 1 4.1 3.1Z" transform="rotate(-90 6 6)" fill="currentColor"/></marker>`
+            : `<marker id="${id}" class="lm-rel-mk tone-${t}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 10 5 0 10 2.6 5Z" fill="currentColor"/></marker>`;
+    }).join('');
+    return `<svg class="lm-rel-svg${phone ? ' lm-rel-sm' : ''}" viewBox="${left.toFixed(0)} ${top.toFixed(0)} ${width.toFixed(0)} ${height.toFixed(0)}" style="--lm-rel-max:${Math.round(width * 1.2)}px" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="인물 관계도">
+<defs>${defs}</defs>
 ${edges}${tags.join('')}${nodes}</svg>`;
 }
 
+// The legend draws each kind's own line, so it can be read without telling colors apart.
 function relationLegend(graph) {
     const used = [...new Set(graph.edges.map(e => e.tone || 'other'))];
     if (used.length < 2 && used[0] === 'other') return '';
-    return `<div class="lm-rel-legend" aria-label="선 색 설명">${Object.keys(REL_TONES).filter(t => used.includes(t)).map(t => `<span class="tone-${t}"><i aria-hidden="true"></i>${esc(REL_TONES[t])}</span>`).join('')}</div>`;
+    const sample = (t) => {
+        const d = relPath({ x: 2, y: 7 }, { x: 17, y: 7 }, { x: 32, y: 7 }, REL_SHAPE[t]);
+        return `<svg viewBox="0 0 34 14" width="34" height="14" aria-hidden="true"><path class="lm-rel-line" d="${d}"/></svg>`;
+    };
+    return `<div class="lm-rel-legend" aria-label="관계 종류">${Object.keys(REL_TONES).filter(t => used.includes(t)).map(t => `<span class="lm-rel-edge tone-${t}">${sample(t)}${relIconSvg(t, 12)}${esc(REL_TONES[t])}</span>`).join('')}</div>`;
 }
 
 // In the manager each card can jump to its ledger entry; the popup has no ledger to jump to.
@@ -14490,7 +14635,7 @@ function relationCards(graph, { editable = false } = {}) {
 <article class="lm-rel-card tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}">
   <div class="lm-rel-pair">
     <b>${esc(e.a)}</b>
-    <span class="lm-rel-wire" aria-hidden="true"><span class="lm-rel-wire-line"></span>${text ? `<span class="lm-rel-wire-tag" data-tr>${esc(text)}</span>` : ''}<span class="lm-rel-wire-line"></span><span class="lm-rel-wire-head">${e.both ? '⇄' : '▶'}</span></span>
+    <span class="lm-rel-wire" aria-hidden="true"><span class="lm-rel-wire-line"></span>${text ? `<span class="lm-rel-wire-tag">${relIconSvg(tone, 12)}<span data-tr>${esc(text)}</span></span>` : ''}<span class="lm-rel-wire-line"></span><span class="lm-rel-wire-head">${e.both ? '⇄' : '▶'}</span></span>
     <b>${esc(e.b)}</b>
   </div>
   <p data-tr>${esc(e.value)}</p>
