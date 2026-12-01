@@ -81,6 +81,14 @@ function selectRow(key, label, map, selected, hint = '', id = '') {
 </div>`;
 }
 
+function passwordRow(key, label, hint = '', placeholder = '') {
+    return `
+<div class="lm-field lm-field-stack">
+  <div class="lm-field-text"><span class="lm-field-label">${label}</span>${hint ? `<span class="lm-hint">${hint}</span>` : ''}</div>
+  <input class="text_pole" type="password" autocomplete="off" data-lm-setting="${key}" placeholder="${esc(placeholder)}" aria-label="${esc(label)}">
+</div>`;
+}
+
 function textRow(key, label, hint = '', placeholder = '') {
     return `
 <div class="lm-field lm-field-stack">
@@ -383,8 +391,9 @@ function settingsHtml() {
           ${checkRow('autoIndex', '자동 색인', '압축하거나 기억이 바뀔 때마다 알아서 색인을 맞춰요. 끄면 "전체 색인" 버튼을 누를 때만 색인해요 (이미 만든 색인으로 검색은 계속돼요)')}
           ${checkRow('indexAllMessages', '숨긴 메시지까지 전부 색인', '요약 여부와 상관없이, 숨김 처리된 메시지까지 모든 원본 대사를 검색 대상에 넣어요 (최근 원본은 빼고)')}
           ${group('임베딩', '의미 검색에 쓸 모델')}
-          ${selectRow('embedSource', '임베딩 소스', selectOptions(EMBED_SOURCES, s.embedSource), s.embedSource, 'API 키는 ST의 API 연결 화면에 저장된 것을 써요')}
-          ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요', '예: gemini-embedding-001')}
+          ${selectRow('embedSource', '임베딩 소스', selectOptions(EMBED_SOURCES, s.embedSource), s.embedSource, 'API 키는 ST의 API 연결 화면에 저장된 것을 써요. Voyage AI만 아래 "Voyage API 키" 칸에 넣어요')}
+          ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요', '예: gemini-embedding-001')}
+          ${passwordRow('voyageApiKey', 'Voyage API 키', 'Voyage AI를 고를 때만 써요. ST에는 Voyage 키 칸이 없어서 이 확장 설정에 저장돼요 (설정 내보내기에는 빠져요)', 'pa-...')}
           <div class="lm-actions lm-actions-inline">
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_reindex">${icon('db')}<span>전체 색인</span></button>
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_embed_test">${icon('plug')}<span>임베딩 테스트</span></button>
@@ -392,7 +401,7 @@ function settingsHtml() {
           </div>
           ${advanced(`
             ${checkRow('indexRawMessages', '요약된 원본 대사 검색', '전부 색인을 끈 경우에만 의미가 있어요')}
-            ${textRow('embedApiUrl', '임베딩 서버 주소', 'Ollama, llama.cpp, vLLM만 해당. 비우면 ST 설정', 'http://127.0.0.1:11434')}
+            ${textRow('embedApiUrl', '임베딩 서버 주소', 'Ollama, llama.cpp, vLLM, Voyage AI만 해당. 비우면 ST 설정 (Voyage는 https://api.voyageai.com/v1)', 'http://127.0.0.1:11434')}
             ${numberRow('recallTopK', '한 번에 회상할 항목', 0, 100)}
             ${numberRow('recallTokenBudget', '회상 토큰 상한', 100, 200000)}
             ${numberRow('recallScan', '검색에 쓸 최근 메시지', 1, 50)}
@@ -616,7 +625,7 @@ const BUNDLE_META_KEY = 'long_memory_bundle';
 // Not per-bot: the master switch, UI state, learned model quirks, the user's saved prompt styles,
 // and the embedding setup (switching models per chat would make every index rebuild).
 const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'reasoningRefused', 'softenMigrated', 'userStyles',
-    'embedSource', 'embedModel', 'embedApiUrl', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
+    'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
 
 function bundleKeys() {
     return Object.keys(defaultSettings).filter(k => !BUNDLE_SKIP.has(k));

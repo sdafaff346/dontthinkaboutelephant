@@ -354,6 +354,7 @@ function googleEmbedModel(source, model) {
 function insertBatchSize(body) {
     if (body.source === 'vertexai' && /^gemini-embedding/.test(body.model || '')) return 1;
     if (body.source === 'palm' || body.source === 'vertexai') return 10;
+    if (body.source === 'voyage') return 32;
     return 50;
 }
 
@@ -372,6 +373,7 @@ function vectorHint(body, status) {
     switch (src) {
         case 'palm': return `Google AI Studio${model} 임베딩이 실패했어요. ① ST의 API 연결 → Chat Completion → Google AI Studio에 키가 저장돼 있는지 ② 무료 키라면 분당·하루 한도를 넘었을 수 있어요(잠시 뒤 자동으로 이어서 색인해요).`;
         case 'vertexai': return `Vertex AI${model} 임베딩이 실패했어요. ST의 API 연결 → Vertex AI에서 인증(Express 키 또는 서비스 계정), 지역, 프로젝트 ID가 맞는지 확인해주세요. 지역은 us-central1을 추천해요.`;
+        case 'voyage': return voyageHint(model);
         case 'transformers': return '로컬 임베딩 모델을 처음 내려받는 중이거나 실패했어요. ST 서버 콘솔을 확인하고 잠시 뒤 다시 시도해주세요.';
         case 'ollama': case 'llamacpp': case 'vllm': return `${EMBED_LABEL(src)} 서버가 켜져 있는지, 주소와 임베딩 모델 이름${model}이 맞는지 확인해주세요.`;
         default: return `${EMBED_LABEL(src)}${model} 임베딩이 실패했어요. ST의 API 연결 화면에 그 서비스 키가 저장돼 있는지, 모델 이름이 맞는지 확인해주세요.`;
@@ -458,6 +460,7 @@ function vectorBody(extra = {}) {
     };
     if (modelKeys[source]) body.model = override || vs[modelKeys[source]] || undefined;
     if (source === 'palm' || source === 'vertexai') body.model = googleEmbedModel(source, body.model);
+    if (source === 'voyage') body.model = override || VOYAGE_DEFAULT_MODEL;
     if (['ollama', 'llamacpp', 'vllm'].includes(source)) {
         body.apiUrl = s.embedApiUrl.trim()
             || (vs.use_alt_endpoint ? vs.alt_endpoint_url : c.textCompletionSettings?.server_urls?.[source]);
@@ -483,6 +486,96 @@ function vectorBody(extra = {}) {
     return body;
 }
 
+// ---------------------------------------------------------------- Voyage AI embeddings
+// SillyTavern's vector store has no Voyage source. Its "webllm" source stores vectors the
+// browser computed itself (body.embeddings: text -> vector), so the extension asks Voyage for
+// the vectors and hands them to ST under that source. The model name is kept as the index's
+// folder name (voyage_<model>), so a Voyage index never mixes with another model's vectors.
+const VOYAGE_DEFAULT_MODEL = 'voyage-3.5';
+const VOYAGE_DEFAULT_URL = 'https://api.voyageai.com/v1';
+// Voyage's API may refuse browser requests (CORS). Then the call goes through ST's own CORS
+// proxy (config.yaml: enableCorsProxy: true). Which route worked is remembered for the session.
+let voyageRoute = 'direct';
+
+class VoyageError extends Error {
+    constructor(message, status = 0, kind = '') {
+        super(message);
+        this.status = status;
+        this.kind = kind;
+    }
+}
+
+function voyageBaseUrl() {
+    const url = String(getSettings().embedApiUrl || '').trim().replace(/\/+$/, '');
+    return (url || VOYAGE_DEFAULT_URL).replace(/\/embeddings$/, '');
+}
+
+function voyageHint(model = '') {
+    return `Voyage AI${model} 임베딩이 실패했어요. ① 설정 → 회상 → 임베딩의 "Voyage API 키"가 맞는지 ② 무료 한도(분당 요청 수)를 넘지 않았는지 확인해주세요. 브라우저가 Voyage에 직접 연결하지 못하면 SillyTavern의 config.yaml에서 enableCorsProxy: true로 바꾸고 ST를 다시 켜 주세요.`;
+}
+
+async function voyageFetch(route, url, key, payload, signal) {
+    const target = route === 'proxy' ? `/proxy/${url}` : url;
+    const headers = route === 'proxy' ? { ...ctx().getRequestHeaders() } : { 'Content-Type': 'application/json' };
+    headers['Content-Type'] = 'application/json';
+    headers.Authorization = `Bearer ${key}`;
+    return fetch(target, { method: 'POST', headers, body: JSON.stringify(payload), signal });
+}
+
+// texts -> vectors, in the same order. inputType is 'query' for searches, 'document' for the index.
+async function voyageEmbed(texts, model, inputType, signal = null) {
+    const key = String(getSettings().voyageApiKey || '').trim();
+    if (!key) throw new VoyageError('Voyage API 키가 없어요. 설정 → 회상 → 임베딩에 키를 넣어 주세요.', 401, 'nokey');
+    const url = `${voyageBaseUrl()}/embeddings`;
+    const payload = { input: texts, model, input_type: inputType, truncation: true };
+    let response;
+    let viaProxy = voyageRoute === 'proxy';
+    try {
+        response = await voyageFetch(voyageRoute, url, key, payload, signal);
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        if (viaProxy) throw new VoyageError('ST의 CORS 프록시로 Voyage에 연결하지 못했어요.', 0);
+        // A blocked cross-origin request fails without a status: try ST's proxy once.
+        viaProxy = true;
+        try {
+            response = await voyageFetch('proxy', url, key, payload, signal);
+        } catch (err2) {
+            if (signal?.aborted) throw err2;
+            throw new VoyageError('Voyage에 연결하지 못했어요 (브라우저가 직접 연결을 막았고 ST 프록시도 응답하지 않았어요).', 0);
+        }
+        if (response.ok) voyageRoute = 'proxy';
+    }
+    if (!response.ok) {
+        let detail = '';
+        try { detail = String((await response.clone().json())?.detail || ''); } catch { /* not JSON */ }
+        // ST answers /proxy/ with 404 (or 403) when enableCorsProxy is off.
+        const proxyOff = viaProxy && !detail && (response.status === 404 || response.status === 403);
+        throw new VoyageError(`Voyage 임베딩 실패 (HTTP ${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}${proxyOff ? ' · ST의 CORS 프록시(enableCorsProxy)가 꺼져 있어요' : ''}`, proxyOff ? 400 : response.status);
+    }
+    const json = await response.json();
+    const data = Array.isArray(json?.data) ? [...json.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)) : [];
+    if (data.length !== texts.length || data.some(d => !Array.isArray(d?.embedding))) {
+        throw new VoyageError('Voyage가 임베딩을 돌려주지 않았어요.', 502);
+    }
+    return data.map(d => d.embedding);
+}
+
+// Turns a request meant for a "voyage" source into the webllm request ST understands,
+// fetching the vectors first. Purge needs no source; list and delete need only the index name.
+async function voyageWireBody(path, body, signal) {
+    const model = String(body.model || VOYAGE_DEFAULT_MODEL);
+    const wire = { ...body, source: 'webllm', model: `voyage_${model}` };
+    if (path === 'insert') {
+        const texts = (body.items || []).map(x => x.text);
+        const vectors = texts.length ? await voyageEmbed(texts, model, 'document', signal) : [];
+        wire.embeddings = Object.fromEntries(texts.map((text, i) => [text, vectors[i]]));
+    } else if (path === 'query') {
+        const [vector] = await voyageEmbed([String(body.searchText || '')], model, 'query', signal);
+        wire.embeddings = { [String(body.searchText || '')]: vector };
+    }
+    return wire;
+}
+
 class VectorError extends Error {
     constructor(path, status, body) {
         super(`벡터 ${path} 실패 (HTTP ${status})`);
@@ -506,10 +599,22 @@ async function vectorRequest(path, body, signal = null, { retries = 0, shouldSto
         const local = body?.source === 'transformers' && path !== 'purge' && path !== 'list';
         if (local) { try { localStorage.setItem(LOCAL_EMBED_PENDING, embedSignature()); } catch { /* ignore */ } }
         try {
+            let wire = body;
+            if (body?.source === 'voyage') {
+                try {
+                    wire = await voyageWireBody(path, body, signal);
+                } catch (err) {
+                    if (signal?.aborted || !(err instanceof VoyageError)) throw err;
+                    lastErr = Object.assign(new Error(err.message), { status: err.status, hint: voyageHint(body.model ? ` (${body.model})` : '') });
+                    // A wrong key or model will not fix itself; rate limits and server errors may.
+                    if (err.status >= 400 && err.status < 500 && err.status !== 429) break;
+                    continue;
+                }
+            }
             const response = await fetch(`/api/vector/${path}`, {
                 method: 'POST',
                 headers: ctx().getRequestHeaders(),
-                body: JSON.stringify(body),
+                body: JSON.stringify(wire),
                 signal,
             });
             if (!response.ok) {
@@ -730,14 +835,124 @@ async function denseSearch(query, limit) {
 
 // ---------------------------------------------------------------- hybrid recall
 
-function recallQuery(recentChat) {
+function recallQuery(recentChat, { noInput = false } = {}) {
     const s = getSettings();
-    const msgs = (recentChat || []).filter(m => m && !m.is_system).slice(-s.recallScan);
+    // With no new message from the user, the turn continues the latest message, so only that
+    // message and the one before it steer the search: older lines of the scan window often
+    // belong to a scene that has already ended and pulled it back in.
+    const msgs = (recentChat || []).filter(m => m && !m.is_system).slice(noInput ? -Math.min(2, s.recallScan) : -s.recallScan);
     // Newest message last and repeated, so it weighs most.
     const lines = msgs.map(m => stripMessage(m.mes));
     if (lines.length) lines.push(lines[lines.length - 1]);
+    if (noInput && lines.length) lines.push(lines[lines.length - 1]);
     return lines.join('\n').slice(-3000);
 }
+
+// True when this reply gets no new message from the user: an empty send, a continue, or a chat
+// where the AI also writes the user's part. The latest message in the prompt is then the AI's.
+function isNoInputTurn(chat, type) {
+    if (type === 'continue') return true;
+    if (type === 'impersonate') return false;
+    const list = Array.isArray(chat) ? chat : [];
+    for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i];
+        if (!m || m.is_system || isQrMessage(m)) continue;
+        return !m.is_user;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- per-turn topic gate
+// The names of the cast are in nearly every note of a story. A turn that shared nothing with an
+// old note but "깡" and "린" used to be enough to recall it, and importance then picked the most
+// dramatic scene: a casual "what are you doing tomorrow?" brought back an old bedroom scene, and
+// with full impersonation and an empty send (nothing new from the user) the model simply carried
+// on with that scene. For the per-turn recall a note must now share at least one real word, not
+// a name and not a word found in most notes, with the latest exchange (the last two messages).
+const TURN_FOCUS_MESSAGES = 2;
+const DENSE_FREE_RANKS = 2;
+
+function turnFocus(recentChat) {
+    return (recentChat || []).filter(m => m && !m.is_system).slice(-TURN_FOCUS_MESSAGES)
+        .map(m => stripMessage(m.mes)).join('\n').slice(-3000);
+}
+
+function personNameKeys(memory, recentChat) {
+    const keys = new Set();
+    const add = (n) => {
+        for (const part of nameParts(n)) {
+            for (const w of [part, ...part.split(/\s+/)]) {
+                const k = normName(w);
+                if (k) keys.add(k);
+                if (hasHangul(w) && HANGUL_HONORIFIC_RE.test(w)) keys.add(normName(w.replace(HANGUL_HONORIFIC_RE, '')));
+            }
+        }
+    };
+    for (const m of memory?.cast || []) for (const n of memberNames(m)) add(n);
+    const c = ctx();
+    add(c.name1);
+    add(c.name2);
+    for (const m of (recentChat || []).slice(-20)) if (m?.name) add(m.name);
+    return keys;
+}
+
+function turnTopicTokens(memory, focus, recentChat) {
+    const names = personNameKeys(memory, recentChat);
+    const isName = (w) => {
+        if (names.has(normName(w))) return true;
+        const st = koStem(w);
+        if (st && names.has(normName(st))) return true;
+        return hasHangul(w) && HANGUL_HONORIFIC_RE.test(w) && names.has(normName(w.replace(HANGUL_HONORIFIC_RE, '')));
+    };
+    const out = new Set();
+    for (const w of wordsOf(focus)) if (!isName(w)) for (const t of rootTokens(w)) out.add(t);
+    return out;
+}
+
+function wordsOf(text) {
+    return String(text || '').normalize('NFKC').match(/[\p{L}\p{N}]+/gu) || [];
+}
+
+// One syllable or one letter says nothing about the topic (뭐, 한, 할). In a Korean word only
+// the pieces it starts with are its root (커피잔을 → 커피잔, 커피); the later pieces are endings
+// and particles (으며, 잔을, 이나) that every line has, or parts of other words (삼켰다 → 켰다).
+function rootTokens(word) {
+    const hangul = HANGUL_WORD_RE.test(word);
+    return tokenize(word).filter(t => [...t].length >= 2 && !KO_FILLER.has(t) && !STOPWORDS.has(t) && (!hangul || word.startsWith(t)));
+}
+
+const rootCache = new Map();
+function docRoots(item) {
+    let roots = rootCache.get(item.hash);
+    if (!roots) {
+        roots = new Set();
+        for (const w of wordsOf(item.text)) for (const t of rootTokens(w)) roots.add(t);
+        rootCache.set(item.hash, roots);
+        if (rootCache.size > 20000) rootCache.clear();
+    }
+    return roots;
+}
+
+function turnTopicGate(memory, focus, recentChat, corpus) {
+    const tokens = turnTopicTokens(memory, focus, recentChat);
+    // Words found in most notes (a name the cast list misses, the narrator's habits) are no topic.
+    if (corpus.length >= 8) {
+        for (const t of [...tokens]) {
+            let df = 0;
+            for (const x of corpus) if (docRoots(x).has(t)) df++;
+            if (df > corpus.length * 0.5) tokens.delete(t);
+        }
+    }
+    return (item) => {
+        if (!tokens.size) return false;
+        const roots = docRoots(item);
+        for (const t of tokens) if (roots.has(t)) return true;
+        return false;
+    };
+}
+
+// How many of the newest chat messages count as "still in the prompt" when they are not hidden.
+const RECALL_RECENT_WINDOW = 60;
 
 // ---------------------------------------------------------------- recall cooldown and mute
 // Recall always fills its slots, so one striking old scene can be handed to the model turn after
@@ -845,7 +1060,7 @@ function nameVariantIndex(cast) {
     return index;
 }
 
-async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false } = {}) {
+async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null } = {}) {
     const s = getSettings();
     const maxItems = topK ?? s.recallTopK;
     const maxTokens = budget ?? s.recallTokenBudget;
@@ -854,8 +1069,13 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     if (!corpus.length || !queries.length) return { results: [], dense: false };
     const pool = Math.max(maxItems * 4, 20);
     const chatNow = ctx().chat || [];
-    const visibleRaw = (x) => x.kind === 'raw' && x.from > memory.cursor
-        && rangeIndices(x.from, x.to).every(i => chatNow[i] && !chatNow[i].is_system);
+    // Anything whose messages are still shown to the AI in the recent chat is already in the
+    // prompt. Sending it again as a "moment from earlier" made models jump back to a scene from
+    // a few turns ago (or resume one that had ended) instead of continuing the current one.
+    const recentFrom = chatNow.length - RECALL_RECENT_WINDOW;
+    const visibleRaw = (x) => Number.isInteger(x.from) && x.from >= 0
+        && (x.kind === 'raw' ? x.from > memory.cursor || x.from >= recentFrom : forTurn && x.from >= recentFrom)
+        && rangeIndices(x.from, x.to ?? x.from).every(i => chatNow[i] && !chatNow[i].is_system);
     const muted = forTurn ? recallMuteWords(memory) : [];
     const searchable = corpus.filter(x => !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
     const byHash = new Map(searchable.map(x => [x.hash, x]));
@@ -872,10 +1092,15 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         markVectorFailure();
         logActivity('recall', `의미 검색 실패, 키워드 검색으로 대체 · ${vectorErrorText(denseErr)}`, 'warn');
     }
+    // Per-turn recall follows the latest exchange: keyword matches need a shared word that is not
+    // a name. Meaning search finds paraphrases and other languages, so its top hits stay, but
+    // the rest of its list must pass the same check.
+    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable) : null;
     queries.forEach((q, i) => {
         const items = denseLists[i];
-        if (Array.isArray(items) && items.length) lists.push(items);
-        lists.push(bm25Search(searchable, withNameVariants(memory, q), pool));
+        if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);
+        const keyword = bm25Search(searchable, withNameVariants(memory, q), pool);
+        lists.push(onTopic ? keyword.filter(onTopic) : keyword);
     });
 
     // Reciprocal rank fusion, then rerank by relevance, importance and recency.
@@ -917,7 +1142,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     return { results: picked, dense };
 }
 
-function recallText(results) {
+function recallText(results, { noInput = false } = {}) {
     if (!results.length) return '';
     const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue' };
     const last = (ctx().chat?.length || 1) - 1;
@@ -932,6 +1157,7 @@ function recallText(results) {
     });
     return [
         '<recalled_memories>',
+        ...(noInput ? ['There is no new message from the user this turn: carry on directly from the latest message in the conversation, in the same scene, mood and topic. Nothing below is a cue to change the scene or go back to an earlier one.'] : []),
         'Moments from earlier in this story that may be relevant right now. They already happened, some of them long ago: compare their in-story time with the current one and treat them as that far in the past; use them for facts and continuity only where they fit, and do not mention this list. Most replies need none of them: do not work them in as reminiscence, flashbacks or comparisons ("like that time years ago") unless the current scene is actually about that moment, and never bring the same past moment up again and again. They are reference notes, not a style guide: write in the current voice of the conversation, and never copy their wording, phrasing or recurring expressions.',
         ...lines,
         '</recalled_memories>',

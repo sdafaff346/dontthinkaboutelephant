@@ -335,24 +335,29 @@ async function expandQueries(memory, recentChat) {
         .slice(0, cross ? 8 : 4);
 }
 
-async function refreshRecall(recentChat) {
+async function refreshRecall(recentChat, { noInput = false } = {}) {
     const s = getSettings();
     const { setExtensionPrompt } = ctx();
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
         const started = Date.now();
-        const base = recallQuery(recentChat);
+        const base = recallQuery(recentChat, { noInput });
+        const turn = { forTurn: true, focus: turnFocus(recentChat), recentChat };
         // The reply waits for this, so it has a hard time limit. Query expansion and meaning
         // search are extras; past the limit the keyword search (instant, no network) is used.
+        // No new user message: the reply should continue the current scene, so recall stays
+        // small and leaves out original dialogue, whose vivid lines the model tends to pick up.
+        const noRaw = !s.recallRawDialogue || noInput;
+        const topK = noInput ? Math.ceil(s.recallTopK / 2) : null;
         const full = (async () => {
             const queries = [base];
             try {
-                queries.push(...await expandQueries(memory, recentChat));
+                if (!noInput) queries.push(...await expandQueries(memory, recentChat));
             } catch (err) {
                 console.warn(LOG_PREFIX, 'query expansion skipped', err);
             }
-            return { ...(await hybridRecall(memory, queries, { noRaw: !s.recallRawDialogue, forTurn: true })), queries: queries.length };
+            return { ...(await hybridRecall(memory, queries, { noRaw, topK, ...turn })), queries: queries.length };
         })();
         let outcome;
         let late = false;
@@ -362,16 +367,16 @@ async function refreshRecall(recentChat) {
             if (String(err?.message) !== 'timeout') console.warn(LOG_PREFIX, 'recall failed', err);
             late = String(err?.message) === 'timeout';
             full.catch(() => {});
-            outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw: !s.recallRawDialogue, forTurn: true })), queries: 1 };
+            outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
         const { results, dense, queries } = outcome;
         noteRecallTurn(results);
-        text = recallText(results);
+        text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
         logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
-            : '관련된 과거를 찾지 못했어요'} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+            : '관련된 과거를 찾지 못했어요'}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     text = scrubBanned(text);
     setExtensionPrompt(PROMPT_KEY_RECALL, text, POSITIONS.in_chat, s.recallDepth, false, ROLES.system);
@@ -400,7 +405,7 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         // A swipe rewrites the last reply, so its old status bar must not count as "latest".
         statusCutoff = type === 'swipe' ? ctx().chat.length - 1 : null;
         try { refreshInjection(); } finally { statusCutoff = null; }
-        const recalled = await refreshRecall(chat);
+        const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type) });
         maskBannedInPrompt(chat, type);
         const s = getSettings();
         const memory = s.enabled ? getMemory(false) : null;

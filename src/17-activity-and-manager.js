@@ -304,7 +304,7 @@ async function openPeek() {
     let recallNote = '';
     if (s.enabled && s.recallEnabled && memory) {
         try {
-            const { results, dense } = await hybridRecall(memory, recallQuery(c.chat));
+            const { results, dense } = await hybridRecall(memory, recallQuery(c.chat), { noRaw: !s.recallRawDialogue, forTurn: true, focus: turnFocus(c.chat), recentChat: c.chat });
             recall = recallText(results);
             recallNote = `지금 장면 기준 ${results.length}개 · ${dense ? '의미+키워드' : '키워드'} 검색${s.queryExpansion ? ' · 실제 답변 때는 검색어 확장도 더해져요' : ''}`;
         } catch (err) {
