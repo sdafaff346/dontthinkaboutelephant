@@ -210,7 +210,7 @@ function settingsHtml() {
 <div id="lm_settings" class="extension_settings lm-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>🐘 코끼리를 생각하지마 2</b>
+      <b>🐘 코끼리를 생각하지마</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
