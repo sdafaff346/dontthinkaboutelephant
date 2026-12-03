@@ -499,7 +499,7 @@ function relationSvg(graph) {
     const tags = labels.map(({ i, e, text, short, w, x, y }) => {
         const tone = e.tone || 'other';
         const left = x - w / 2;
-        return `<g class="lm-rel-tag tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}" tabindex="0" role="button" aria-label="${esc(`${names.get(e.ka) || ''} ${names.get(e.kb) || ''}: ${text}`)}"><title>${esc(text)}</title><rect x="${left.toFixed(1)}" y="${(y - H / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${H}" rx="${H / 2}"/><g class="lm-rel-ico tone-${tone}" transform="translate(${(left + 13).toFixed(1)} ${(y - 7).toFixed(1)}) scale(1.17)">${REL_ICON_PATHS[tone] || REL_ICON_PATHS.other}</g><text x="${(left + 32).toFixed(1)}" y="${(y + 5).toFixed(1)}" data-tr data-orig="${esc(text)}">${esc(short)}</text></g>`;
+        return `<g class="lm-rel-tag tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}" tabindex="0" role="button" aria-label="${esc(`${names.get(e.ka) || ''} ${names.get(e.kb) || ''}: ${text}`)}"><title>${esc(text)}</title><rect x="${left.toFixed(1)}" y="${(y - H / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${H}" rx="${H / 2}"/><g class="lm-rel-ico tone-${tone}" transform="translate(${(left + 13).toFixed(1)} ${(y - 7).toFixed(1)}) scale(1.17)">${REL_ICON_PATHS[tone] || REL_ICON_PATHS.other}</g><text x="${(left + 32).toFixed(1)}" y="${(y + 5).toFixed(1)}">${esc(short)}</text></g>`;
     }).join('');
     const nodes = graph.nodes.map(nd => {
         const p = pos.get(nd.key);
@@ -516,7 +516,7 @@ function relationSvg(graph) {
   <rect class="lm-rel-namebg" x="${(p.x - w / 2).toFixed(1)}" y="${ny.toFixed(1)}" width="${w.toFixed(1)}" height="${NAME_H}" rx="${NAME_H / 2}"/>
   <text class="lm-rel-name" x="${p.x.toFixed(1)}" y="${(ny + NAME_H / 2 + 5).toFixed(1)}" text-anchor="middle">${esc(nameOf(nd.name))}</text>
   ${role ? `<rect class="lm-rel-rolebg" x="${(p.x - rw / 2).toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${ROLE_H}" rx="${ROLE_H / 2}"/><text class="lm-rel-role" x="${p.x.toFixed(1)}" y="${(ry + ROLE_H / 2 + 4.4).toFixed(1)}" text-anchor="middle">${esc(role)}</text>` : ''}
-  <title>${esc(nd.name)}</title>
+  <title>${esc(nd.orig && nd.orig !== nd.name ? `${nd.name} (${nd.orig})` : nd.name)}</title>
 </g>`;
     }).join('');
     const rects = [...boxes, ...labels.map(l => ({ x: l.x, y: l.y, w: l.w, h: H })), ...geo.map(g => ({ x: (g.s0.x + 2 * g.c.x + g.e0.x) / 4, y: (g.s0.y + 2 * g.c.y + g.e0.y) / 4, w: 8, h: 8 }))];
@@ -559,6 +559,11 @@ function relationLegend(graph) {
     return `<div class="lm-rel-legend" aria-label="관계 종류">${Object.keys(REL_TONES).filter(t => used.includes(t)).map(t => `<span class="lm-rel-edge tone-${t}">${sample(t)}${relIconSvg(t, 12)}${esc(REL_TONES[t])}</span>`).join('')}</div>`;
 }
 
+// In the Korean view a card keeps the name as written in the story, small, next to its reading.
+function origName(shown, orig) {
+    return orig && orig !== shown ? `<small class="lm-rel-orig" lang="">${esc(orig)}</small>` : '';
+}
+
 // In the manager each card can jump to its ledger entry; the popup has no ledger to jump to.
 function relationCards(graph, { editable = false } = {}) {
     return graph.edges.map((e, i) => {
@@ -567,11 +572,11 @@ function relationCards(graph, { editable = false } = {}) {
         return `
 <article class="lm-rel-card tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}">
   <div class="lm-rel-pair">
-    <b>${esc(e.a)}</b>
-    <span class="lm-rel-wire" aria-hidden="true"><span class="lm-rel-wire-line"></span>${text ? `<span class="lm-rel-wire-tag">${relIconSvg(tone, 12)}<span data-tr>${esc(text)}</span></span>` : ''}<span class="lm-rel-wire-line"></span><span class="lm-rel-wire-head">${e.both ? '⇄' : '▶'}</span></span>
-    <b>${esc(e.b)}</b>
+    <b>${esc(e.a)}${origName(e.a, e.origA)}</b>
+    <span class="lm-rel-wire" aria-hidden="true"><span class="lm-rel-wire-line"></span>${text ? `<span class="lm-rel-wire-tag">${relIconSvg(tone, 12)}<span>${esc(text)}</span></span>` : ''}<span class="lm-rel-wire-line"></span><span class="lm-rel-wire-head">${e.both ? '⇄' : '▶'}</span></span>
+    <b>${esc(e.b)}${origName(e.b, e.origB)}</b>
   </div>
-  <p data-tr>${esc(e.value)}</p>
+  <p>${esc(e.value)}</p>
   <div class="lm-rel-foot">
     <span class="lm-rel-kind">${esc(REL_TONES[tone])}</span>
     ${e.importance >= 4 ? '<span class="lm-chip lm-chip-imp">중요</span>' : ''}${e.closed ? '<span class="lm-chip">끝난 관계</span>' : ''}
@@ -596,6 +601,7 @@ function relationPeople(graph) {
 // Ctrl + wheel zoom, a mouse can drag it, and − / 맞춤 / + work everywhere.
 function bindRelationChart(root, graph) {
     let focused = null;
+    let shown = graph;
     let zoom = 1;
     let userZoomed = false;
     const stage = () => root.querySelector('.lm-rel-stage');
@@ -656,10 +662,10 @@ function bindRelationChart(root, graph) {
     };
     const focusNode = (key) => {
         focused = key || null;
-        const name = graph.nodes.find(nd => nd.key === key)?.name || key;
+        const name = shown.nodes.find(nd => nd.key === key)?.name || key;
         // Picking a person redraws the chart around them; "전체" brings the whole chart back.
         const st = stage();
-        if (st) st.innerHTML = relationSvg(key ? egoGraph(graph, key) : trimGraph(graph));
+        if (st) st.innerHTML = relationSvg(key ? egoGraph(shown, key) : trimGraph(shown));
         userZoomed = false;
         initial();
         const more = root.querySelector('.lm-rel-more');
@@ -775,6 +781,21 @@ function bindRelationChart(root, graph) {
             event.target.closest('.lm-rel-node, .lm-rel-tag').dispatchEvent(new MouseEvent('click', { bubbles: true }));
         }
     });
+    // Same people and lines with other words (the Korean view): redraw the chart, the person
+    // chips and the cards, keeping the person picked.
+    const setGraph = (g) => {
+        shown = g;
+        const people = root.querySelector('.lm-rel-people');
+        if (people) {
+            const tmp = document.createElement('div');
+            tmp.innerHTML = relationPeople(g);
+            if (tmp.firstElementChild) people.replaceWith(tmp.firstElementChild);
+        }
+        const list = root.querySelector('.lm-rel-list');
+        if (list) list.innerHTML = relationCards(g, { editable: list.dataset.editable === '1' });
+        focusNode(focused);
+    };
+    return { setGraph };
 }
 
 function relationChartHtml(graph, { editable = false } = {}) {
@@ -798,7 +819,7 @@ function relationChartHtml(graph, { editable = false } = {}) {
   </div>
   <div class="lm-rel-filter" hidden><span></span><button type="button" class="lm-link-btn lm-rel-all">전체 보기</button></div>
   <h4 class="lm-subhead">관계 한눈에 <span class="lm-count">${graph.edges.length}</span></h4>
-  <div class="lm-rel-list">${relationCards(graph, { editable })}</div>`;
+  <div class="lm-rel-list" data-editable="${editable ? 1 : 0}">${relationCards(graph, { editable })}</div>`;
 }
 
 // ---------------------------------------------------------------- 관계·변화 tab
@@ -817,7 +838,7 @@ function shiftRow(x) {
 <div class="lm-shift lm-shift-${x.kind} lm-item" data-shift-id="${esc(x.id)}" data-kind="${x.kind}" data-who="${esc(normName(x.who))}" data-toward="${esc(normName(x.toward || ''))}">
   <div class="lm-shift-top">
     <span class="lm-shift-kind">${SHIFT_KINDS[x.kind] || '변화'}</span>
-    <b class="lm-shift-who">${esc(x.who)}</b>${x.toward ? `<span class="lm-shift-toward">→ ${esc(x.toward)}</span>` : ''}
+    <b class="lm-shift-who" data-trn>${esc(x.who)}</b>${x.toward ? `<span class="lm-shift-toward">→ <span data-trn>${esc(x.toward)}</span></span>` : ''}
     <span class="lm-spacer"></span>
     ${shiftRange(x)}
     ${deleteButton()}
@@ -848,12 +869,12 @@ function emotionGroupsHtml(memory) {
         const last = g.items[g.items.length - 1];
         const steps = g.items.map(x => `
 <li class="lm-emo-step lm-shift-${x.kind}">
-  <div class="lm-emo-head"><span class="lm-shift-kind">${SHIFT_KINDS[x.kind]}</span>${x.toward ? `<span class="lm-shift-toward">→ ${esc(x.toward)}</span>` : ''}<span class="lm-spacer"></span>${shiftRange(x)}</div>
+  <div class="lm-emo-head"><span class="lm-shift-kind">${SHIFT_KINDS[x.kind]}</span>${x.toward ? `<span class="lm-shift-toward">→ <span data-trn>${esc(x.toward)}</span></span>` : ''}<span class="lm-spacer"></span>${shiftRange(x)}</div>
   ${shiftLine(x)}
   ${x.why ? `<p class="lm-shift-why" data-tr>${esc(x.why)}</p>` : ''}
 </li>`).join('');
         return `<details class="lm-emo-person" ${gi < 4 ? 'open' : ''}>
-  <summary><span class="lm-emo-name">${esc(g.name)}</span><span class="lm-emo-now">지금${last.toward ? ` · ${esc(last.toward)}에게` : ''} <b data-tr>${esc(last.after || '…')}</b></span><span class="lm-count">${g.items.length}</span></summary>
+  <summary><span class="lm-emo-name" data-trn>${esc(g.name)}</span><span class="lm-emo-now">지금${last.toward ? ` · <span data-trn>${esc(last.toward)}</span>에게` : ''} <b data-tr>${esc(last.after || '…')}</b></span><span class="lm-count">${g.items.length}</span></summary>
   <ol class="lm-emo-steps">${steps}</ol>
 </details>`;
     }).join('');
@@ -868,14 +889,14 @@ function changeLogHtml(memory) {
     const chip = (k, label) => `<button type="button" class="lm-person-chip${k === 'all' ? ' on' : ''}" data-shift-filter="${k}" ${k !== 'all' && !count(k) ? 'disabled' : ''}>${label}<span class="lm-count">${k === 'all' ? shifts.length + growth.length : count(k)}</span></button>`;
     const growthRows = growth.map(g => `
 <div class="lm-shift lm-shift-growth" data-kind="growth" data-who="${esc(normName(g.who))}">
-  <div class="lm-shift-top"><span class="lm-shift-kind">성장</span><b class="lm-shift-who">${esc(g.who)}</b><span class="lm-spacer"></span>${g.at >= 0 ? `<button type="button" class="lm-range lm-jump-msg" data-jump="${g.at}" title="이 장면으로 이동">#${g.at}</button>` : '<span class="lm-range">이전 채팅</span>'}</div>
+  <div class="lm-shift-top"><span class="lm-shift-kind">성장</span><b class="lm-shift-who" data-trn>${esc(g.who)}</b><span class="lm-spacer"></span>${g.at >= 0 ? `<button type="button" class="lm-range lm-jump-msg" data-jump="${g.at}" title="이 장면으로 이동">#${g.at}</button>` : '<span class="lm-range">이전 채팅</span>'}</div>
   <p class="lm-shift-why lm-shift-text" data-tr>${esc(g.text)}</p>
 </div>`).join('');
     if (!shifts.length && !growth.length) return shiftsEmpty('아직 기록된 변화가 없어요. 압축하면 요약과 함께 쌓여요.');
     return `
 <div class="lm-shift-filters">
   <div class="lm-chip-row">${chip('all', '전체')}${chip('relation', '관계')}${chip('emotion', '감정')}${chip('change', '변화')}${chip('growth', '성장')}</div>
-  ${people.length > 1 ? `<label class="lm-shift-person-wrap"><span>인물</span><select class="text_pole lm-shift-person" aria-label="인물"><option value="">모든 인물</option>${people.map(([k, name]) => `<option value="${esc(k)}">${esc(name)}</option>`).join('')}</select></label>` : ''}
+  ${people.length > 1 ? `<label class="lm-shift-person-wrap"><span>인물</span><select class="text_pole lm-shift-person" aria-label="인물"><option value="">모든 인물</option>${people.map(([k, name]) => `<option value="${esc(k)}" data-trn>${esc(name)}</option>`).join('')}</select></label>` : ''}
 </div>
 <p class="lm-shift-none" hidden>고른 조건에 맞는 변화가 없어요.</p>
 <div class="lm-list lm-shift-list" id="lm_shifts">${shifts.map(shiftRow).join('')}${growthRows}</div>`;
@@ -895,6 +916,7 @@ function shiftsPaneHtml(memory) {
       <div class="lm-callout-text"><b>지난 기억에서 관계·변화를 채울 수 있어요</b><span>${need}. 저장된 요약만 읽어서 채워요.</span></div>
       <button type="button" class="lm-toolbtn lm-toolbtn-accent" id="lm_find_shifts">${icon('sparkle')}<span>찾기</span></button>
     </div>` : ''}
+    ${relKoNeeds(memory).count ? `<div class="lm-relko-bar">${relKoButtonHtml()}</div>` : ''}
     <div class="lm-seg-tabs" role="tablist">${view('rel', '관계도', graph.edges.length, true)}${view('emo', '감정 변화', emoCount, false)}${view('log', '변화 기록', nShifts, false)}</div>
     <div class="lm-shift-view" data-shift-pane="rel">
       ${graph.edges.length ? `<div class="lm-shift-viewhead"><p class="lm-hint">이름이나 위 칩을 누르면 그 사람의 관계만 보여요. 선 위 글씨를 누르면 설명으로 가요.</p><button type="button" class="lm-toolbtn" id="lm_relmap_big" title="관계도를 크게 띄워요">${icon('graph')}<span>크게 보기</span></button></div>${relationChartHtml(graph, { editable: true })}` : shiftsEmpty('아직 그릴 관계가 없어요. 압축하면 기록부에 “A -> B” 관계 항목이 생기고 여기에 그려져요.')}
@@ -906,7 +928,8 @@ function shiftsPaneHtml(memory) {
 function bindShiftsPane(root, memory) {
     const pane = root.querySelector('[data-lm-pane="shifts"]');
     if (!pane) return;
-    bindRelationChart(pane, relationGraph(memory));
+    const chart = bindRelationChart(pane, relationGraph(memory));
+    bindRelationKorean(pane, memory, chart);
     let kind = 'all';
     let person = '';
     const apply = () => {
@@ -980,6 +1003,195 @@ function needsTranslation(memory) {
     return !sameLanguage(memoryLanguage(memory), 'Korean');
 }
 
+// ---------------------------------------------------------------- 관계도 한국어로 보기
+// The relationship map, emotion changes and change log read in Korean: names in Hangul (as they
+// are read in the story's language), captions and descriptions translated. Saved per chat, so
+// reopening (even after a reload) shows Korean right away without asking the model again.
+const relKoMem = new Map();
+const relKoKey = (chatId) => `lm_relko_${chatId}`;
+
+async function loadRelKo(chatId = ctx().getCurrentChatId()) {
+    const id = String(chatId ?? '');
+    if (relKoMem.has(id)) return relKoMem.get(id);
+    let saved = null;
+    if (id) { try { saved = await store()?.getItem(relKoKey(id)); } catch { /* no storage */ } }
+    const dict = { on: !!saved?.on, names: { ...(saved?.names || {}) }, texts: { ...(saved?.texts || {}) } };
+    relKoMem.set(id, dict);
+    return dict;
+}
+
+async function saveRelKo(chatId, dict) {
+    const id = String(chatId ?? '');
+    relKoMem.set(id, dict);
+    if (!id) return;
+    try { await store()?.setItem(relKoKey(id), { on: dict.on, names: dict.names, texts: dict.texts }); } catch (err) { console.warn(LOG_PREFIX, 'save relation translation', err); }
+}
+
+// Everything the relationship views show that is not Korean yet: people's names and texts.
+function relKoNeeds(memory) {
+    const names = new Set();
+    const texts = new Set();
+    const addN = (n) => { const t = String(n ?? '').trim(); if (t && !alreadyIn(t, 'Korean')) names.add(t); };
+    const addT = (x) => { const t = String(x ?? '').trim(); if (t && !alreadyIn(t, 'Korean')) texts.add(t); };
+    if (memory) {
+        const graph = relationGraph(memory);
+        for (const nd of graph.nodes) addN(nd.name);
+        for (const e of graph.edges) { addN(e.a); addN(e.b); if (e.label) addT(e.label); addT(e.value); }
+        for (const x of memory.shifts || []) { addN(x.who); addN(x.toward); addT(x.before); addT(x.after); addT(x.why); }
+        for (const m of memory.cast || []) {
+            for (const g of m.growth || []) if (String(g.text || '').trim()) { addN(m.name); addT(g.text); }
+        }
+    }
+    return { names: [...names], texts: [...texts], count: names.size + texts.size };
+}
+
+function relKoMissing(memory, dict) {
+    const need = relKoNeeds(memory);
+    return need.names.filter(n => !dict.names[n]).length + need.texts.filter(t => !dict.texts[t]).length;
+}
+
+// Names as they are read, in Hangul. A description used as a name ("the man in white") is
+// translated instead. Anything unsure stays as written.
+async function readNamesInHangul(names, signal = null) {
+    const out = {};
+    for (let i = 0; i < names.length; i += 40) {
+        const part = names.slice(i, i + 40);
+        const input = Object.fromEntries(part.map((n, k) => [String(k + 1), n]));
+        const system = 'You write the names of story characters in Korean Hangul. The user sends a JSON object of numbered names. For each, write how the name is read, in Hangul: Japanese names by their Japanese reading (美奈 → 미나, 健 → 켄), Chinese names by their Mandarin reading (林远 → 린위안), Western names by the usual Korean spelling (Alice → 앨리스). If a value is a description or title rather than a name, translate it into short natural Korean. If you are not sure how a name is read, return it unchanged. Reply with ONLY a JSON object with exactly the same keys.';
+        let parsed = null;
+        try { parsed = parseJsonLenient(await callModel(system, JSON.stringify(input), { task: 'helper', retries: 1, signal })); } catch (err) {
+            if (String(err?.message) === 'aborted') throw err;
+            console.warn(LOG_PREFIX, 'name reading failed', err);
+        }
+        if (Array.isArray(parsed) && parsed.length === 1 && parsed[0] && typeof parsed[0] === 'object') parsed = parsed[0];
+        part.forEach((n, k) => {
+            const v = parsed && typeof parsed === 'object' ? parsed[String(k + 1)] : null;
+            if (typeof v === 'string' && v.trim() && v.trim().length <= 40 && !looksRefused(v)) out[n] = v.trim();
+        });
+    }
+    return out;
+}
+
+// Translate only what is missing, names first so the texts use the same Hangul names.
+async function relKoTranslate(memory, dict, { onProgress = null } = {}) {
+    const need = relKoNeeds(memory);
+    let failed = 0;
+    const names = need.names.filter(n => !dict.names[n]);
+    if (names.length) {
+        onProgress?.(0, 0);
+        const read = await readNamesInHangul(names);
+        Object.assign(dict.names, read);
+        failed += names.filter(n => !read[n]).length;
+    }
+    const texts = need.texts.filter(t => !dict.texts[t]);
+    if (texts.length) {
+        const glossary = need.names.filter(n => dict.names[n] && dict.names[n] !== n).map(n => `${n} = ${dict.names[n]}`).join('; ');
+        const note = glossary ? `Exception: write these character names in Hangul exactly as given: ${glossary}.` : '';
+        const out = await translateTexts(texts, 'Korean', { onProgress, note, cacheTag: glossary ? `+names:${hashString(glossary)}` : '', });
+        texts.forEach((t, i) => { if (out[i] && out[i] !== t) dict.texts[t] = out[i]; });
+        failed += out.failed || 0;
+    }
+    // Keep only what this chat still shows, so the saved copy does not grow forever.
+    const keepN = new Set(need.names);
+    const keepT = new Set(need.texts);
+    dict.names = Object.fromEntries(Object.entries(dict.names).filter(([k]) => keepN.has(k)));
+    dict.texts = Object.fromEntries(Object.entries(dict.texts).filter(([k]) => keepT.has(k)));
+    return failed;
+}
+
+// The relationship graph with Korean words; keys stay the same, so picking a person still works.
+function koRelationGraph(graph, dict) {
+    const n = (x) => dict.names[String(x ?? '').trim()] || x;
+    const t = (x) => dict.texts[String(x ?? '').trim()] || x;
+    return {
+        ...graph,
+        nodes: graph.nodes.map(nd => ({ ...nd, name: n(nd.name), orig: nd.name })),
+        edges: graph.edges.map(e => ({ ...e, a: n(e.a), b: n(e.b), origA: e.a, origB: e.b, label: e.label ? t(e.label) : '', value: t(e.value) })),
+    };
+}
+
+// Emotion changes and the change log are swapped in place ([data-tr] texts, [data-trn] names).
+function relKoSwapText(root, dict, on) {
+    root.querySelectorAll('[data-tr], [data-trn]').forEach(el => {
+        if (el.closest('.lm-rel-list, .lm-rel-svg, .lm-rel-people')) return;
+        if (el.dataset.orig === undefined) el.dataset.orig = el.textContent;
+        const orig = el.dataset.orig;
+        const key = orig.trim();
+        const ko = el.hasAttribute('data-trn') ? dict.names[key] : dict.texts[key];
+        el.textContent = on && ko ? ko : orig;
+    });
+}
+
+function relKoButtonHtml() {
+    return `<span class="lm-relko"><button type="button" class="lm-toolbtn lm-relko-btn" title="이름은 한글 읽기로, 관계와 설명은 한국어로 보여줘요. 저장된 기억은 그대로예요">${icon('wiki')}<span>한국어로 보기</span></button><button type="button" class="lm-link-btn lm-relko-more" hidden></button></span>`;
+}
+
+function bindRelationKorean(root, memory, chart) {
+    const btn = root.querySelector('.lm-relko-btn');
+    if (!btn || !memory) return;
+    const more = root.querySelector('.lm-relko-more');
+    const label = btn.querySelector('span');
+    const chatId = ctx().getCurrentChatId();
+    const graph = relationGraph(memory);
+    let dict = null;
+    const show = (on) => {
+        chart?.setGraph?.(on ? koRelationGraph(graph, dict) : graph);
+        relKoSwapText(root, dict, on);
+        btn.dataset.state = on ? 'ko' : '';
+        label.textContent = on ? '원문 보기' : '한국어로 보기';
+        const left = on ? relKoMissing(memory, dict) : 0;
+        if (more) { more.hidden = !left; more.textContent = left ? `새 내용 ${left}개 번역` : ''; }
+    };
+    const translate = async () => {
+        btn.disabled = true;
+        if (more) more.disabled = true;
+        label.textContent = '번역하는 중… 닫아도 계속돼요';
+        try {
+            const failed = await relKoTranslate(memory, dict, {
+                onProgress: (i, n) => { label.textContent = n > 1 ? `번역하는 중 ${i}/${n}… 닫아도 계속돼요` : '번역하는 중… 닫아도 계속돼요'; },
+            });
+            dict.on = true;
+            await saveRelKo(chatId, dict);
+            if (failed) toastr.warning(`${failed}개는 번역하지 못해서 원문으로 뒀어요.`, APP_NAME, { timeOut: 5000 });
+            if (!root.isConnected) {
+                toastr.success('관계도 번역이 끝났어요. 다시 열면 한국어로 보여요.', APP_NAME, { timeOut: 6000 });
+                return;
+            }
+            show(true);
+        } catch (err) {
+            reportError('관계도 번역 실패', err);
+            show(btn.dataset.state === 'ko');
+        } finally {
+            btn.disabled = false;
+            if (more) more.disabled = false;
+        }
+    };
+    btn.disabled = true;
+    loadRelKo(chatId).then(d => {
+        dict = d;
+        btn.disabled = false;
+        // Turned on before: open in Korean with what was translated (new notes wait for a press).
+        if (dict.on && root.isConnected) show(true);
+    });
+    btn.addEventListener('click', () => {
+        if (!dict || btn.disabled) return;
+        if (btn.dataset.state === 'ko') {
+            dict.on = false;
+            saveRelKo(chatId, dict);
+            show(false);
+            return;
+        }
+        if (!relKoMissing(memory, dict)) {
+            dict.on = true;
+            saveRelKo(chatId, dict);
+            show(true);
+            return;
+        }
+        translate();
+    });
+    more?.addEventListener('click', () => { if (dict && !more.disabled) translate(); });
+}
+
 // ---------------------------------------------------------------- 호칭표
 // Who calls whom what, as one table: speakers down the side, the people they address across.
 function addressTableHtml(memory) {
@@ -1039,18 +1251,14 @@ async function openRelationMap(memory = getMemory(false)) {
 <div class="lm-root lm-relmap">
   <div class="lm-pop-head">
     <h3>${icon('graph')}관계도</h3>
-    ${graph.edges.length && needsTranslation(memory) ? `<button type="button" class="lm-toolbtn" id="lm_rel_ko">${icon('wiki')}<span>한국어로 보기</span></button>` : ''}
+    ${graph.edges.length && relKoNeeds(memory).count ? relKoButtonHtml() : ''}
   </div>
   ${graph.edges.length ? `
   <p class="lm-hint">기록부의 관계 항목으로 그렸어요. 선 위 글씨는 두 사람 사이를 짧게 적은 거예요. 인물을 누르면 그 사람의 관계만, 선을 누르면 그 관계의 설명을 보여줘요.</p>
   ${relationChartHtml(graph)}` : '<div class="lm-empty">아직 그릴 관계가 없어요. 압축하면 기록부에 “A -> B” 형식의 관계 항목이 생기고, 여기에 그려져요. 기억장 → 기록부에서 직접 추가해도 돼요.</div>'}
 </div>`;
     applyThemeMode(root.firstElementChild);
-    bindRelationChart(root, graph);
-    root.addEventListener('click', (event) => {
-        const ko = event.target.closest('#lm_rel_ko');
-        if (ko) toggleTranslation(root, ko);
-    });
+    bindRelationKorean(root, memory, bindRelationChart(root, graph));
     await new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
