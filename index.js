@@ -9321,7 +9321,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.1.0';
+const EXT_VERSION = '2.1.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9907,7 +9907,7 @@ function askPanelHtml(memory) {
     return `
 <div class="lm-ask">
   <form class="lm-ask-row" id="lm_ask_form">
-    <input class="text_pole" id="lm_ask_input" placeholder="예: 레온이랑 처음 만난 게 언제였지?" autocomplete="off" aria-label="질문">
+    <input class="text_pole" id="lm_ask_input" placeholder="예: 처음 만난 게 언제지?" autocomplete="off" aria-label="질문">
     <button type="submit" class="menu_button lm-btn lm-btn-primary" id="lm_ask_btn">${icon('ask')}<span>묻기</span></button>
   </form>
   <p class="lm-hint">기억과 로어북을 찾아서 언제, 무슨 일이 있었는지 알려줘요. #번호를 누르면 그 메시지로 이동해요.</p>
@@ -11135,7 +11135,7 @@ function impControl(value) {
     const options = [1, 2, 3, 4, 5]
         .map(v => `<label title="중요도 ${v}"><input type="radio" name="${name}" value="${v}" ${v === value ? 'checked' : ''}><span>${v}</span></label>`)
         .join('');
-    return `<div class="lm-imp" role="radiogroup" aria-label="중요도">${options}</div>`;
+    return `<span class="lm-imp-wrap"><span class="lm-imp-cap">중요도</span><div class="lm-imp" role="radiogroup" aria-label="중요도">${options}</div></span>`;
 }
 
 function readImp(row) {
@@ -11248,20 +11248,20 @@ function settingsHtml() {
 
       <div class="lm-actions">
         <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_btn_compress" title="미요약 메시지에서 한 구간을 요약해요">
-          ${icon('compress')}<span>압축</span><span class="lm-badge" id="lm_badge" hidden></span>
+          ${icon('compress')}<span class="lm-btn-label"><span>압축</span><small class="lm-btn-sub">밀린 대화 요약</small></span><span class="lm-badge" id="lm_badge" hidden></span>
         </button>
         <button type="button" class="menu_button lm-btn" id="lm_btn_all" title="남은 미요약 메시지를 처음부터 전부 요약해요">
-          ${icon('layers')}<span>전체 압축</span>
+          ${icon('layers')}<span class="lm-btn-label"><span>전체 압축</span><small class="lm-btn-sub">남은 대화 전부</small></span>
         </button>
         <button type="button" class="menu_button lm-btn lm-btn-stop" id="lm_btn_stop" title="진행 중인 작업을 멈춰요">
           ${icon('stop')}<span>중지</span>
         </button>
       </div>
       <div class="lm-quick">
-        <button type="button" class="lm-quickbtn" id="lm_btn_manager">${icon('book')}<span>기억장</span></button>
-        <button type="button" class="lm-quickbtn" id="lm_btn_ask">${icon('ask')}<span>묻기</span></button>
-        <button type="button" class="lm-quickbtn" id="lm_btn_compact" title="덜 중요한 기억부터 줄이고 오래된 것을 합쳐요">${icon('sparkle')}<span>정리</span></button>
-        <button type="button" class="lm-quickbtn" id="lm_btn_undo">${icon('undo')}<span>되돌리기</span></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_manager" title="코끼리가 기억한 내용을 보고 고쳐요">${icon('book')}<span>기억장</span><small class="lm-btn-sub">보고 고치기</small></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_ask" title="기억에게 지난 일을 물어봐요">${icon('ask')}<span>묻기</span><small class="lm-btn-sub">지난 일 질문</small></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_compact" title="덜 중요한 기억부터 줄이고 오래된 것을 합쳐요">${icon('sparkle')}<span>정리</span><small class="lm-btn-sub">기억 줄이기</small></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_undo" title="방금 한 압축·정리를 취소해요">${icon('undo')}<span>되돌리기</span><small class="lm-btn-sub">방금 일 취소</small></button>
       </div>
 
       <div class="lm-bundle-bar" id="lm_bundle_bar">
@@ -11292,7 +11292,7 @@ function settingsHtml() {
         </div>
         <div class="lm-setsearch">
           ${icon('search')}
-          <input type="search" class="text_pole" id="lm_setsearch" placeholder="설정 찾기 (예: 모순, 임베딩, 미리보기)" aria-label="설정 찾기" autocomplete="off">
+          <input type="search" class="text_pole" id="lm_setsearch" placeholder="설정 찾기 (예: 미리보기)" aria-label="설정 찾기" autocomplete="off">
         </div>
         <p class="lm-hint lm-setsearch-empty" id="lm_setsearch_empty" hidden>찾는 설정이 없어요. 다른 말로 찾아보세요.</p>
         <div class="lm-showall-row"><label class="lm-showall"><input type="checkbox" id="lm_showall"><span>모든 설정 보기</span><em id="lm_showall_count"></em></label><span class="lm-showall-links"><button type="button" class="lm-link-btn" id="lm_setup_reco_again" title="동작 설정을 추천값으로 되돌려요. 연결·언어·프롬프트·금지어는 그대로예요">${icon('rotate')}추천 설정으로</button><button type="button" class="lm-link-btn" id="lm_setup_again">${icon('sparkle')}설정 도우미</button></span></div>
@@ -12662,9 +12662,9 @@ function updateStatus() {
       </div>
       <div class="lm-legend">${legend || '<span class="lm-hint">대화가 쌓이면 압축을 눌러 코끼리에게 첫 기억을 만들어 주세요.</span>'}</div>
       <div class="lm-meter-row">
-        <span class="lm-meter-label">기억 크기</span>
+        <span class="lm-meter-label" title="답변마다 AI에게 함께 보내는 기억의 양이에요. 한도를 넘으면 정리를 눌러 줄여요">기억 크기</span>
         <div class="lm-meter ${over ? 'over' : ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
-        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${s.memoryBudget.toLocaleString()}</span>
+        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${s.memoryBudget.toLocaleString()} <small>토큰</small></span>
       </div>
       ${memory && tokens ? (() => {
         const b = memoryBreakdown(memory);
@@ -13612,7 +13612,7 @@ function managerHtml(memory) {
       ${wikiPages.length && needsTranslation(memory) ? `<button type="button" class="lm-toolbtn" data-ko-scope="wiki" title="위키만 한국어로 번역해서 읽어요">${icon('wiki')}<span>한국어로</span></button>` : ''}
       ${wikiPages.length ? tool('lm_wiki_reset', 'reset', '위키 초기화', 'lm-toolbtn-danger', '위키 문서를 모두 지워요. 기록부와 사건은 그대로예요') : ''}
     </div>
-    <p class="lm-hint lm-pane-intro">기록부와 사건을 바탕으로 인물, 장소, 물건을 문서로 정리해요.${memory.wiki?.updatedAt ? ` 마지막 정리: ${new Date(memory.wiki.updatedAt).toLocaleString()}` : ''}</p>
+    <p class="lm-hint lm-pane-intro">기록부와 사건을 바탕으로 인물, 장소, 물건을 문서로 정리해요.${memory.wiki?.updatedAt ? ` 마지막 정리: ${new Date(memory.wiki.updatedAt).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}` : ''}</p>
     ${wikiPages.length ? `<div class="lm-search">${icon('search')}<input class="text_pole lm-filter" id="lm_wiki_filter" placeholder="위키 찾기" aria-label="위키 찾기"></div>${bulkBar('wiki')}` : ''}
     <div id="lm_wiki" class="lm-list">${wikiPages.map(wikiPageHtml).join('') || '<div class="lm-empty">아직 위키가 없어요. 위키 만들기를 눌러 정리해 보세요.</div>'}</div>
   </section>

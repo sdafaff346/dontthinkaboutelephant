@@ -414,9 +414,9 @@ function updateStatus() {
       </div>
       <div class="lm-legend">${legend || '<span class="lm-hint">대화가 쌓이면 압축을 눌러 코끼리에게 첫 기억을 만들어 주세요.</span>'}</div>
       <div class="lm-meter-row">
-        <span class="lm-meter-label">기억 크기</span>
+        <span class="lm-meter-label" title="답변마다 AI에게 함께 보내는 기억의 양이에요. 한도를 넘으면 정리를 눌러 줄여요">기억 크기</span>
         <div class="lm-meter ${over ? 'over' : ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
-        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${s.memoryBudget.toLocaleString()}</span>
+        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${s.memoryBudget.toLocaleString()} <small>토큰</small></span>
       </div>
       ${memory && tokens ? (() => {
         const b = memoryBreakdown(memory);

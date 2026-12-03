@@ -142,7 +142,7 @@ function impControl(value) {
     const options = [1, 2, 3, 4, 5]
         .map(v => `<label title="중요도 ${v}"><input type="radio" name="${name}" value="${v}" ${v === value ? 'checked' : ''}><span>${v}</span></label>`)
         .join('');
-    return `<div class="lm-imp" role="radiogroup" aria-label="중요도">${options}</div>`;
+    return `<span class="lm-imp-wrap"><span class="lm-imp-cap">중요도</span><div class="lm-imp" role="radiogroup" aria-label="중요도">${options}</div></span>`;
 }
 
 function readImp(row) {
@@ -255,20 +255,20 @@ function settingsHtml() {
 
       <div class="lm-actions">
         <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_btn_compress" title="미요약 메시지에서 한 구간을 요약해요">
-          ${icon('compress')}<span>압축</span><span class="lm-badge" id="lm_badge" hidden></span>
+          ${icon('compress')}<span class="lm-btn-label"><span>압축</span><small class="lm-btn-sub">밀린 대화 요약</small></span><span class="lm-badge" id="lm_badge" hidden></span>
         </button>
         <button type="button" class="menu_button lm-btn" id="lm_btn_all" title="남은 미요약 메시지를 처음부터 전부 요약해요">
-          ${icon('layers')}<span>전체 압축</span>
+          ${icon('layers')}<span class="lm-btn-label"><span>전체 압축</span><small class="lm-btn-sub">남은 대화 전부</small></span>
         </button>
         <button type="button" class="menu_button lm-btn lm-btn-stop" id="lm_btn_stop" title="진행 중인 작업을 멈춰요">
           ${icon('stop')}<span>중지</span>
         </button>
       </div>
       <div class="lm-quick">
-        <button type="button" class="lm-quickbtn" id="lm_btn_manager">${icon('book')}<span>기억장</span></button>
-        <button type="button" class="lm-quickbtn" id="lm_btn_ask">${icon('ask')}<span>묻기</span></button>
-        <button type="button" class="lm-quickbtn" id="lm_btn_compact" title="덜 중요한 기억부터 줄이고 오래된 것을 합쳐요">${icon('sparkle')}<span>정리</span></button>
-        <button type="button" class="lm-quickbtn" id="lm_btn_undo">${icon('undo')}<span>되돌리기</span></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_manager" title="코끼리가 기억한 내용을 보고 고쳐요">${icon('book')}<span>기억장</span><small class="lm-btn-sub">보고 고치기</small></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_ask" title="기억에게 지난 일을 물어봐요">${icon('ask')}<span>묻기</span><small class="lm-btn-sub">지난 일 질문</small></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_compact" title="덜 중요한 기억부터 줄이고 오래된 것을 합쳐요">${icon('sparkle')}<span>정리</span><small class="lm-btn-sub">기억 줄이기</small></button>
+        <button type="button" class="lm-quickbtn" id="lm_btn_undo" title="방금 한 압축·정리를 취소해요">${icon('undo')}<span>되돌리기</span><small class="lm-btn-sub">방금 일 취소</small></button>
       </div>
 
       <div class="lm-bundle-bar" id="lm_bundle_bar">
@@ -299,7 +299,7 @@ function settingsHtml() {
         </div>
         <div class="lm-setsearch">
           ${icon('search')}
-          <input type="search" class="text_pole" id="lm_setsearch" placeholder="설정 찾기 (예: 모순, 임베딩, 미리보기)" aria-label="설정 찾기" autocomplete="off">
+          <input type="search" class="text_pole" id="lm_setsearch" placeholder="설정 찾기 (예: 미리보기)" aria-label="설정 찾기" autocomplete="off">
         </div>
         <p class="lm-hint lm-setsearch-empty" id="lm_setsearch_empty" hidden>찾는 설정이 없어요. 다른 말로 찾아보세요.</p>
         <div class="lm-showall-row"><label class="lm-showall"><input type="checkbox" id="lm_showall"><span>모든 설정 보기</span><em id="lm_showall_count"></em></label><span class="lm-showall-links"><button type="button" class="lm-link-btn" id="lm_setup_reco_again" title="동작 설정을 추천값으로 되돌려요. 연결·언어·프롬프트·금지어는 그대로예요">${icon('rotate')}추천 설정으로</button><button type="button" class="lm-link-btn" id="lm_setup_again">${icon('sparkle')}설정 도우미</button></span></div>
