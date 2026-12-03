@@ -374,6 +374,7 @@ function recordInjection(type, recalled) {
                 to: r.item.to,
                 when: r.item.when || '',
                 text: String(r.item.display || '').replace(/\s+/g, ' ').slice(0, 220),
+                full: String(r.item.display || '').slice(0, 1500),
                 score: Math.round((r.score || 0) * 100),
                 why: r.why || '',
             })),

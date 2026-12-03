@@ -33,6 +33,7 @@ function registerCommands() {
     simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
+    simple('lm-status-detect', '이 채팅의 상태창 모양을 자동으로 찾고, 고르면 이 채팅에 고정합니다.', () => { openStatusDetect(); return ''; });
     simple('lm-relations', '기록부의 관계 항목으로 인물 관계도를 그립니다.', () => { openRelationMap(); return ''; });
     simple('lm-merge', '다른 채팅이나 파일의 기억을 지금 기억에 합칩니다.', async () => { await openMerge(); return ''; });
     simple('lm-compare', '같은 대화를 두 지시문 방식으로 요약해 비교합니다.', async () => { await compareStyles(); return ''; });
@@ -199,12 +200,7 @@ function registerCommands() {
         callback: async (_args, value) => {
             const text = String(value || '').trim();
             if (!text || !hasChat()) return '';
-            const memory = getMemory(true);
-            pushHistory(memory, '기억에 새기기');
-            memory.ledger.entries.push({ id: newId(), cat: 'note', key: `메모 #${ctx().chat.length - 1}`, value: text, importance: 5, pinned: true, status: 'open', updatedAt: ctx().chat.length - 1, knownBy: [], due: '' });
-            await ctx().saveMetadata();
-            refreshInjection();
-            updateStatus();
+            await saveMustRemember(text, { label: '기억에 새기기' });
             return '';
         },
         unnamedArgumentList: [

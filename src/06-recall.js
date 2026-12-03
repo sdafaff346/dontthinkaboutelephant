@@ -50,13 +50,16 @@ function fnv1a(str) {
     return (h >>> 0) || 1;
 }
 
+// Lists in old or hand-edited memory can be a string or missing.
+const asList = (v) => (Array.isArray(v) ? v.filter(x => x != null && String(x).trim()).map(String) : typeof v === 'string' && v.trim() ? v.split(/\s*[,，、]\s*/).filter(Boolean) : []);
+
 function eventEmbedText(e) {
     const bits = [e.text];
-    if (e.characters?.length) bits.push(`Characters: ${e.characters.join(', ')}`);
+    if (asList(e.characters).length) bits.push(`Characters: ${asList(e.characters).join(', ')}`);
     if (e.place) bits.push(`Place: ${e.place}`);
-    if (e.items?.length) bits.push(`Items: ${e.items.join(', ')}`);
-    if (e.keywords?.length) bits.push(`Keywords: ${e.keywords.join(', ')}`);
-    if (e.tags?.length) bits.push(`Tags: ${e.tags.join(', ')}`);
+    if (asList(e.items).length) bits.push(`Items: ${asList(e.items).join(', ')}`);
+    if (asList(e.keywords).length) bits.push(`Keywords: ${asList(e.keywords).join(', ')}`);
+    if (asList(e.tags).length) bits.push(`Tags: ${asList(e.tags).join(', ')}`);
     return bits.join(' | ');
 }
 
@@ -64,21 +67,24 @@ function buildCorpus(memory) {
     const s = getSettings();
     const items = [];
     for (const e of memory.events || []) {
+        // A note without text (an old import, a field cleared by hand) has nothing to find and
+        // would break the list sent to the AI.
+        if (!e || typeof e.text !== 'string' || !e.text.trim()) continue;
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])], tags: e.tags || [], characters: e.characters || [] });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
     }
     // Summaries in the timeline. With layered memory the older ones are not in the always-on
     // block, so recall brings them back when the scene is about them; the ones in the block are
     // left out at search time (hybridRecall), so the index does not change as the window moves.
     for (const n of memory.timeline || []) {
-        if (!n?.text) continue;
-        const text = `${n.title}: ${n.text}${n.keywords?.length ? ` | Keywords: ${n.keywords.join(', ')}` : ''}`;
-        items.push({ hash: hashString(`nd|${n.id}|${text}`), kind: 'node', nodeId: n.id, tier: n.tier, title: n.title, text, display: `${n.title}: ${n.text}`, importance: n.importance || 3, from: n.from, to: n.to, when: n.when || '', keywords: n.keywords || [] });
+        if (typeof n?.text !== 'string' || !n.text.trim()) continue;
+        const text = `${n.title}: ${n.text}${asList(n.keywords).length ? ` | Keywords: ${asList(n.keywords).join(', ')}` : ''}`;
+        items.push({ hash: hashString(`nd|${n.id}|${text}`), kind: 'node', nodeId: n.id, tier: n.tier, title: n.title, text, display: `${n.title}: ${n.text}`, importance: n.importance || 3, from: n.from, to: n.to, when: n.when || '', keywords: asList(n.keywords) });
     }
     for (const a of memory.archive || []) {
-        if (a.rewound) continue;
-        const text = `${a.title}: ${a.text}${a.keywords?.length ? ` | Keywords: ${a.keywords.join(', ')}` : ''}`;
-        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: a.keywords || [] });
+        if (!a || a.rewound || typeof a.text !== 'string' || !a.text.trim()) continue;
+        const text = `${a.title}: ${a.text}${asList(a.keywords).length ? ` | Keywords: ${asList(a.keywords).join(', ')}` : ''}`;
+        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: asList(a.keywords) });
     }
     const { chat } = ctx();
     const allMode = s.indexAllMessages;

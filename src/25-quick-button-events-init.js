@@ -9,6 +9,7 @@ function quickMenuItems() {
         ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
         bgOn && ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}${bgQueue.length ? ` 외 ${bgQueue.length}` : ''}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgRunningFor() ? toastr.info(`이 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
         ['manager', 'book', '기억장', () => openManager()],
+        ['remember', 'pin', '꼭 기억할 것 추가', () => promptMustRemember()],
         ['injected', 'search', '방금 넣은 기억 보기', () => openPeek()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
@@ -116,6 +117,7 @@ function syncBgMenus() {
 function onChatChanged() {
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
+    setTimeout(renderStatusPinNote, 300);
     setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
     if (!bgResumeAsked) {
         bgResumeAsked = true;

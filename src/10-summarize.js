@@ -778,7 +778,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                             continue;
                         }
                         if (choice.action === 'stop') stop = true;
-                        else summary.node = choice.node;
+                        else { summary.node = choice.node; summary.remember = choice.remember; }
                         break;
                     }
                     if (stop) { stopRun = true; break; }
@@ -787,6 +787,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                 const { node, ops, events, voices, hooks, changes } = summary;
                 markStarredNode(node, batch);
                 pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
+                for (const line of summary.remember || []) addMustRemember(memory, line, { key: `요약 #${batch.from}~#${batch.to}`, at: batch.to });
                 const episodeId = newId();
                 addEvents(memory, events, batch, episodeId);
                 addShifts(memory, changes, batch, episodeId);
@@ -910,8 +911,19 @@ async function previewEpisode(summary, batch) {
     <textarea class="text_pole lm-text" rows="9" aria-label="내용">${esc(node.text)}</textarea>
     <input class="text_pole lm-kw" value="${esc((node.keywords || []).join(', '))}" placeholder="회상 키워드" aria-label="회상 키워드">
   </div>
+  <div class="lm-remember-box">
+    <div class="lm-remember-head"><span class="lm-field-label">${icon('pin')}꼭 기억할 것 (선택)</span><button type="button" class="lm-chipbtn lm-remember-sel" title="위 요약에서 드래그로 고른 부분을 아래로 옮겨요">고른 글 넣기</button></div>
+    <textarea class="text_pole lm-remember-text" rows="2" placeholder="이 구간에서 절대 잊으면 안 되는 것이 있으면 한 줄에 하나씩 적어요. 요약과 따로 늘 AI에게 전달돼요" aria-label="꼭 기억할 것"></textarea>
+  </div>
   <p class="lm-hint">함께 찾은 사건 ${events?.length || 0}개와 기록부 변경 ${ops?.length || 0}건도 같이 저장돼요.</p>
 </div>`;
+    root.querySelector('.lm-remember-sel')?.addEventListener('click', () => {
+        const ta = root.querySelector('.lm-node-body .lm-text');
+        const picked = ta && ta.selectionEnd > ta.selectionStart ? ta.value.slice(ta.selectionStart, ta.selectionEnd).trim() : '';
+        if (!picked) return toastr.info('위 요약에서 넣을 부분을 먼저 드래그해서 골라 주세요.', APP_NAME);
+        const box = root.querySelector('.lm-remember-text');
+        box.value = [box.value.trim(), picked.replace(/\s*\n+\s*/g, ' ')].filter(Boolean).join('\n');
+    });
     applyThemeMode(root.firstElementChild);
     const popup = new c.Popup(root, c.POPUP_TYPE.CONFIRM, '', {
         okButton: '저장',
@@ -935,6 +947,7 @@ async function previewEpisode(summary, batch) {
             keywords: body.querySelector('.lm-kw').value.split(/[,，、]/).map(k => k.trim()).filter(k => k.length >= 2),
             importance: readImp(body),
         },
+        remember: (root.querySelector('.lm-remember-text')?.value || '').split('\n').map(l => l.trim()).filter(Boolean).slice(0, 10),
     };
 }
 

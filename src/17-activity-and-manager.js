@@ -117,6 +117,8 @@ function renderLive() {
         const here = bgJob.ref.chatId === ctx().getCurrentChatId();
         const waiting = bgQueue.length ? ` · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}` : '';
         rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${waiting}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝난 구간은 바로 그 채팅에 저장돼요</span>`));
+    } else if (bgWaitingTab && bgQueue.length) {
+        rows.push(liveRow('busy', '백그라운드 압축', `다른 탭에서 압축하고 있어서 기다려요${bgWaitingTab.label ? ` (${esc(bgWaitingTab.label)})` : ''} · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}<span class="lm-live-sub">같은 채팅을 두 번 요약하지 않도록 한 탭씩 해요</span>`));
     } else if (bgNotice && Date.now() - bgNotice.at < 6 * 3600 * 1000) {
         rows.push(liveRow(bgNotice.level === 'err' ? 'err' : bgNotice.level === 'warn' ? 'warn' : 'on', '백그라운드 압축', `${esc(bgNotice.label)} · ${esc(bgNotice.text)}`, bgNotice.at));
     }
@@ -306,10 +308,11 @@ function lastInjectionHtml() {
     const time = new Date(li.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const row = (name, tokens, note = '') => `<div class="lm-inj-row"><span class="lm-inj-name">${name}</span><span class="lm-chip">${tokens ? `약 ${tokens.toLocaleString()}토큰` : '없음'}</span>${note ? `<span class="lm-hint">${note}</span>` : ''}</div>`;
     const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
-    const items = li.recall.items.map(it => `
+    const items = li.recall.items.map((it, k) => `
       <li class="lm-inj-item">
         <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">겹친 말: ${esc(it.why)}</span>` : ''}</div>
         <div class="lm-inj-text">${esc(it.text)}</div>
+        <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-inj-remember" data-k="${k}" title="이 옛 기억을 '꼭 기억할 것'에 넣어서 앞으로 늘 AI에게 전달해요">${icon('pin')}꼭 기억할 것으로</button></div>
       </li>`).join('');
     return `<section class="lm-peek lm-last-inj">
       <header><b>지난 답변에 넣은 기억</b><span class="lm-chip">${time}</span>${li.mode === 'macro' ? '<span class="lm-chip">매크로 자리에</span>' : ''}</header>
@@ -356,6 +359,12 @@ async function openPeek() {
       ${block('관련 옛 기억 (회상)', macro ? '{{elephantRecall}} 자리' : `채팅 안 깊이 ${s.recallDepth}`, recall, recallNote)}
     </div>`;
     applyThemeMode(wrap.firstElementChild);
+    wrap.querySelectorAll('.lm-inj-remember').forEach(btn => btn.addEventListener('click', async () => {
+        const it = lastInjection?.recall?.items?.[Number(btn.dataset.k)];
+        if (!it) return;
+        const ok = await promptMustRemember(it.full || it.text, { key: `${RECALL_KIND_KO[it.kind] || '옛 기억'} ${it.from >= 0 ? `#${it.from}~#${it.to}` : ''}`.trim(), at: it.to >= 0 ? it.to : null });
+        if (ok) { btn.disabled = true; btn.innerHTML = `${icon('check')}꼭 기억할 것에 넣음`; }
+    }));
     await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
@@ -504,6 +513,7 @@ function nodeCard(node) {
     <label class="lm-quiet-row"><span class="lm-quiet-k">작중 시간</span><input class="text_pole lm-when lm-quiet" value="${esc(node.when || '')}" placeholder="예: 3일째 저녁" aria-label="작중 시간"></label>
     <textarea class="text_pole lm-text lm-quiet" rows="4" aria-label="내용">${esc(node.text)}</textarea>
     <label class="lm-quiet-row"><span class="lm-quiet-k">키워드</span><input class="text_pole lm-kw lm-quiet" value="${esc((node.keywords || []).join(', '))}" placeholder="회상용, 쉼표로 구분" aria-label="회상 키워드"></label>
+    <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
   </div>
 </div>`;
 }
@@ -604,6 +614,7 @@ function eventRow(e) {
   </div>
   <textarea class="text_pole lm-text" rows="2" aria-label="사건 내용">${esc(e.text)}</textarea>
   ${e.tags?.length ? `<div class="lm-event-tags" title="회상할 때 쓰는 주제 꼬리표">${e.tags.map(t => `<span class="lm-chip"># ${esc(t)}</span>`).join('')}</div>` : ''}
+  <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </div>`;
 }
 
