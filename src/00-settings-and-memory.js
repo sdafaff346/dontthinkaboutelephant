@@ -116,6 +116,15 @@ const defaultSettings = Object.freeze({
     sagaMaxWords: 1500,
     staleAfter: 400,
     archiveMax: 1000,
+    // v2.1.0 layered memory: the always-on block keeps the newest summaries in full and lists the
+    // older ones by title; their full text comes back with recall when the scene is about them.
+    layeredMemory: true,
+    coreRecentNodes: 6,
+    relevantNodes: 2,
+    relevantNodeBudget: 1200,
+    // 'auto' puts the memory where the settings below say; 'macro' leaves it to {{elephant…}}
+    // macros the user places in the preset.
+    injectMode: 'auto',
     injectPosition: 'in_prompt',
     injectDepth: 6,
     injectRole: 'system',
@@ -489,6 +498,7 @@ function getMemory(create = true) {
         if (!Array.isArray(memory[key])) memory[key] = [];
     }
     if (!memory.saga || typeof memory.saga !== 'object') memory.saga = base.saga;
+    syncSagaParts(memory);
     if (!memory.ledger || typeof memory.ledger !== 'object') memory.ledger = base.ledger;
     if (!memory.wiki || typeof memory.wiki !== 'object') memory.wiki = base.wiki;
     if (!Array.isArray(memory.wiki.pages)) memory.wiki.pages = [];
@@ -504,6 +514,36 @@ function getMemory(create = true) {
     }
     if (!Array.isArray(memory.hooks)) memory.hooks = [];
     return memory;
+}
+
+// ---------------------------------------------------------------- story so far, in parts
+// Up to v2.0.8 "the story so far" was one text that the model rewrote every time old chapters were
+// folded in, so the start of the story was summarized again and again and wore away. Now it is a
+// list of parts: each fold adds one short part about the chapters it takes in and leaves the
+// earlier parts as they are. saga.text stays the plain join of the parts, so every reader of
+// saga.text (and older code paths that write it) keeps working: if saga.text was set directly
+// (an import, a fix, an old chat), the parts are rebuilt from it here.
+function joinSagaParts(parts) {
+    return parts.map(p => String(p.text || '').trim()).filter(Boolean).join('\n\n');
+}
+
+function syncSagaParts(memory) {
+    const saga = memory.saga;
+    const text = String(saga.text || '').trim();
+    if (!Array.isArray(saga.parts)) {
+        // An old chat: its whole story so far becomes the first part, kept as it was written.
+        saga.parts = text ? [{ id: newId(), from: -1, to: saga.coversTo ?? -1, text, legacy: true }] : [];
+        return;
+    }
+    saga.parts = saga.parts.filter(p => p && typeof p === 'object' && String(p.text || '').trim());
+    if (joinSagaParts(saga.parts) === text) return;
+    // Written directly: keep it as one part the user (or the import) owns.
+    saga.parts = text ? [{ id: newId(), from: saga.parts[0]?.from ?? -1, to: saga.coversTo ?? -1, text, edited: true }] : [];
+}
+
+function setSagaParts(memory, parts, coversTo = memory.saga.coversTo) {
+    const clean = parts.filter(p => String(p.text || '').trim());
+    memory.saga = { ...memory.saga, parts: clean, text: joinSagaParts(clean), coversTo: clean.length ? coversTo : -1 };
 }
 
 function newId() {

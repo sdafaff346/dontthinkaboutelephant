@@ -540,6 +540,43 @@ function timelineText(memory, { lastN = null } = {}) {
         .join('\n\n');
 }
 
+// ---------------------------------------------------------------- layers (v2.1.0)
+// The always-on block used to carry every summary in the timeline, oldest to newest, whether or
+// not the scene had anything to do with them. Research on long contexts (Lost in the Middle,
+// Context Rot) and on agent memory (MemGPT, Generative Agents) points the same way: keep a small
+// core in view at all times and bring older material in only when it is relevant. So the core
+// keeps the newest summaries (and pinned or starred ones) in full; the older ones are listed by
+// title, and their full text is a recall candidate scored by relevance, importance and recency.
+function coreNodeIds(memory) {
+    const s = getSettings();
+    if (!s.layeredMemory) return null;
+    const keep = clampInt(s.coreRecentNodes, 1, 200, 6);
+    const all = memory.timeline || [];
+    return new Set(all.filter((n, i) => n.pinned || n.starred || i >= all.length - keep).map(n => n.id));
+}
+
+function layeredView(memory) {
+    if (!memory || Array.isArray(memory.earlier)) return memory;
+    const ids = coreNodeIds(memory);
+    if (!ids) return { ...memory, earlier: [] };
+    return { ...memory, timeline: memory.timeline.filter(n => ids.has(n.id)), earlier: memory.timeline.filter(n => !ids.has(n.id)) };
+}
+
+function earlierIndexText(view) {
+    const list = view?.earlier || [];
+    if (!list.length) return '';
+    return `[Earlier chapters and episodes, titles only]\nTheir full summaries are not repeated here. When one of them matters to the current scene, its details are given in <recalled_memories> near the latest messages.\n${list
+        .map(n => `- ${n.tier === 'chapter' ? 'Chapter' : 'Episode'}: ${n.title} (${rangeLabel(n.from, n.to)}${n.when ? `; in-story: ${n.when}` : ''})`).join('\n')}`;
+}
+
+function sagaSection(memory) {
+    const text = sagaPartsText(memory, { labels: true });
+    if (!text) return '';
+    return (memory.saga.parts || []).length > 1
+        ? `[The story so far, in parts, oldest first]\n${text}`
+        : `[The story so far]\n${text}`;
+}
+
 // The memory block is kept near the size limit by tidying when summaries are made, but a big
 // memory (imported, merged, or tidying switched off) used to be sent whole with every reply.
 // Over the limit, send a lighter view: details that matter least go first. The memory itself
@@ -566,20 +603,25 @@ function fitMemoryView(memory, budget, build = buildMemoryTextRaw) {
 function buildMemoryText(memory) {
     if (!memory) return '';
     const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
-    const full = buildMemoryTextRaw(memory);
+    const view = layeredView(memory);
+    const full = buildMemoryTextRaw(view);
     if (estTokens(full) <= budget * 1.1) return full;
-    return buildMemoryTextRaw(fitMemoryView(memory, budget));
+    return buildMemoryTextRaw(fitMemoryView(view, budget));
 }
 
 function buildMemoryTextRaw(memory) {
     if (!memory) return '';
+    memory = layeredView(memory);
     const sections = [];
     const frame = frameText(memory.frame);
     if (frame) sections.push(`[Story frame]\n${frame}`);
     const cast = getSettings().voiceEnabled ? castText(memory) : '';
     if (cast) sections.push(`[Characters: personality and voice]\n${cast}`);
-    if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
-    if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
+    const saga = sagaSection(memory);
+    if (saga) sections.push(saga);
+    const earlier = earlierIndexText(memory);
+    if (earlier) sections.push(earlier);
+    if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
     const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';

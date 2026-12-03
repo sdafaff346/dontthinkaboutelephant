@@ -116,6 +116,15 @@ const defaultSettings = Object.freeze({
     sagaMaxWords: 1500,
     staleAfter: 400,
     archiveMax: 1000,
+    // v2.1.0 layered memory: the always-on block keeps the newest summaries in full and lists the
+    // older ones by title; their full text comes back with recall when the scene is about them.
+    layeredMemory: true,
+    coreRecentNodes: 6,
+    relevantNodes: 2,
+    relevantNodeBudget: 1200,
+    // 'auto' puts the memory where the settings below say; 'macro' leaves it to {{elephant…}}
+    // macros the user places in the preset.
+    injectMode: 'auto',
     injectPosition: 'in_prompt',
     injectDepth: 6,
     injectRole: 'system',
@@ -489,6 +498,7 @@ function getMemory(create = true) {
         if (!Array.isArray(memory[key])) memory[key] = [];
     }
     if (!memory.saga || typeof memory.saga !== 'object') memory.saga = base.saga;
+    syncSagaParts(memory);
     if (!memory.ledger || typeof memory.ledger !== 'object') memory.ledger = base.ledger;
     if (!memory.wiki || typeof memory.wiki !== 'object') memory.wiki = base.wiki;
     if (!Array.isArray(memory.wiki.pages)) memory.wiki.pages = [];
@@ -504,6 +514,36 @@ function getMemory(create = true) {
     }
     if (!Array.isArray(memory.hooks)) memory.hooks = [];
     return memory;
+}
+
+// ---------------------------------------------------------------- story so far, in parts
+// Up to v2.0.8 "the story so far" was one text that the model rewrote every time old chapters were
+// folded in, so the start of the story was summarized again and again and wore away. Now it is a
+// list of parts: each fold adds one short part about the chapters it takes in and leaves the
+// earlier parts as they are. saga.text stays the plain join of the parts, so every reader of
+// saga.text (and older code paths that write it) keeps working: if saga.text was set directly
+// (an import, a fix, an old chat), the parts are rebuilt from it here.
+function joinSagaParts(parts) {
+    return parts.map(p => String(p.text || '').trim()).filter(Boolean).join('\n\n');
+}
+
+function syncSagaParts(memory) {
+    const saga = memory.saga;
+    const text = String(saga.text || '').trim();
+    if (!Array.isArray(saga.parts)) {
+        // An old chat: its whole story so far becomes the first part, kept as it was written.
+        saga.parts = text ? [{ id: newId(), from: -1, to: saga.coversTo ?? -1, text, legacy: true }] : [];
+        return;
+    }
+    saga.parts = saga.parts.filter(p => p && typeof p === 'object' && String(p.text || '').trim());
+    if (joinSagaParts(saga.parts) === text) return;
+    // Written directly: keep it as one part the user (or the import) owns.
+    saga.parts = text ? [{ id: newId(), from: saga.parts[0]?.from ?? -1, to: saga.coversTo ?? -1, text, edited: true }] : [];
+}
+
+function setSagaParts(memory, parts, coversTo = memory.saga.coversTo) {
+    const clean = parts.filter(p => String(p.text || '').trim());
+    memory.saga = { ...memory.saga, parts: clean, text: joinSagaParts(clean), coversTo: clean.length ? coversTo : -1 };
 }
 
 function newId() {
@@ -2747,6 +2787,43 @@ function timelineText(memory, { lastN = null } = {}) {
         .join('\n\n');
 }
 
+// ---------------------------------------------------------------- layers (v2.1.0)
+// The always-on block used to carry every summary in the timeline, oldest to newest, whether or
+// not the scene had anything to do with them. Research on long contexts (Lost in the Middle,
+// Context Rot) and on agent memory (MemGPT, Generative Agents) points the same way: keep a small
+// core in view at all times and bring older material in only when it is relevant. So the core
+// keeps the newest summaries (and pinned or starred ones) in full; the older ones are listed by
+// title, and their full text is a recall candidate scored by relevance, importance and recency.
+function coreNodeIds(memory) {
+    const s = getSettings();
+    if (!s.layeredMemory) return null;
+    const keep = clampInt(s.coreRecentNodes, 1, 200, 6);
+    const all = memory.timeline || [];
+    return new Set(all.filter((n, i) => n.pinned || n.starred || i >= all.length - keep).map(n => n.id));
+}
+
+function layeredView(memory) {
+    if (!memory || Array.isArray(memory.earlier)) return memory;
+    const ids = coreNodeIds(memory);
+    if (!ids) return { ...memory, earlier: [] };
+    return { ...memory, timeline: memory.timeline.filter(n => ids.has(n.id)), earlier: memory.timeline.filter(n => !ids.has(n.id)) };
+}
+
+function earlierIndexText(view) {
+    const list = view?.earlier || [];
+    if (!list.length) return '';
+    return `[Earlier chapters and episodes, titles only]\nTheir full summaries are not repeated here. When one of them matters to the current scene, its details are given in <recalled_memories> near the latest messages.\n${list
+        .map(n => `- ${n.tier === 'chapter' ? 'Chapter' : 'Episode'}: ${n.title} (${rangeLabel(n.from, n.to)}${n.when ? `; in-story: ${n.when}` : ''})`).join('\n')}`;
+}
+
+function sagaSection(memory) {
+    const text = sagaPartsText(memory, { labels: true });
+    if (!text) return '';
+    return (memory.saga.parts || []).length > 1
+        ? `[The story so far, in parts, oldest first]\n${text}`
+        : `[The story so far]\n${text}`;
+}
+
 // The memory block is kept near the size limit by tidying when summaries are made, but a big
 // memory (imported, merged, or tidying switched off) used to be sent whole with every reply.
 // Over the limit, send a lighter view: details that matter least go first. The memory itself
@@ -2773,20 +2850,25 @@ function fitMemoryView(memory, budget, build = buildMemoryTextRaw) {
 function buildMemoryText(memory) {
     if (!memory) return '';
     const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
-    const full = buildMemoryTextRaw(memory);
+    const view = layeredView(memory);
+    const full = buildMemoryTextRaw(view);
     if (estTokens(full) <= budget * 1.1) return full;
-    return buildMemoryTextRaw(fitMemoryView(memory, budget));
+    return buildMemoryTextRaw(fitMemoryView(view, budget));
 }
 
 function buildMemoryTextRaw(memory) {
     if (!memory) return '';
+    memory = layeredView(memory);
     const sections = [];
     const frame = frameText(memory.frame);
     if (frame) sections.push(`[Story frame]\n${frame}`);
     const cast = getSettings().voiceEnabled ? castText(memory) : '';
     if (cast) sections.push(`[Characters: personality and voice]\n${cast}`);
-    if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
-    if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
+    const saga = sagaSection(memory);
+    if (saga) sections.push(saga);
+    const earlier = earlierIndexText(memory);
+    if (earlier) sections.push(earlier);
+    if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
     const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
@@ -3371,6 +3453,8 @@ function stableInputsKey(memory) {
         (memory.cast || []).map(m => [m.name, m.core, m.speech, (m.growth || []).map(g => g.text).join('|')].join('~')).join('\n'),
         memory.castCompact || 0,
         memory.saga?.text || '',
+        JSON.stringify((memory.saga?.parts || []).map(p => [p.from, p.to, p.when || ''])),
+        s.layeredMemory, s.coreRecentNodes,
         memory.timeline.map(n => `${n.id}|${n.title}|${n.when || ''}|${n.from}|${n.to}|${hashString(n.text || '')}`).join('\n'),
         JSON.stringify((memory.canon?.facts || []).map(f => f.text)),
         JSON.stringify((memory.hooks || []).map(h => [h.id, h.status, h.text])),
@@ -3417,7 +3501,7 @@ function buildStableMemoryText(memory) {
     if (!memory) return '';
     ensureCheckpoint(memory);
     // The stable block shows the ledger as of the checkpoint.
-    const base = { ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } };
+    const base = layeredView({ ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } });
     const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
     const full = buildStableMemoryTextRaw(base);
     if (estTokens(full) <= budget * 1.1) return full;
@@ -3425,6 +3509,7 @@ function buildStableMemoryText(memory) {
 }
 
 function buildStableMemoryTextRaw(memory) {
+    memory = layeredView(memory);
     const sections = [];
     const frame = frameText(memory.frame);
     if (frame) sections.push(`[Story frame]\n${frame}`);
@@ -3432,8 +3517,11 @@ function buildStableMemoryTextRaw(memory) {
     if (cast) sections.push(`[Characters: personality and voice]\n${cast}`);
     const canon = canonText(memory);
     if (canon) sections.push(canon);
-    if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
-    if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
+    const saga = sagaSection(memory);
+    if (saga) sections.push(saga);
+    const earlier = earlierIndexText(memory);
+    if (earlier) sections.push(earlier);
+    if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
     const ledger = ledgerText(memory.ledger);
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
@@ -3673,6 +3761,7 @@ function eventEmbedText(e) {
     if (e.place) bits.push(`Place: ${e.place}`);
     if (e.items?.length) bits.push(`Items: ${e.items.join(', ')}`);
     if (e.keywords?.length) bits.push(`Keywords: ${e.keywords.join(', ')}`);
+    if (e.tags?.length) bits.push(`Tags: ${e.tags.join(', ')}`);
     return bits.join(' | ');
 }
 
@@ -3681,7 +3770,15 @@ function buildCorpus(memory) {
     const items = [];
     for (const e of memory.events || []) {
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])] });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])], tags: e.tags || [], characters: e.characters || [] });
+    }
+    // Summaries in the timeline. With layered memory the older ones are not in the always-on
+    // block, so recall brings them back when the scene is about them; the ones in the block are
+    // left out at search time (hybridRecall), so the index does not change as the window moves.
+    for (const n of memory.timeline || []) {
+        if (!n?.text) continue;
+        const text = `${n.title}: ${n.text}${n.keywords?.length ? ` | Keywords: ${n.keywords.join(', ')}` : ''}`;
+        items.push({ hash: hashString(`nd|${n.id}|${text}`), kind: 'node', nodeId: n.id, tier: n.tier, title: n.title, text, display: `${n.title}: ${n.text}`, importance: n.importance || 3, from: n.from, to: n.to, when: n.when || '', keywords: n.keywords || [] });
     }
     for (const a of memory.archive || []) {
         if (a.rewound) continue;
@@ -4550,22 +4647,42 @@ function docRoots(item) {
     return roots;
 }
 
-function turnTopicGate(memory, focus, recentChat, corpus) {
-    const tokens = turnTopicTokens(memory, focus, recentChat);
+function turnTopicGate(memory, focus, recentChat, corpus, { extra = '' } = {}) {
+    const tokens = turnTopicTokens(memory, `${focus}\n${extra}`, recentChat);
+    const df = (t) => { let n = 0; for (const x of corpus) if (docRoots(x).has(t)) n++; return n; };
     // Words found in most notes (a name the cast list misses, the narrator's habits) are no topic.
     if (corpus.length >= 8) {
-        for (const t of [...tokens]) {
-            let df = 0;
-            for (const x of corpus) if (docRoots(x).has(t)) df++;
-            if (df > corpus.length * 0.5) tokens.delete(t);
-        }
+        for (const t of [...tokens]) if (df(t) > corpus.length * 0.5) tokens.delete(t);
+        // A name that is in only a few notes says what the scene is about (a side character, a
+        // rival who comes back), unlike the user's and the main character's names, which are in
+        // nearly all of them. Such a rare name counts as a topic word.
+        for (const t of rareNameTokens(memory, focus, recentChat)) if (df(t) <= Math.max(1, corpus.length * RARE_NAME_SHARE)) tokens.add(t);
     }
     return (item) => {
         if (!tokens.size) return false;
         const roots = docRoots(item);
-        for (const t of tokens) if (roots.has(t)) return true;
+        for (const t of tokens) if (roots.has(t)) return t;
         return false;
     };
+}
+
+// A name in at most this share of the notes counts as a topic word for the per-turn gate.
+const RARE_NAME_SHARE = 0.15;
+
+function rareNameTokens(memory, focus, recentChat) {
+    const names = personNameKeys(memory, recentChat);
+    const c = ctx();
+    const main = new Set([c.name1, c.name2].filter(Boolean).flatMap(n => nameParts(n)).map(n => normName(n)));
+    const out = new Set();
+    for (const w of wordsOf(focus)) {
+        const base = hasHangul(w) ? (koStem(w) || w) : w;
+        const key = normName(base);
+        const isName = names.has(key) || names.has(normName(w));
+        if (!isName || main.has(key) || main.has(normName(w))) continue;
+        for (const t of rootTokens(base)) out.add(t);
+        if ([...base].length >= 2) out.add(base.toLowerCase());
+    }
+    return out;
 }
 
 // How many of the newest chat messages count as "still in the prompt" when they are not hidden.
@@ -4694,7 +4811,11 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         && (x.kind === 'raw' ? x.from > memory.cursor || x.from >= recentFrom : forTurn && x.from >= recentFrom)
         && rangeIndices(x.from, x.to ?? x.from).every(i => chatNow[i] && !chatNow[i].is_system);
     const muted = forTurn ? recallMuteWords(memory) : [];
-    const searchable = corpus.filter(x => !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    // Timeline summaries: only the ones not already in the always-on block, and only when the
+    // memory is layered (otherwise every summary is in the block).
+    const core = coreNodeIds(memory);
+    const nodeOut = (x) => x.kind === 'node' && (!core || core.has(x.nodeId));
+    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
     const byHash = new Map(searchable.map(x => [x.hash, x]));
     const lists = [];
     let dense = false;
@@ -4712,7 +4833,10 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // Per-turn recall follows the latest exchange: keyword matches need a shared word that is not
     // a name. Meaning search finds paraphrases and other languages, so its top hits stay, but
     // the rest of its list must pass the same check.
-    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable) : null;
+    // Queries the model wrote from the latest messages (search expansion) say the same topic in
+    // other words, so their words count for the check too: "처음 만난 날" can then reach a note
+    // about "카페에서 우연히 마주친 일" through the expansion's "카페".
+    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable, { extra: queries.slice(1).join('\n') }) : null;
     queries.forEach((q, i) => {
         const items = denseLists[i];
         if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);
@@ -4740,18 +4864,43 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         const relevance = rrf / maxRrf;
         const importance = ((item.importance || 3) - 1) / 4;
         const recency = Math.min(1, Math.max(0, (item.to ?? 0) / cursor));
-        return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance };
+        return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance, why: onTopic ? onTopic(item) || '' : '' };
     }).sort((a, b) => b.score - a.score);
 
     const picked = [];
     let tokens = 0;
+    let count = 0;
     const usedRaw = [];
+    // Older summaries have their own small quota and budget, so a long chapter does not push the
+    // events and lines out (and the other way round).
+    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) : 0;
+    const nodeBudget = Math.max(200, Number(s.relevantNodeBudget) || 1200);
+    let nodes = 0;
+    let nodeTokens = 0;
     for (const r of ranked) {
-        if (picked.length >= maxItems) break;
+        if (r.item.kind === 'node') {
+            if (nodes >= nodeMax) continue;
+            let cost = estTokens(r.item.display);
+            if (nodeTokens + cost > nodeBudget) {
+                if (nodes) continue;
+                // One summary longer than the whole budget is cut at a sentence end.
+                const keep = Math.max(200, Math.floor(r.item.display.length * nodeBudget / cost));
+                const cut = r.item.display.slice(0, keep);
+                const end = cut.search(/[.!?。…][^.!?。…]*$/);
+                r.item = { ...r.item, display: `${cut.slice(0, end > keep * 0.5 ? end + 1 : keep)}…` };
+                cost = estTokens(r.item.display);
+            }
+            picked.push(r);
+            nodes++;
+            nodeTokens += cost;
+            continue;
+        }
+        if (count >= maxItems) continue;
         if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) continue;
         const cost = estTokens(r.item.display);
-        if (picked.length && tokens + cost > maxTokens) continue;
+        if (count && tokens + cost > maxTokens) continue;
         picked.push(r);
+        count++;
         tokens += cost;
         if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
     }
@@ -4761,7 +4910,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
 
 function recallText(results, { noInput = false } = {}) {
     if (!results.length) return '';
-    const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue' };
+    const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue', node: 'earlier summary' };
     const last = (ctx().chat?.length || 1) - 1;
     const ago = (to) => {
         if (!(to >= 0)) return '';
@@ -5041,20 +5190,127 @@ async function openRepeatFinder() {
 
 // ---------------------------------------------------------------- injection
 
+// ---------------------------------------------------------------- macros (v2.1.0)
+// Some presets do not keep an extension's text where it is put (or the user wants it somewhere
+// else), so each layer is also available as a macro. With "넣는 방식: 매크로" nothing is placed
+// automatically and the layers go only where the macros are written in the preset.
+const macroTexts = { main: '', anchor: '', recall: '' };
+const ELEPHANT_MACROS = {
+    elephantMemory: ['main', '코끼리: 항상 넣는 핵심 기억 (작품 설정, 인물, 핵심 사실, 지금까지의 이야기, 최근 요약, 기록부)'],
+    elephantNow: ['anchor', '코끼리: 현재 상태 리마인더 (지금 장면, 바뀐 점, 말투)'],
+    elephantRecall: ['recall', '코끼리: 이번 답변과 관련된 옛 기억 (회상)'],
+    elephant: ['all', '코끼리: 핵심 기억 + 현재 상태 + 관련 옛 기억을 한 자리에'],
+};
+let macroNoticeShown = false;
+
+function macroValue(which) {
+    const s = getSettings();
+    if (!s.enabled) return '';
+    if (s.injectMode !== 'macro') {
+        // Placed automatically as well: returning the text here would send it twice.
+        if (!macroNoticeShown) {
+            macroNoticeShown = true;
+            logActivity('inject', '프리셋에 코끼리 매크로가 있어요. 설정 → 넣는 위치에서 넣는 방식을 "매크로"로 바꾸면 그 자리에 들어가요 (지금은 자동 위치에 넣고 매크로는 비워 둬요)', 'warn');
+        }
+        return '';
+    }
+    if (which === 'all') return [macroTexts.main, macroTexts.anchor, macroTexts.recall].filter(Boolean).join('\n\n');
+    return macroTexts[which] || '';
+}
+
+function registerMacros() {
+    const c = ctx();
+    for (const [name, [which, description]] of Object.entries(ELEPHANT_MACROS)) {
+        try {
+            if (c.macros?.register) c.macros.register(name, { handler: () => macroValue(which), description, category: c.macros.category?.MISC || 'misc' });
+            else if (c.registerMacro) c.registerMacro(name, () => macroValue(which), description);
+        } catch (err) {
+            console.warn(LOG_PREFIX, `macro ${name} not registered`, err);
+        }
+    }
+}
+
+// Puts one layer in the prompt (or only keeps it for its macro).
+function placeLayer(key, which, text, position, depth, role = ROLES.system) {
+    macroTexts[which] = text || '';
+    const auto = getSettings().injectMode !== 'macro';
+    ctx().setExtensionPrompt(key, auto ? text || '' : '', position, depth, false, role);
+}
+
 function refreshInjection() {
     const s = getSettings();
-    const { setExtensionPrompt } = ctx();
     const memory = s.enabled ? getMemory(false) : null;
     if (!memory) {
-        setExtensionPrompt(PROMPT_KEY_MAIN, '', POSITIONS.in_prompt, 0);
-        setExtensionPrompt(PROMPT_KEY_ANCHOR, '', POSITIONS.in_chat, 0);
-        setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
+        placeLayer(PROMPT_KEY_MAIN, 'main', '', POSITIONS.in_prompt, 0);
+        placeLayer(PROMPT_KEY_ANCHOR, 'anchor', '', POSITIONS.in_chat, 0);
+        placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, 0);
         return;
     }
     const { main, anchor } = composeInjection(memory);
     const position = POSITIONS[s.injectPosition] ?? POSITIONS.in_prompt;
-    setExtensionPrompt(PROMPT_KEY_MAIN, main, position, s.injectDepth, false, ROLES[s.injectRole] ?? ROLES.system);
-    setExtensionPrompt(PROMPT_KEY_ANCHOR, anchor, POSITIONS.in_chat, s.anchorDepth, false, ROLES.system);
+    placeLayer(PROMPT_KEY_MAIN, 'main', main, position, s.injectDepth, ROLES[s.injectRole] ?? ROLES.system);
+    placeLayer(PROMPT_KEY_ANCHOR, 'anchor', anchor, POSITIONS.in_chat, s.anchorDepth);
+    // Recall is found again before every reply; this only moves it when the mode changes.
+    placeLayer(PROMPT_KEY_RECALL, 'recall', macroTexts.recall, POSITIONS.in_chat, s.recallDepth);
+}
+
+// ---------------------------------------------------------------- what went in (v2.1.0)
+// What the last reply was given, layer by layer, and which old memories recall picked and why,
+// so the user can see (and fix or mute) what the AI was shown instead of guessing.
+let lastInjection = null;
+let lastRecallResults = [];
+
+const SECTION_KO = [
+    [/^Story frame/, '작품 설정'],
+    [/^Characters: personality/, '인물 성격·말투'],
+    [/^Established facts the story/, '핵심 사실'],
+    [/^The story so far/, '지금까지의 이야기'],
+    [/^Earlier chapters and episodes/, '옛 요약 목록 (제목만)'],
+    [/^Recent timeline|^Timeline/, '최근 요약'],
+    [/^Current situation|^Situation at/, '현재 상황'],
+    [/^Must-remember|^Characters\]|^Relationships|^Open threads|^Established facts, world|^Important items|^Canon divergences/, '기록부'],
+    [/^Foreshadowing|^Open foreshadowing|^Hooks/i, '복선'],
+];
+
+function memorySections(text) {
+    const out = [];
+    const body = String(text || '').replace(/^<story_memory>[\s\S]*?\n\n/, '').replace(/<\/story_memory>\s*$/, '');
+    for (const chunk of body.split(/\n\n(?=\[)/)) {
+        const head = (chunk.match(/^\[([^\]\n]+)\]/) || [])[1];
+        if (!head) { if (out.length) out[out.length - 1].tokens += estTokens(chunk); continue; }
+        const label = (SECTION_KO.find(([re]) => re.test(head)) || [null, head])[1];
+        const prev = out.find(x => x.label === label);
+        if (prev) prev.tokens += estTokens(chunk);
+        else out.push({ label, tokens: estTokens(chunk) });
+    }
+    return out;
+}
+
+function recordInjection(type, recalled) {
+    const s = getSettings();
+    const memory = s.enabled ? getMemory(false) : null;
+    if (!memory) { lastInjection = null; return; }
+    const view = layeredView(memory);
+    lastInjection = {
+        at: Date.now(),
+        chatId: ctx().getCurrentChatId?.() ?? null,
+        type: type || 'normal',
+        mode: s.injectMode === 'macro' ? 'macro' : 'auto',
+        main: { tokens: estTokens(macroTexts.main), sections: memorySections(macroTexts.main), core: view.timeline.length, earlier: (view.earlier || []).length },
+        anchor: { tokens: estTokens(macroTexts.anchor) },
+        recall: {
+            tokens: estTokens(recalled || ''),
+            items: lastRecallResults.map(r => ({
+                kind: r.item.kind,
+                from: r.item.from,
+                to: r.item.to,
+                when: r.item.when || '',
+                text: String(r.item.display || '').replace(/\s+/g, ' ').slice(0, 220),
+                score: Math.round((r.score || 0) * 100),
+                why: r.why || '',
+            })),
+        },
+    };
 }
 
 
@@ -5120,7 +5376,7 @@ async function expandQueries(memory, recentChat) {
 
 async function refreshRecall(recentChat, { noInput = false } = {}) {
     const s = getSettings();
-    const { setExtensionPrompt } = ctx();
+    lastRecallResults = [];
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
@@ -5154,6 +5410,7 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
         }
         const { results, dense, queries } = outcome;
         noteRecallTurn(results);
+        lastRecallResults = results;
         text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
@@ -5162,7 +5419,7 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
             : '관련된 과거를 찾지 못했어요'}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     text = scrubBanned(text);
-    setExtensionPrompt(PROMPT_KEY_RECALL, text, POSITIONS.in_chat, s.recallDepth, false, ROLES.system);
+    placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
     return text;
 }
 
@@ -5190,11 +5447,11 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         try { refreshInjection(); } finally { statusCutoff = null; }
         const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type) });
         maskBannedInPrompt(chat, type);
-        const s = getSettings();
-        const memory = s.enabled ? getMemory(false) : null;
-        if (memory) {
-            const tokens = estTokens(buildMemoryText(memory)) + estTokens(recalled || '');
-            if (tokens) logActivity('inject', `답변에 기억 약 ${tokens.toLocaleString()}토큰을 넣음`);
+        recordInjection(type, recalled);
+        if (lastInjection) {
+            const { main, anchor, recall } = lastInjection;
+            const tokens = main.tokens + anchor.tokens + recall.tokens;
+            if (tokens) logActivity('inject', `답변에 기억 약 ${tokens.toLocaleString()}토큰을 넣음 (핵심 ${main.tokens.toLocaleString()} · 현재 상태 ${anchor.tokens.toLocaleString()} · 관련 옛 기억 ${recall.items.length}개 ${recall.tokens.toLocaleString()})${lastInjection.mode === 'macro' ? ' · 매크로 자리에' : ''}`);
         }
     } catch (err) {
         console.error(LOG_PREFIX, 'interceptor failed', err);
@@ -5760,8 +6017,8 @@ Reuse existing keys exactly when updating. Only emit operations for things that 
     },
     saga: {
         label: '챕터 → 지금까지의 이야기',
-        hint: '오래된 챕터를 전체 줄거리에 합칠 때. {{sagaWords}}는 최대 단어 수',
-        text: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. When space is tight, compress the oldest and least important material first, but never drop: who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.',
+        hint: '오래된 챕터를 지금까지의 이야기에 한 단락으로 덧붙일 때. 앞 단락은 다시 쓰지 않아요. {{sagaWords}}는 이번 단락의 최대 단어 수',
+        text: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.',
     },
     check: {
         label: '모순 검사 기준',
@@ -5831,8 +6088,13 @@ Rules:
     },
 };
 
+// v2.1.0: the saga prompt now writes one new part instead of rewriting the whole story so far.
+// A stored copy of an old built-in text (from a prompt style) is moved to its new wording.
+const OLD_SAGA_PROMPTS = new Map([['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. When space is tight, compress the oldest and least important material first, but never drop: who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.'], ['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest and least important material first, but never drop: names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep the names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.'], ['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: how each relationship began and every stage it went through, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep every stage each relationship went through in these chapters, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.'], ['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.']]);
+
 function promptTemplate(key) {
     const custom = getSettings().prompts?.[key];
+    if (key === 'saga' && OLD_SAGA_PROMPTS.has(custom)) return OLD_SAGA_PROMPTS.get(custom);
     return typeof custom === 'string' && custom.trim() ? custom : PROMPT_DEFS[key].text;
 }
 
@@ -5918,7 +6180,7 @@ Rules:
 - Language: {{language}}`,
             condense: 'Task: condense each memory note below to about 60% of its length. These are the less important parts of the story. Remove only atmosphere and repetition; keep every name, number, time, place, item, promise, secret, injury and relationship change.',
             chapter: 'Task: merge the consecutive episodes below into one chapter summary. Keep every concrete fact from importance 3-5 episodes and the essentials of the rest, in chronological order with cause and effect. Aim for about 70% of their combined length. Keep names, numbers, items and exact promises.',
-            saga: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest and least important material first, but never drop: names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.',
+            saga: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep the names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.',
             ledger: `Categories:
 - character: appearance, clothing, abilities, role, whereabouts and current condition (injuries, health, situation, mood) of each character, including the user's character. Update the condition every time it changes. Do not rewrite a personality from a single scene.
 - relation: key format "A -> B". The current stage of the relationship with concrete evidence, and how A addresses B. Do not escalate feelings beyond what was shown.
@@ -6019,7 +6281,7 @@ Rules:
 Entries in the "note" category are pinned by the user: never change or delete them.
 Reuse existing keys exactly when updating. Only emit operations for things that are new or changed. If nothing changed, output [].`,
             chapter: 'Task: merge the consecutive episodes below into one chapter summary. Keep every emotional turning point and what caused it, every promise and confession with its key words, and the stage each relationship reached, in chronological order. Keep the essentials of the plot. Aim for about half of their combined length. Never flatten or reinterpret personalities.',
-            saga: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: how each relationship began and every stage it went through, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.',
+            saga: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep every stage each relationship went through in these chapters, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.',
         },
     },
     mystery: {
@@ -6051,7 +6313,7 @@ Rules:
 - divergence: only for fanfiction; where this story departs from the original work's canon
 Entries in the "note" category are pinned by the user: never change or delete them.
 Reuse existing keys exactly when updating. Only emit operations for things that are new or changed. If nothing changed, output [].`,
-            saga: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.',
+            saga: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.',
         },
     },
 };
@@ -6289,7 +6551,7 @@ const RECOMMENDED_KEEP = new Set(['enabled', 'profileId', 'fallbackProfileId', '
     'prompts', 'promptStyle', 'userStyles', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill', 'extraRules',
     'bannedWords', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase', 'loreBooks',
     'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'statusPattern',
-    'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'quickButton']);
+    'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'quickButton', 'injectMode']);
 
 function recommendedChanges(s = getSettings()) {
     return Object.keys(defaultSettings).filter(k => !RECOMMENDED_KEEP.has(k) && JSON.stringify(s[k]) !== JSON.stringify(defaultSettings[k]));
@@ -6947,7 +7209,7 @@ const EVENTS_FORMAT = `
 [JSON array of the distinct meaningful events in this transcript; can be empty]
 </events>
 
-Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["..."],"place":"...","items":["..."],"keywords":["..."],"importance":<1-5>}
+Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["..."],"place":"...","items":["..."],"keywords":["..."],"tags":["<2-4 short theme words for what kind of moment this is, in the language of the summary: e.g. first meeting, promise, quarrel, gift, confession, apology, betrayal, farewell>"],"importance":<1-5>}
 Extract as many events as actually happened (zero for pure small talk, several for eventful scenes). Make each event self-contained: name the characters instead of using pronouns, so it is understandable on its own months later.
 `;
 
@@ -7058,7 +7320,7 @@ Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b
 title: <short title, at most 10 words>
 when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); leave empty if unknown>
 importance: <one number 1-5. 5 = story-defining (confession, death, betrayal, major reveal, lasting vow); 3 = meaningful development; 1 = filler or small talk>
-keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms>
+keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms, plus 2-3 theme words for the kind of moments in it (first meeting, promise, quarrel, confession...)>
 summary:
 <the summary>
 </episode>
@@ -7408,6 +7670,7 @@ function parseEvents(block) {
             place: String(e.place || '').trim(),
             items: toList(e.items),
             keywords: toList(e.keywords),
+            tags: toList(e.tags).slice(0, 6),
             when: String(e.when || '').trim().slice(0, 80),
             importance: clampInt(e.importance, 1, 5, 3),
         }));
@@ -9058,7 +9321,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.0.8';
+const EXT_VERSION = '2.1.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -9628,7 +9891,7 @@ function linkifyRefs(text) {
 }
 
 function askAnswerHtml(entry) {
-    const kind = { event: '사건', archive: '보관', raw: '원본 대사' };
+    const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
     const sources = (entry.sources || []).slice(0, 8).map(src => `
 <li><span class="lm-chip lm-chip-${src.kind}">${kind[src.kind] || src.kind}</span>${src.from >= 0 ? `<button type="button" class="lm-ref" data-jump="${src.from}">#${src.from}</button>` : '<span class="lm-range">이전 채팅</span>'}<span class="lm-src-text">${esc(src.text)}</span></li>`).join('');
     return `
@@ -9968,8 +10231,11 @@ async function stepCondense(memory, { allowImportant = false, allowAll = false, 
         || (allowImportant && n.importance === 4 && !(n.condensed || 0))
         || (allowAll && !(n.condensed || 0))
         || (allowRecent && (n.condensed || 0) < 2);
+    // Older summaries outside the always-on core are not in the block, so shortening them would
+    // only wear them down without making the block smaller: they stay as written.
+    const core = coreNodeIds(memory);
     const candidates = memory.timeline
-        .filter(n => !n.pinned && !n.starred && !protectedIds.has(n.id) && fits(n) && estTokens(n.text) > 60)
+        .filter(n => !n.pinned && !n.starred && !protectedIds.has(n.id) && (!core || core.has(n.id)) && fits(n) && estTokens(n.text) > 60)
         .sort((a, b) => (a.importance - b.importance) || (a.from - b.from))
         .slice(0, 8);
     if (!candidates.length) return false;
@@ -10065,6 +10331,7 @@ summary:
 
 async function stepSaga(memory, force) {
     const s = getSettings();
+    syncSagaParts(memory);
     const chapters = memory.timeline.filter(n => n.tier === 'chapter');
     if (!force && chapters.length <= s.maxChapters) return false;
     const run = [];
@@ -10081,42 +10348,55 @@ async function stepSaga(memory, force) {
         else break;
     }
     if (!run.length) return false;
-    const task = `${getPrompt('saga', { sagaWords: s.sagaMaxWords })}
+    // The chapters are not rewritten into one growing text any more: they get one short part of
+    // their own, added after the earlier parts, which stay exactly as they were. The chapters
+    // themselves are frozen in the archive, where recall finds them in full.
+    const words = sagaPartWords();
+    const earlier = sagaPartsText(memory, { labels: true });
+    const task = `${getPrompt('saga', { sagaWords: words })}
+
+Write ONLY the new part, about the chapters in <new_chapters>. The earlier parts in <story_so_far> stay exactly as they are: do not repeat, retell or rewrite them; read them only to keep names and threads consistent, and name an earlier event briefly when a chapter pays it off. Stay under ${words} words.
 
 Reply with exactly this block and nothing else:
 <saga>
-<the updated story so far>
+<the new part>
 </saga>`;
     const user = [
-        `<story_so_far>\n${memory.saga.text.trim() || '(empty)'}\n</story_so_far>`,
-        ...run.map(n => `<chapter messages="#${n.from}-#${n.to}" title="${esc(n.title)}">\n${n.text}\n</chapter>`),
+        `<story_so_far>\n${earlier || '(empty)'}\n</story_so_far>`,
+        `<new_chapters>\n${run.map(n => `<chapter messages="#${n.from}-#${n.to}" title="${esc(n.title)}">\n${n.text}\n</chapter>`).join('\n\n')}\n</new_chapters>`,
     ].join('\n\n');
-    const oldSaga = memory.saga.text.trim();
-    let saga = extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }), 'saga');
-    if (!saga) throw new Error('전체 줄거리 갱신 응답을 해석하지 못했습니다.');
-    // Small models sometimes return only the new chapters and drop the old story. The result
-    // folds in more than the old text, so far shorter than it means content was lost: ask once
-    // more, then keep everything as it was rather than lose the start of the story.
-    const tooShort = (text) => oldSaga.length > 400 && text.length < oldSaga.length * 0.45;
-    if (tooShort(saga)) {
-        const strict = `${task}
-
-IMPORTANT: your result must keep everything in <story_so_far> (compressed if needed) and then add the chapters. Do not drop the earlier story.`;
-        const again = extractTag(await callModel(compactSystemPrompt(strict), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }).catch(() => ''), 'saga');
-        if (again && !tooShort(again)) saga = again;
-        else throw new Error('새 줄거리가 이전 줄거리를 많이 빠뜨려서 바꾸지 않았어요.');
-    }
+    const part = (extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }), 'saga') || '').trim();
+    if (!part) throw new Error('지금까지의 이야기에 덧붙일 단락을 해석하지 못했습니다.');
     const runIds = run.map(n => n.id);
     for (const n of run) archiveNode(memory, n, 'timeline', SAGA_OWNER);
     retagOwners(runIds, SAGA_OWNER);
     for (const e of memory.events) if (runIds.includes(e.episodeId)) e.episodeId = SAGA_OWNER;
     for (const x of memory.shifts || []) if (runIds.includes(x.episodeId)) x.episodeId = SAGA_OWNER;
     for (const a of memory.archive) if (runIds.includes(a.ownerId)) a.ownerId = SAGA_OWNER;
-    // The version being replaced stays findable by recall, like the chapters folded into it.
-    if (oldSaga) archiveNode(memory, { id: newId(), title: 'Story so far, earlier version', text: oldSaga, keywords: [], importance: 4, from: -1, to: memory.saga.coversTo ?? -1 }, 'timeline', SAGA_OWNER);
-    memory.saga = { text: saga, coversTo: run[run.length - 1].to };
+    const from = run.reduce((m, n) => (n.from >= 0 && (m < 0 || n.from < m) ? n.from : m), -1);
+    const to = run[run.length - 1].to;
+    setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: [run[0].when, run[run.length - 1].when].filter(Boolean).join(' ~ ') }], to);
     memory.timeline = memory.timeline.filter(n => !runIds.includes(n.id));
     return true;
+}
+
+// How long one new part of the story so far may be: the whole overview is kept under
+// sagaMaxWords by merging the oldest parts, so each part is a slice of it.
+function sagaPartWords() {
+    const s = getSettings();
+    return Math.max(120, Math.min(400, Math.round((Number(s.sagaMaxWords) || 1500) / 6)));
+}
+
+function sagaPartRange(p) {
+    if (!(p.to >= 0)) return 'earlier story';
+    return p.from >= 0 ? `#${p.from}-#${p.to}` : `up to #${p.to}`;
+}
+
+// The parts in order, each with the messages it covers when labels are wanted (for the prompt).
+function sagaPartsText(memory, { labels = false } = {}) {
+    const parts = memory.saga?.parts || [];
+    if (!labels || parts.length < 2) return String(memory.saga?.text || '').trim();
+    return parts.map(p => `(${sagaPartRange(p)}${p.when ? `; in-story ${p.when}` : ''}) ${String(p.text).trim()}`).join('\n\n');
 }
 
 // How the injected memory splits up, so the status panel can show what is large.
@@ -10124,7 +10404,7 @@ function memoryBreakdown(memory) {
     const s = getSettings();
     return {
         saga: estTokens(memory.saga.text || ''),
-        timeline: estTokens(timelineText(memory)),
+        timeline: estTokens(timelineText(layeredView(memory))) + estTokens(earlierIndexText(layeredView(memory))),
         ledger: estTokens(ledgerText(memory.ledger)),
         cast: s.voiceEnabled ? estTokens(castText(memory)) : 0,
         hooks: s.hooksEnabled ? estTokens(hooksMemoryText(memory)) : 0,
@@ -10243,12 +10523,69 @@ function splitParagraphs(text, maxTokens) {
 }
 
 async function condenseSaga(memory, target = sagaTarget()) {
+    syncSagaParts(memory);
     let changed = false;
+    // First the layered way: the oldest parts become one shorter part. Each piece of the story is
+    // only summarized again when the overview really is too long, not every time a chapter folds.
+    for (let pass = 0; pass < 4; pass++) {
+        if (!(await mergeOldestSagaParts(memory, target))) break;
+        changed = true;
+    }
+    if (changed || (memory.saga.parts || []).length > 1) return changed;
+    // A single old-style text (from before v2.1.0) can only be shortened as a whole.
     for (let pass = 0; pass < 3; pass++) {
         if (!(await condenseSagaOnce(memory, pass, target))) break;
         changed = true;
     }
+    if (changed) setSagaParts(memory, [{ ...(memory.saga.parts?.[0] || { id: newId(), from: -1 }), text: memory.saga.text, to: memory.saga.coversTo }], memory.saga.coversTo);
     return changed;
+}
+
+// Folds the oldest parts (at least two, never one the user edited) into one part about half as
+// long. The parts it replaces go to the archive, so recall still finds their wording.
+async function mergeOldestSagaParts(memory, target) {
+    const parts = memory.saga.parts || [];
+    const total = estTokens(memory.saga.text || '');
+    if (parts.length < 2 || total <= target * 1.15) return false;
+    if (memory.sagaMergeFailed?.n >= 2 && memory.sagaMergeFailed.len === memory.saga.text.length) return false;
+    const run = [];
+    for (const p of parts) {
+        if (p.edited) { if (run.length >= 2) break; run.length = 0; continue; }
+        run.push(p);
+        // Take the oldest third of the overview (at least two parts), so later parts stay as written.
+        if (run.length >= 2 && run.reduce((n, x) => n + estTokens(x.text), 0) >= total / 3) break;
+    }
+    if (run.length < 2) return false;
+    const size = run.reduce((n, x) => n + estTokens(x.text), 0);
+    const goal = Math.max(150, Math.round(size * Math.max(0.35, Math.min(0.6, 1 - (total - target) / size))));
+    const words = Math.max(80, Math.round(goal / 1.6));
+    setProgress('지금까지의 이야기 앞부분 묶는 중');
+    const task = `Task: these are the oldest consecutive parts of "the story so far", in order. Merge them into one part of about ${words} words (Korean/Japanese/Chinese text: at most ${goal} characters). Keep who the characters are to each other, major turning points, lasting promises and secrets (and who knows them), deaths and injuries with lasting effect, and anything still unresolved. Drop scene detail and repetition. Do not flatten or reinterpret personalities. ${rewriteLanguageRule('the text')}
+
+Reply with exactly this block and nothing else:
+<part>
+<the merged part>
+</part>`;
+    const user = run.map(p => `<part messages="${sagaPartRange(p)}">\n${p.text}\n</part>`).join('\n\n');
+    let merged = '';
+    try {
+        merged = (extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'part' }), 'part') || '').trim();
+    } catch (err) {
+        if (isAuthError?.(err) || String(err?.message) === 'aborted') throw err;
+        console.warn(LOG_PREFIX, 'saga merge failed', err);
+    }
+    if (!merged || estTokens(merged) >= size * 0.9) {
+        memory.sagaMergeFailed = { len: memory.saga.text.length, n: (memory.sagaMergeFailed?.n || 0) + 1 };
+        return false;
+    }
+    for (const p of run) archiveNode(memory, { id: p.id, title: `Story so far, part (${sagaPartRange(p)})`, text: p.text, keywords: [], importance: 4, from: p.from, to: p.to }, 'timeline', SAGA_OWNER);
+    const first = parts.indexOf(run[0]);
+    const froms = run.map(p => p.from).filter(f => f >= 0);
+    const next = [...parts];
+    next.splice(first, run.length, { id: newId(), from: froms.length === run.length ? Math.min(...froms) : -1, to: run[run.length - 1].to, text: merged, merged: run.length + run.reduce((n, p) => n + (p.merged ? p.merged - 1 : 0), 0) });
+    setSagaParts(memory, next);
+    delete memory.sagaMergeFailed;
+    return true;
 }
 
 async function condenseSagaOnce(memory, pass, target) {
@@ -10367,7 +10704,7 @@ async function compactInternalImpl(chatId, { force }) {
         }
         const lim = overBudget ? sectionLimits(memory) : null;
         const sagaGoal = lim ? Math.min(sagaTarget(), lim.saga) : sagaTarget();
-        if (overBudget || forceThisRound || estTokens(memory.saga.text) > sagaTarget() * 2) await tryStep('saga:shrink', () => condenseSaga(memory, sagaGoal));
+        if (overBudget || forceThisRound || estTokens(memory.saga.text) > sagaTarget() * ((memory.saga.parts || []).length > 1 ? 1.15 : 2)) await tryStep('saga:shrink', () => condenseSaga(memory, sagaGoal));
         if (overBudget) {
             const ledgerLimit = Math.min(Math.floor(s.memoryBudget * 0.4), lim.ledger);
             const castLimit = Math.min(Math.floor(s.memoryBudget * 0.2), lim.cast);
@@ -10706,7 +11043,7 @@ function selectOptions(map, selected, useLabelKey = true) {
 const UNITS = {
     keepRecent: '개', batchMessages: '개', batchTokens: '토큰', maxOutputTokens: '토큰', retries: '회',
     remindAt: '개', autoBackupEvery: '번', backupKeep: '개', expansionTimeoutMs: 'ms', memoryBudget: '토큰', protectRecent: '개', maxEpisodes: '개', chapterSize: '개',
-    maxChapters: '개', sagaMaxWords: '단어', staleAfter: '메시지', archiveMax: '개', maxUndo: '회',
+    maxChapters: '개', sagaMaxWords: '단어', coreRecentNodes: '개', relevantNodes: '개', relevantNodeBudget: '토큰', staleAfter: '메시지', archiveMax: '개', maxUndo: '회',
     voiceQuotes: '줄', voiceKeep: '줄', recallTopK: '개', recallTokenBudget: '토큰', recallScan: '개', vectorThreshold: '%', rawChunkMessages: '개',
     rawChunkChars: '자', eventMax: '개', queryTimeoutMs: 'ms', recallMaxWaitMs: 'ms', canonCount: '개', canonEvery: '개', loreTokenBudget: '토큰',
 };
@@ -10850,6 +11187,20 @@ function ledgerGroups(memory) {
 // Small titled groups inside a settings tab, so related switches sit together.
 function group(title, hint = '') {
     return `<div class="lm-setgroup"><span class="lm-setgroup-title">${title}</span>${hint ? `<span class="lm-setgroup-hint">${hint}</span>` : ''}</div>`;
+}
+
+// The macro names, each a button that copies it, for users who place the memory in their preset.
+function macroBoxHtml() {
+    const rows = [
+        ['{{elephantMemory}}', '핵심 기억', '캐릭터 설정 근처'],
+        ['{{elephantNow}}', '현재 상태', '최근 대화 바로 앞'],
+        ['{{elephantRecall}}', '관련 옛 기억', '최근 대화 바로 앞'],
+        ['{{elephant}}', '셋 다 한 자리에', ''],
+    ];
+    return `<div class="lm-field lm-field-stack lm-macro-box">
+  <div class="lm-field-text"><span class="lm-field-label">매크로</span><span class="lm-hint">누르면 복사돼요. 프리셋의 원하는 자리에 붙여 넣고, 위 넣는 방식을 매크로로 바꿔요. 모델은 프롬프트 가운데에 묻힌 내용을 잘 놓치니까 현재 상태와 관련 옛 기억은 최근 대화 가까이에 두는 게 좋아요.</span></div>
+  <div class="lm-macro-list">${rows.map(([m, label, where]) => `<button type="button" class="lm-macro" data-macro="${m}" title="복사"><code>${m}</code><span class="lm-macro-label">${label}</span>${where ? `<span class="lm-hint">${where}</span>` : ''}</button>`).join('')}</div>
+</div>`;
 }
 
 function advanced(content, label = '고급 설정') {
@@ -11115,6 +11466,11 @@ function settingsHtml() {
         <section class="lm-pane" data-lm-pane="inject" role="tabpanel" data-lm-pane-title="넣는 위치">
           ${selectRow('injectPreset', '주입 프리셋', selectOptions(Object.fromEntries(Object.entries(INJECT_PRESETS).map(([k, v]) => [k, v.label])), s.injectPreset), s.injectPreset, '')}
           <div class="lm-preset-row"><span class="lm-hint" id="lm_preset_desc">${esc(INJECT_PRESETS[s.injectPreset]?.desc || '')}</span><button type="button" class="lm-chipbtn" id="lm_apply_preset">${icon('check')}<span>적용</span></button></div>
+          ${selectRow('injectMode', '넣는 방식', selectOptions({ auto: '자동 (아래 위치에 넣기)', macro: '매크로 (프리셋에 직접 넣기)' }, s.injectMode), s.injectMode, '매크로를 고르면 자동으로 넣지 않고, 프리셋에 적어 둔 매크로 자리에만 넣어요')}
+          ${macroBoxHtml()}
+          ${checkRow('layeredMemory', '기억 나눠 넣기', '최근 요약은 늘 넣고, 오래된 요약은 제목만 두었다가 지금 장면과 관련 있을 때 꺼내 넣어요. 끄면 예전처럼 모든 요약을 늘 넣어요')}
+          ${numberRow('coreRecentNodes', '늘 넣는 최근 요약', 1, 200, '이보다 오래된 요약은 관련 있을 때만 넣어요. ★ 표시하거나 고정한 요약은 늘 넣어요')}
+          ${numberRow('relevantNodes', '한 번에 꺼내는 옛 요약', 0, 10, '답변마다 관련 있는 옛 요약을 최대 몇 개까지 넣을지. 0이면 사건·원본 대사만 꺼내요')}
           ${checkRow('anchorEnabled', '현재 상태 리마인더', '최근 대화 근처에 짧게 넣어 긴 채팅에서도 흐름과 말투를 놓치지 않게 해요')}
           ${checkRow('stableBlock', '기억 블록 고정 (캐시 아끼기)', '답변마다 바뀌는 장면·자동 메모는 리마인더로 보내고, 큰 기억 블록은 요약이 바뀔 때만 바꿔요. 프롬프트 캐싱이 잘 맞아서 빠르고 싸져요. 리마인더가 꺼져 있으면 쓰지 않아요')}
           ${numberRow('voiceQuotes', '대사 샘플 (장면 속 인물당)', 0, 10, '캐릭터의 실제 대사를 몇 줄 보여줄지. 0이면 넣지 않아요')}
@@ -11123,7 +11479,8 @@ function settingsHtml() {
             ${numberRow('injectDepth', '채팅 안 깊이', 0, 10000, '위치가 채팅 안일 때만 써요')}
             ${selectRow('injectRole', '역할', selectOptions({ system: 'system', user: 'user', assistant: 'assistant' }, s.injectRole), s.injectRole)}
             ${numberRow('anchorDepth', '리마인더 깊이', 0, 10000)}
-            ${numberRow('recallDepth', '회상 넣을 깊이', 0, 10000, '0이면 마지막 메시지 바로 뒤')}`)}
+            ${numberRow('recallDepth', '회상 넣을 깊이', 0, 10000, '0이면 마지막 메시지 바로 뒤')}
+            ${numberRow('relevantNodeBudget', '옛 요약 크기 한도', 200, 20000, '꺼내 넣는 옛 요약을 모두 합친 크기. 회상 크기와 따로 세요')}`)}
           ${resetFoot()}
         </section>
         <section class="lm-pane" data-lm-pane="prompt" role="tabpanel" data-lm-pane-title="프롬프트">
@@ -11695,6 +12052,20 @@ function bindSettings(root) {
     root.querySelector('#lm_btn_ask').addEventListener('click', () => openAsk());
     root.querySelector('#lm_btn_log').addEventListener('click', () => openActivityLog());
     root.querySelector('#lm_btn_peek').addEventListener('click', () => openPeek());
+    root.querySelectorAll('.lm-macro').forEach(btn => btn.addEventListener('click', async () => {
+        const text = btn.dataset.macro;
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch {
+            const area = document.createElement('textarea');
+            area.value = text;
+            document.body.appendChild(area);
+            area.select();
+            try { document.execCommand('copy'); } catch { /* shown below anyway */ }
+            area.remove();
+        }
+        toastr.info(`${text} 를 복사했어요. 프리셋에 붙여 넣어 주세요.`, APP_NAME);
+    }));
     root.querySelector('#lm_live').addEventListener('change', (event) => {
         const box = event.target.closest('[data-lm-live-toggle]');
         if (!box) return;
@@ -12171,6 +12542,33 @@ async function openPromptPeek() {
 
 const POSITION_LABELS = { in_prompt: '캐릭터 설정 뒤', before_prompt: '프롬프트 맨 앞', in_chat: '채팅 안' };
 
+const RECALL_KIND_KO = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
+
+// The last reply's memory, layer by layer, with what recall picked and why.
+function lastInjectionHtml() {
+    const li = lastInjection;
+    const chatId = ctx().getCurrentChatId?.() ?? null;
+    if (!li || li.chatId !== chatId) {
+        return `<section class="lm-peek lm-last-inj"><header><b>지난 답변에 넣은 기억</b></header><p class="lm-hint">이 채팅에서 아직 답변을 받지 않았어요. 답변을 한 번 받으면 무엇을 넣었는지 여기에 보여줘요.</p></section>`;
+    }
+    const time = new Date(li.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const row = (name, tokens, note = '') => `<div class="lm-inj-row"><span class="lm-inj-name">${name}</span><span class="lm-chip">${tokens ? `약 ${tokens.toLocaleString()}토큰` : '없음'}</span>${note ? `<span class="lm-hint">${note}</span>` : ''}</div>`;
+    const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
+    const items = li.recall.items.map(it => `
+      <li class="lm-inj-item">
+        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">겹친 말: ${esc(it.why)}</span>` : ''}</div>
+        <div class="lm-inj-text">${esc(it.text)}</div>
+      </li>`).join('');
+    return `<section class="lm-peek lm-last-inj">
+      <header><b>지난 답변에 넣은 기억</b><span class="lm-chip">${time}</span>${li.mode === 'macro' ? '<span class="lm-chip">매크로 자리에</span>' : ''}</header>
+      ${row('핵심 기억 (항상)', li.main.tokens, li.main.earlier ? `최근 요약 ${li.main.core}개는 전문, 옛 요약 ${li.main.earlier}개는 제목만` : '')}
+      ${sections ? `<p class="lm-hint lm-inj-sections">${sections}</p>` : ''}
+      ${row('현재 상태 리마인더', li.anchor.tokens)}
+      ${row('관련 옛 기억 (이번 답변만)', li.recall.tokens, li.recall.items.length ? `${li.recall.items.length}개` : '지금 장면과 겹치는 옛 기억이 없어서 넣지 않았어요')}
+      ${items ? `<ul class="lm-inj-list">${items}</ul>` : ''}
+    </section>`;
+}
+
 async function openPeek() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
@@ -12194,13 +12592,16 @@ async function openPeek() {
         ${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}
         ${text ? `<pre class="lm-peek-text">${esc(text)}</pre>` : '<p class="lm-hint">보내지 않아요.</p>'}
       </section>`;
+    const macro = s.injectMode === 'macro';
     const pos = s.injectPosition === 'in_chat' ? `채팅 안 깊이 ${s.injectDepth}` : POSITION_LABELS[s.injectPosition] || s.injectPosition;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>AI에게 가는 내용</h3></div>
       <p class="lm-hint lm-pane-intro">${s.enabled ? '다음 답변을 만들 때 프롬프트에 이렇게 들어가요. 요약된 원본 메시지는 AI에게서 숨겨져 있어요.' : '기억 사용이 꺼져 있어 아무것도 보내지 않아요.'}</p>
-      ${block('기억', pos, main)}
-      ${block('현재 상태 리마인더', `채팅 안 깊이 ${s.anchorDepth}`, anchor)}
-      ${block('회상', `채팅 안 깊이 ${s.recallDepth}`, recall, recallNote)}
+      ${lastInjectionHtml()}
+      <h4 class="lm-subhead">다음 답변 미리보기</h4>
+      ${block('핵심 기억', macro ? '{{elephantMemory}} 자리' : pos, main)}
+      ${block('현재 상태 리마인더', macro ? '{{elephantNow}} 자리' : `채팅 안 깊이 ${s.anchorDepth}`, anchor)}
+      ${block('관련 옛 기억 (회상)', macro ? '{{elephantRecall}} 자리' : `채팅 안 깊이 ${s.recallDepth}`, recall, recallNote)}
     </div>`;
     applyThemeMode(wrap.firstElementChild);
     await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true }).show();
@@ -12310,7 +12711,7 @@ async function openSearchTest() {
     const query = await lmInput('검색 테스트', '떠올리고 싶은 장면을 적어보세요. 예: 그때 받은 반지', '');
     if (!query) return;
     const { results, dense } = await runSearch(String(query));
-    const kind = { event: '사건', archive: '보관', raw: '원본 대사' };
+    const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
     const body = results.length
         ? results.map(({ item, score }) => `
 <article class="lm-result">
@@ -12450,6 +12851,7 @@ function eventRow(e) {
     ${deleteButton()}
   </div>
   <textarea class="text_pole lm-text" rows="2" aria-label="사건 내용">${esc(e.text)}</textarea>
+  ${e.tags?.length ? `<div class="lm-event-tags" title="회상할 때 쓰는 주제 꼬리표">${e.tags.map(t => `<span class="lm-chip"># ${esc(t)}</span>`).join('')}</div>` : ''}
 </div>`;
 }
 
@@ -13162,10 +13564,7 @@ function managerHtml(memory) {
       ${tool('lm_verify', 'shield', '최근 요약 검수', '', '최근 에피소드 3개를 원본과 대조해서 틀린 곳을 찾아요')}
       ${tool('lm_memtest', 'target', '기억력 시험', '', '옛 대화에서 문제를 내고 기억만으로 맞혀 봐요. 설정이나 모델을 바꾼 뒤 점수를 비교할 수 있어요')}
     </div>
-    <div class="lm-saga">
-      <div class="lm-field-text"><span class="lm-field-label">지금까지의 이야기</span><span class="lm-hint">오래된 챕터가 합쳐지면 여기에 쌓여요</span></div>
-      <textarea class="text_pole" id="lm_saga" rows="${memory.saga.text ? 6 : 2}" placeholder="아직 비어 있어요.">${esc(memory.saga.text)}</textarea>
-    </div>
+    ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
     <div id="lm_timeline" class="lm-timeline lm-list">${timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>'}</div>
   </section>
@@ -13247,7 +13646,7 @@ function collectManager(root, memory) {
         medium: root.querySelector('#lm_f_medium')?.value || 'auto',
         cardKind: root.querySelector('#lm_f_cardkind')?.value || memory.frame?.cardKind || 'auto',
     };
-    out.saga.text = root.querySelector('#lm_saga').value;
+    out.saga = collectSaga(root, memory);
     const byId = new Map(memory.timeline.map(n => [n.id, n]));
     out.timeline = [...root.querySelectorAll('#lm_timeline .lm-node')]
         .filter(card => !card.classList.contains('lm-deleted'))
@@ -14087,6 +14486,51 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     return true;
 }
 
+
+
+// ---------------------------------------------------------------- story so far, one box per part
+// Each part covers its own stretch of the story and is never rewritten by the model, so the user
+// can fix one without touching the others. A part the user changed stays as written: the model
+// leaves it out when it merges the oldest parts.
+function sagaEditorHtml(memory) {
+    const parts = memory.saga.parts || [];
+    const head = `<div class="lm-field-text"><span class="lm-field-label">지금까지의 이야기</span><span class="lm-hint">오래된 챕터 3개가 모이면 짧은 단락 하나로 아래에 덧붙여요. 앞 단락은 다시 쓰지 않아요. 고친 단락은 그대로 지켜요</span></div>`;
+    if (parts.length < 2) {
+        return `<div class="lm-saga">${head}
+      <textarea class="text_pole" id="lm_saga" rows="${memory.saga.text ? 6 : 2}" placeholder="아직 비어 있어요.">${esc(memory.saga.text)}</textarea>
+    </div>`;
+    }
+    const range = (p) => (p.to >= 0 ? (p.from >= 0 ? `#${p.from}~#${p.to}` : `~#${p.to}`) : '이전 이야기');
+    const tag = (p) => p.edited ? '<span class="lm-chip">직접 고침</span>' : p.legacy ? '<span class="lm-chip">예전 방식</span>' : p.merged ? `<span class="lm-chip">단락 ${p.merged}개를 묶음</span>` : '';
+    return `<div class="lm-saga">${head}
+      <div class="lm-saga-parts">${parts.map((p, i) => `
+        <div class="lm-saga-part" data-part-id="${esc(p.id)}">
+          <div class="lm-saga-part-head"><b>${i + 1}</b><span class="lm-range">${range(p)}</span>${p.when ? `<span class="lm-hint">${esc(p.when)}</span>` : ''}${tag(p)}</div>
+          <textarea class="text_pole lm-saga-text" rows="${Math.min(8, Math.max(2, Math.ceil(String(p.text).length / 90)))}" aria-label="지금까지의 이야기 ${i + 1}번째 단락">${esc(p.text)}</textarea>
+        </div>`).join('')}
+      </div>
+    </div>`;
+}
+
+function collectSaga(root, memory) {
+    const saga = structuredClone(memory.saga);
+    const single = root.querySelector('#lm_saga');
+    if (single) {
+        // Text written directly becomes one part the user owns (rebuilt from saga.text on load).
+        const text = single.value.trim();
+        if (text !== String(saga.text || '').trim()) return { ...saga, text, parts: text ? [{ id: newId(), from: saga.parts?.[0]?.from ?? -1, to: saga.coversTo ?? -1, text, edited: true }] : [] };
+        return saga;
+    }
+    const byId = new Map((saga.parts || []).map(p => [p.id, p]));
+    const parts = [...root.querySelectorAll('.lm-saga-part')].map(box => {
+        const p = byId.get(box.dataset.partId);
+        if (!p) return null;
+        const text = box.querySelector('.lm-saga-text').value.trim();
+        return text === String(p.text).trim() ? p : { ...p, text, edited: true };
+    }).filter(p => p && p.text);
+    const text = joinSagaParts(parts);
+    return { ...saga, parts, text };
+}
 // ---------------------------------------------------------------- foreshadowing tracker ("복선")
 // Setups the story may pay off later. The summarizer adds and resolves them; open ones
 // are kept in front of the AI so they are not forgotten.
@@ -16653,6 +17097,7 @@ function registerCommands() {
     simple('lm-bible', '인물·설정·줄거리·타임라인·기록부를 스토리 바이블(.md)로 내려받습니다.', () => { downloadStoryBible(); return ''; });
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
     simple('lm-compress-bg', '지금 채팅을 백그라운드에서 압축합니다. 시작한 뒤 다른 채팅으로 가도 계속돼요.', async () => { await startBackgroundCompress(); return ''; });
+    simple('lm-injected', '지난 답변에 넣은 기억(핵심 기억, 현재 상태, 관련 옛 기억과 고른 이유)과 다음 답변 미리보기를 엽니다.', async () => { await openPeek(); return ''; });
     simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
@@ -16959,7 +17404,13 @@ function applyFix(memory, ops, ids) {
             if (op.text && String(op.text).trim().length > 10) node.text = String(op.text).trim();
             n++;
         } else if (op.op === 'saga' && op.find && memory.saga?.text?.includes(op.find)) {
-            memory.saga.text = memory.saga.text.replace(op.find, String(op.replace ?? ''));
+            // Only the part that holds the words changes; the other parts stay as they were.
+            const part = (memory.saga.parts || []).find(p => String(p.text).includes(op.find));
+            if (part) {
+                part.text = String(part.text).replace(op.find, String(op.replace ?? ''));
+                part.edited = true;
+                setSagaParts(memory, memory.saga.parts);
+            } else memory.saga.text = memory.saga.text.replace(op.find, String(op.replace ?? ''));
             n++;
         } else if (op.op === 'cast') {
             const m = (memory.cast || []).find(c => normName(c.name) === normName(op.name));
@@ -17651,6 +18102,7 @@ function quickMenuItems() {
         ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
         bgOn && ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}${bgQueue.length ? ` 외 ${bgQueue.length}` : ''}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgRunningFor() ? toastr.info(`이 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
         ['manager', 'book', '기억장', () => openManager()],
+        ['injected', 'search', '방금 넣은 기억 보기', () => openPeek()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
         ['memtest', 'target', '기억력 시험', () => openMemTest()],
@@ -17787,7 +18239,7 @@ function onChatChanged() {
             c.saveMetadataDebounced?.();
         }
     }
-    ctx().setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
+    placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, 0);
     const existing = getMemory(false);
     if (existing && existing.tagVersion !== 1) {
         retagFromRanges(existing);
@@ -17949,6 +18401,7 @@ function guarded(label, fn) {
         if (!commandsRegistered) {
             commandsRegistered = true;
             try { registerCommands(); } catch (err) { console.error(LOG_PREFIX, 'slash commands failed', err); }
+            try { registerMacros(); } catch (err) { console.error(LOG_PREFIX, 'macros failed', err); }
         }
         onChatChanged();
     });

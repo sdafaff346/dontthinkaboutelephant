@@ -555,10 +555,7 @@ function managerHtml(memory) {
       ${tool('lm_verify', 'shield', '최근 요약 검수', '', '최근 에피소드 3개를 원본과 대조해서 틀린 곳을 찾아요')}
       ${tool('lm_memtest', 'target', '기억력 시험', '', '옛 대화에서 문제를 내고 기억만으로 맞혀 봐요. 설정이나 모델을 바꾼 뒤 점수를 비교할 수 있어요')}
     </div>
-    <div class="lm-saga">
-      <div class="lm-field-text"><span class="lm-field-label">지금까지의 이야기</span><span class="lm-hint">오래된 챕터가 합쳐지면 여기에 쌓여요</span></div>
-      <textarea class="text_pole" id="lm_saga" rows="${memory.saga.text ? 6 : 2}" placeholder="아직 비어 있어요.">${esc(memory.saga.text)}</textarea>
-    </div>
+    ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
     <div id="lm_timeline" class="lm-timeline lm-list">${timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>'}</div>
   </section>
@@ -640,7 +637,7 @@ function collectManager(root, memory) {
         medium: root.querySelector('#lm_f_medium')?.value || 'auto',
         cardKind: root.querySelector('#lm_f_cardkind')?.value || memory.frame?.cardKind || 'auto',
     };
-    out.saga.text = root.querySelector('#lm_saga').value;
+    out.saga = collectSaga(root, memory);
     const byId = new Map(memory.timeline.map(n => [n.id, n]));
     out.timeline = [...root.querySelectorAll('#lm_timeline .lm-node')]
         .filter(card => !card.classList.contains('lm-deleted'))
@@ -1480,3 +1477,48 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     return true;
 }
 
+
+
+// ---------------------------------------------------------------- story so far, one box per part
+// Each part covers its own stretch of the story and is never rewritten by the model, so the user
+// can fix one without touching the others. A part the user changed stays as written: the model
+// leaves it out when it merges the oldest parts.
+function sagaEditorHtml(memory) {
+    const parts = memory.saga.parts || [];
+    const head = `<div class="lm-field-text"><span class="lm-field-label">지금까지의 이야기</span><span class="lm-hint">오래된 챕터 3개가 모이면 짧은 단락 하나로 아래에 덧붙여요. 앞 단락은 다시 쓰지 않아요. 고친 단락은 그대로 지켜요</span></div>`;
+    if (parts.length < 2) {
+        return `<div class="lm-saga">${head}
+      <textarea class="text_pole" id="lm_saga" rows="${memory.saga.text ? 6 : 2}" placeholder="아직 비어 있어요.">${esc(memory.saga.text)}</textarea>
+    </div>`;
+    }
+    const range = (p) => (p.to >= 0 ? (p.from >= 0 ? `#${p.from}~#${p.to}` : `~#${p.to}`) : '이전 이야기');
+    const tag = (p) => p.edited ? '<span class="lm-chip">직접 고침</span>' : p.legacy ? '<span class="lm-chip">예전 방식</span>' : p.merged ? `<span class="lm-chip">단락 ${p.merged}개를 묶음</span>` : '';
+    return `<div class="lm-saga">${head}
+      <div class="lm-saga-parts">${parts.map((p, i) => `
+        <div class="lm-saga-part" data-part-id="${esc(p.id)}">
+          <div class="lm-saga-part-head"><b>${i + 1}</b><span class="lm-range">${range(p)}</span>${p.when ? `<span class="lm-hint">${esc(p.when)}</span>` : ''}${tag(p)}</div>
+          <textarea class="text_pole lm-saga-text" rows="${Math.min(8, Math.max(2, Math.ceil(String(p.text).length / 90)))}" aria-label="지금까지의 이야기 ${i + 1}번째 단락">${esc(p.text)}</textarea>
+        </div>`).join('')}
+      </div>
+    </div>`;
+}
+
+function collectSaga(root, memory) {
+    const saga = structuredClone(memory.saga);
+    const single = root.querySelector('#lm_saga');
+    if (single) {
+        // Text written directly becomes one part the user owns (rebuilt from saga.text on load).
+        const text = single.value.trim();
+        if (text !== String(saga.text || '').trim()) return { ...saga, text, parts: text ? [{ id: newId(), from: saga.parts?.[0]?.from ?? -1, to: saga.coversTo ?? -1, text, edited: true }] : [] };
+        return saga;
+    }
+    const byId = new Map((saga.parts || []).map(p => [p.id, p]));
+    const parts = [...root.querySelectorAll('.lm-saga-part')].map(box => {
+        const p = byId.get(box.dataset.partId);
+        if (!p) return null;
+        const text = box.querySelector('.lm-saga-text').value.trim();
+        return text === String(p.text).trim() ? p : { ...p, text, edited: true };
+    }).filter(p => p && p.text);
+    const text = joinSagaParts(parts);
+    return { ...saga, parts, text };
+}

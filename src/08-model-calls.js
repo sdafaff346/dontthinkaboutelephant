@@ -557,8 +557,8 @@ Reuse existing keys exactly when updating. Only emit operations for things that 
     },
     saga: {
         label: '챕터 → 지금까지의 이야기',
-        hint: '오래된 챕터를 전체 줄거리에 합칠 때. {{sagaWords}}는 최대 단어 수',
-        text: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. When space is tight, compress the oldest and least important material first, but never drop: who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.',
+        hint: '오래된 챕터를 지금까지의 이야기에 한 단락으로 덧붙일 때. 앞 단락은 다시 쓰지 않아요. {{sagaWords}}는 이번 단락의 최대 단어 수',
+        text: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.',
     },
     check: {
         label: '모순 검사 기준',
@@ -628,8 +628,13 @@ Rules:
     },
 };
 
+// v2.1.0: the saga prompt now writes one new part instead of rewriting the whole story so far.
+// A stored copy of an old built-in text (from a prompt style) is moved to its new wording.
+const OLD_SAGA_PROMPTS = new Map([['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. When space is tight, compress the oldest and least important material first, but never drop: who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep who the characters are to each other, major turning points, lasting promises and secrets, deaths, and anything still unresolved. Do not flatten or reinterpret personalities.'], ['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest and least important material first, but never drop: names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep the names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.'], ['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: how each relationship began and every stage it went through, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep every stage each relationship went through in these chapters, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.'], ['Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.', 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.']]);
+
 function promptTemplate(key) {
     const custom = getSettings().prompts?.[key];
+    if (key === 'saga' && OLD_SAGA_PROMPTS.has(custom)) return OLD_SAGA_PROMPTS.get(custom);
     return typeof custom === 'string' && custom.trim() ? custom : PROMPT_DEFS[key].text;
 }
 
@@ -715,7 +720,7 @@ Rules:
 - Language: {{language}}`,
             condense: 'Task: condense each memory note below to about 60% of its length. These are the less important parts of the story. Remove only atmosphere and repetition; keep every name, number, time, place, item, promise, secret, injury and relationship change.',
             chapter: 'Task: merge the consecutive episodes below into one chapter summary. Keep every concrete fact from importance 3-5 episodes and the essentials of the rest, in chronological order with cause and effect. Aim for about 70% of their combined length. Keep names, numbers, items and exact promises.',
-            saga: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest and least important material first, but never drop: names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.',
+            saga: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep the names of everyone who still matters, who the characters are to each other, major turning points, items and who holds them, promises, secrets, deaths, and anything still unresolved.',
             ledger: `Categories:
 - character: appearance, clothing, abilities, role, whereabouts and current condition (injuries, health, situation, mood) of each character, including the user's character. Update the condition every time it changes. Do not rewrite a personality from a single scene.
 - relation: key format "A -> B". The current stage of the relationship with concrete evidence, and how A addresses B. Do not escalate feelings beyond what was shown.
@@ -816,7 +821,7 @@ Rules:
 Entries in the "note" category are pinned by the user: never change or delete them.
 Reuse existing keys exactly when updating. Only emit operations for things that are new or changed. If nothing changed, output [].`,
             chapter: 'Task: merge the consecutive episodes below into one chapter summary. Keep every emotional turning point and what caused it, every promise and confession with its key words, and the stage each relationship reached, in chronological order. Keep the essentials of the plot. Aim for about half of their combined length. Never flatten or reinterpret personalities.',
-            saga: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: how each relationship began and every stage it went through, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.',
+            saga: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep every stage each relationship went through in these chapters, lasting promises and confessions, secrets, major turning points, and feelings still unresolved.',
         },
     },
     mystery: {
@@ -848,7 +853,7 @@ Rules:
 - divergence: only for fanfiction; where this story departs from the original work's canon
 Entries in the "note" category are pinned by the user: never change or delete them.
 Reuse existing keys exactly when updating. Only emit operations for things that are new or changed. If nothing changed, output [].`,
-            saga: 'Task: update "the story so far" by folding in the chapters below, which come right after it in time. Keep the result under {{sagaWords}} words. Compress the oldest material first, but never drop: unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.',
+            saga: 'Task: write the next part of "the story so far": a short overview of the chapters below, which come right after the earlier parts in time. Keep it under {{sagaWords}} words. Keep unsolved mysteries and every clue that bears on them, who knows which secret, open quests and deadlines, items and who holds them, major turning points and deaths.',
         },
     },
 };

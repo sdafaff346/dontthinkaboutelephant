@@ -5,7 +5,7 @@ const EVENTS_FORMAT = `
 [JSON array of the distinct meaningful events in this transcript; can be empty]
 </events>
 
-Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["..."],"place":"...","items":["..."],"keywords":["..."],"importance":<1-5>}
+Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["..."],"place":"...","items":["..."],"keywords":["..."],"tags":["<2-4 short theme words for what kind of moment this is, in the language of the summary: e.g. first meeting, promise, quarrel, gift, confession, apology, betrayal, farewell>"],"importance":<1-5>}
 Extract as many events as actually happened (zero for pure small talk, several for eventful scenes). Make each event self-contained: name the characters instead of using pronouns, so it is understandable on its own months later.
 `;
 
@@ -116,7 +116,7 @@ Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b
 title: <short title, at most 10 words>
 when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); leave empty if unknown>
 importance: <one number 1-5. 5 = story-defining (confession, death, betrayal, major reveal, lasting vow); 3 = meaningful development; 1 = filler or small talk>
-keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms>
+keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms, plus 2-3 theme words for the kind of moments in it (first meeting, promise, quarrel, confession...)>
 summary:
 <the summary>
 </episode>
@@ -466,6 +466,7 @@ function parseEvents(block) {
             place: String(e.place || '').trim(),
             items: toList(e.items),
             keywords: toList(e.keywords),
+            tags: toList(e.tags).slice(0, 6),
             when: String(e.when || '').trim().slice(0, 80),
             importance: clampInt(e.importance, 1, 5, 3),
         }));

@@ -4,7 +4,7 @@
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.0.8';
+const EXT_VERSION = '2.1.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -574,7 +574,7 @@ function linkifyRefs(text) {
 }
 
 function askAnswerHtml(entry) {
-    const kind = { event: '사건', archive: '보관', raw: '원본 대사' };
+    const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
     const sources = (entry.sources || []).slice(0, 8).map(src => `
 <li><span class="lm-chip lm-chip-${src.kind}">${kind[src.kind] || src.kind}</span>${src.from >= 0 ? `<button type="button" class="lm-ref" data-jump="${src.from}">#${src.from}</button>` : '<span class="lm-range">이전 채팅</span>'}<span class="lm-src-text">${esc(src.text)}</span></li>`).join('');
     return `

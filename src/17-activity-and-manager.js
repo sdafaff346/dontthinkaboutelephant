@@ -294,6 +294,33 @@ async function openPromptPeek() {
 
 const POSITION_LABELS = { in_prompt: '캐릭터 설정 뒤', before_prompt: '프롬프트 맨 앞', in_chat: '채팅 안' };
 
+const RECALL_KIND_KO = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
+
+// The last reply's memory, layer by layer, with what recall picked and why.
+function lastInjectionHtml() {
+    const li = lastInjection;
+    const chatId = ctx().getCurrentChatId?.() ?? null;
+    if (!li || li.chatId !== chatId) {
+        return `<section class="lm-peek lm-last-inj"><header><b>지난 답변에 넣은 기억</b></header><p class="lm-hint">이 채팅에서 아직 답변을 받지 않았어요. 답변을 한 번 받으면 무엇을 넣었는지 여기에 보여줘요.</p></section>`;
+    }
+    const time = new Date(li.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const row = (name, tokens, note = '') => `<div class="lm-inj-row"><span class="lm-inj-name">${name}</span><span class="lm-chip">${tokens ? `약 ${tokens.toLocaleString()}토큰` : '없음'}</span>${note ? `<span class="lm-hint">${note}</span>` : ''}</div>`;
+    const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
+    const items = li.recall.items.map(it => `
+      <li class="lm-inj-item">
+        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">겹친 말: ${esc(it.why)}</span>` : ''}</div>
+        <div class="lm-inj-text">${esc(it.text)}</div>
+      </li>`).join('');
+    return `<section class="lm-peek lm-last-inj">
+      <header><b>지난 답변에 넣은 기억</b><span class="lm-chip">${time}</span>${li.mode === 'macro' ? '<span class="lm-chip">매크로 자리에</span>' : ''}</header>
+      ${row('핵심 기억 (항상)', li.main.tokens, li.main.earlier ? `최근 요약 ${li.main.core}개는 전문, 옛 요약 ${li.main.earlier}개는 제목만` : '')}
+      ${sections ? `<p class="lm-hint lm-inj-sections">${sections}</p>` : ''}
+      ${row('현재 상태 리마인더', li.anchor.tokens)}
+      ${row('관련 옛 기억 (이번 답변만)', li.recall.tokens, li.recall.items.length ? `${li.recall.items.length}개` : '지금 장면과 겹치는 옛 기억이 없어서 넣지 않았어요')}
+      ${items ? `<ul class="lm-inj-list">${items}</ul>` : ''}
+    </section>`;
+}
+
 async function openPeek() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
@@ -317,13 +344,16 @@ async function openPeek() {
         ${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}
         ${text ? `<pre class="lm-peek-text">${esc(text)}</pre>` : '<p class="lm-hint">보내지 않아요.</p>'}
       </section>`;
+    const macro = s.injectMode === 'macro';
     const pos = s.injectPosition === 'in_chat' ? `채팅 안 깊이 ${s.injectDepth}` : POSITION_LABELS[s.injectPosition] || s.injectPosition;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>AI에게 가는 내용</h3></div>
       <p class="lm-hint lm-pane-intro">${s.enabled ? '다음 답변을 만들 때 프롬프트에 이렇게 들어가요. 요약된 원본 메시지는 AI에게서 숨겨져 있어요.' : '기억 사용이 꺼져 있어 아무것도 보내지 않아요.'}</p>
-      ${block('기억', pos, main)}
-      ${block('현재 상태 리마인더', `채팅 안 깊이 ${s.anchorDepth}`, anchor)}
-      ${block('회상', `채팅 안 깊이 ${s.recallDepth}`, recall, recallNote)}
+      ${lastInjectionHtml()}
+      <h4 class="lm-subhead">다음 답변 미리보기</h4>
+      ${block('핵심 기억', macro ? '{{elephantMemory}} 자리' : pos, main)}
+      ${block('현재 상태 리마인더', macro ? '{{elephantNow}} 자리' : `채팅 안 깊이 ${s.anchorDepth}`, anchor)}
+      ${block('관련 옛 기억 (회상)', macro ? '{{elephantRecall}} 자리' : `채팅 안 깊이 ${s.recallDepth}`, recall, recallNote)}
     </div>`;
     applyThemeMode(wrap.firstElementChild);
     await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true }).show();
@@ -433,7 +463,7 @@ async function openSearchTest() {
     const query = await lmInput('검색 테스트', '떠올리고 싶은 장면을 적어보세요. 예: 그때 받은 반지', '');
     if (!query) return;
     const { results, dense } = await runSearch(String(query));
-    const kind = { event: '사건', archive: '보관', raw: '원본 대사' };
+    const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
     const body = results.length
         ? results.map(({ item, score }) => `
 <article class="lm-result">
@@ -573,6 +603,7 @@ function eventRow(e) {
     ${deleteButton()}
   </div>
   <textarea class="text_pole lm-text" rows="2" aria-label="사건 내용">${esc(e.text)}</textarea>
+  ${e.tags?.length ? `<div class="lm-event-tags" title="회상할 때 쓰는 주제 꼬리표">${e.tags.map(t => `<span class="lm-chip"># ${esc(t)}</span>`).join('')}</div>` : ''}
 </div>`;
 }
 

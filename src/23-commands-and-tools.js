@@ -29,6 +29,7 @@ function registerCommands() {
     simple('lm-bible', '인물·설정·줄거리·타임라인·기록부를 스토리 바이블(.md)로 내려받습니다.', () => { downloadStoryBible(); return ''; });
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
     simple('lm-compress-bg', '지금 채팅을 백그라운드에서 압축합니다. 시작한 뒤 다른 채팅으로 가도 계속돼요.', async () => { await startBackgroundCompress(); return ''; });
+    simple('lm-injected', '지난 답변에 넣은 기억(핵심 기억, 현재 상태, 관련 옛 기억과 고른 이유)과 다음 답변 미리보기를 엽니다.', async () => { await openPeek(); return ''; });
     simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
@@ -335,7 +336,13 @@ function applyFix(memory, ops, ids) {
             if (op.text && String(op.text).trim().length > 10) node.text = String(op.text).trim();
             n++;
         } else if (op.op === 'saga' && op.find && memory.saga?.text?.includes(op.find)) {
-            memory.saga.text = memory.saga.text.replace(op.find, String(op.replace ?? ''));
+            // Only the part that holds the words changes; the other parts stay as they were.
+            const part = (memory.saga.parts || []).find(p => String(p.text).includes(op.find));
+            if (part) {
+                part.text = String(part.text).replace(op.find, String(op.replace ?? ''));
+                part.edited = true;
+                setSagaParts(memory, memory.saga.parts);
+            } else memory.saga.text = memory.saga.text.replace(op.find, String(op.replace ?? ''));
             n++;
         } else if (op.op === 'cast') {
             const m = (memory.cast || []).find(c => normName(c.name) === normName(op.name));

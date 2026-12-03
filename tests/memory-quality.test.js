@@ -21,16 +21,23 @@ const { load } = require('./harness');
     assert.ok(ch.shiftScan, 'chapter of scanned episodes is scanned');
     assert.strictEqual(T.shiftlessEpisodes(m).length, 0, 'no false "not yet scanned" notice');
 
-    // --- folding into the story so far: a reply that drops the old story is refused
-    const old = 'The old story. '.repeat(60);
+    // --- folding into the story so far (v2.1.0): the chapter gets a part of its own and the old
+    // story is never handed back to the model to rewrite, so a short reply cannot lose it
+    const old = 'The old story. '.repeat(60).trim();
     m.saga = { text: old, coversTo: -1 };
-    h.state.reply = '<saga>\nOnly the new chapter.\n</saga>';
-    await assert.rejects(() => T.stepSaga(m, true), /빠뜨려/);
-    assert.strictEqual(m.saga.text, old, 'old story kept');
-    assert.strictEqual(m.timeline.length, 1, 'chapter not folded away');
-    h.state.reply = `<saga>\n${'The old story, kept. '.repeat(40)} And the chapter.\n</saga>`;
+    h.state.reply = (args) => {
+        const all = JSON.stringify(args);
+        assert.ok(all.includes('Write ONLY the new part'), 'asks for the new part only');
+        return '<saga>\nOnly the new chapter.\n</saga>';
+    };
     assert.ok(await T.stepSaga(m, true));
-    assert.ok(m.archive.some(a => a.text === old.trim() && a.ownerId === T.SAGA_OWNER), 'replaced version archived');
+    assert.strictEqual(m.saga.parts.length, 2, 'old story kept as its own part');
+    assert.strictEqual(m.saga.parts[0].text, old, 'old part unchanged');
+    assert.ok(m.saga.parts[0].legacy, 'old part marked as from an older version');
+    assert.strictEqual(m.saga.parts[1].text, 'Only the new chapter.');
+    assert.strictEqual(m.saga.text, `${old}\n\nOnly the new chapter.`, 'plain text is the join of the parts');
+    assert.strictEqual(m.timeline.length, 0, 'chapter folded');
+    assert.ok(m.archive.some(a => a.id === ch.id && a.ownerId === T.SAGA_OWNER), 'chapter frozen in the archive');
     assert.strictEqual(m.shifts[0].episodeId, T.SAGA_OWNER, 'change moved into the story so far');
 
     // --- condense answers with short note ids
