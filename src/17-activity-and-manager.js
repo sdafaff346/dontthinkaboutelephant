@@ -600,16 +600,16 @@ function alreadyIn(text, targetLang) {
     return sameLanguage(script, targetLang);
 }
 
-async function translateOne(text, targetLang, signal = null) {
-    const system = `You are a translator. Translate the user's text into natural ${targetLang}. Keep proper nouns (names, places, titles), any #numbers and dialogue quoted inside quotation marks unchanged. Keep line breaks. Do not summarize, add, or omit anything. Reply with only the translation, without quotes or notes.`;
+async function translateOne(text, targetLang, signal = null, note = '') {
+    const system = `You are a translator. Translate the user's text into natural ${targetLang}. Keep proper nouns (names, places, titles), any #numbers and dialogue quoted inside quotation marks unchanged. Keep line breaks. Do not summarize, add, or omit anything. Reply with only the translation, without quotes or notes.${note ? ` ${note}` : ''}`;
     const raw = await callModel(system, text, { task: 'helper', retries: 1, signal });
     const out = String(raw || '').trim().replace(/^```[a-z]*\s*|\s*```$/g, '').trim();
     return out && !looksRefused(out) ? out : null;
 }
 
-async function translateBatch(items, targetLang, signal = null) {
+async function translateBatch(items, targetLang, signal = null, note = '') {
     const input = Object.fromEntries(items.map((t, i) => [String(i + 1), t]));
-    const system = `You are a translator. The user sends a JSON object of numbered texts. Translate every value into natural ${targetLang}. Keep proper nouns (names, places, titles), any #numbers and dialogue quoted inside quotation marks unchanged. Do not summarize, merge, add, or omit anything. Reply with ONLY a JSON object with exactly the same keys, each mapped to its translation.`;
+    const system = `You are a translator. The user sends a JSON object of numbered texts. Translate every value into natural ${targetLang}. Keep proper nouns (names, places, titles), any #numbers and dialogue quoted inside quotation marks unchanged. Do not summarize, merge, add, or omit anything. Reply with ONLY a JSON object with exactly the same keys, each mapped to its translation.${note ? ` ${note}` : ''}`;
     const raw = await callModel(system, JSON.stringify(input), { task: 'helper', retries: 1, signal });
     let parsed = parseJsonLenient(raw);
     if (Array.isArray(parsed) && parsed.length === 1 && parsed[0] && typeof parsed[0] === 'object' && !Array.isArray(parsed[0])) parsed = parsed[0];
@@ -634,7 +634,8 @@ async function translateBatch(items, targetLang, signal = null) {
     return out;
 }
 
-async function translateTexts(texts, targetLang, { onProgress = null, cacheOnly = false, signal = null } = {}) {
+// note: an extra line for the translator (a name list); cacheTag keeps those results apart.
+async function translateTexts(texts, targetLang, { onProgress = null, cacheOnly = false, signal = null, note = '', cacheTag = '' } = {}) {
     // Its own signal: stopping a compress job must not cut a reading translation short.
     signal = signal || new AbortController().signal;
     const out = new Array(texts.length);
@@ -643,7 +644,7 @@ async function translateTexts(texts, targetLang, { onProgress = null, cacheOnly 
         const key = String(t ?? '');
         out[i] = key;
         if (!key.trim() || alreadyIn(key, targetLang)) return;
-        const cached = TRANSLATE_CACHE.get(`${targetLang}\u0000${key}`);
+        const cached = TRANSLATE_CACHE.get(`${targetLang}${cacheTag}\u0000${key}`);
         if (cached) { out[i] = cached; return; }
         if (!todo.has(key)) todo.set(key, []);
         todo.get(key).push(i);
@@ -672,7 +673,7 @@ async function translateTexts(texts, targetLang, { onProgress = null, cacheOnly 
         const group = jobs[j];
         let res = new Array(group.length).fill(null);
         try {
-            res = group.length === 1 ? [await translateOne(group[0], targetLang, signal)] : await translateBatch(group, targetLang, signal);
+            res = group.length === 1 ? [await translateOne(group[0], targetLang, signal, note)] : await translateBatch(group, targetLang, signal, note);
         } catch (err) {
             if (String(err?.message) === 'aborted') throw err;
             console.warn(LOG_PREFIX, 'translate request failed', err);
@@ -680,11 +681,11 @@ async function translateTexts(texts, targetLang, { onProgress = null, cacheOnly 
         // Anything the batch dropped gets one more try on its own.
         for (let k = 0; k < group.length; k++) {
             if (!res[k] && group.length > 1) {
-                try { res[k] = await translateOne(group[k], targetLang, signal); } catch (err) { console.warn(LOG_PREFIX, 'translate retry failed', err); }
+                try { res[k] = await translateOne(group[k], targetLang, signal, note); } catch (err) { console.warn(LOG_PREFIX, 'translate retry failed', err); }
             }
             if (res[k]) {
                 done.set(group[k], res[k]);
-                TRANSLATE_CACHE.set(`${targetLang}\u0000${group[k]}`, res[k]);
+                TRANSLATE_CACHE.set(`${targetLang}${cacheTag}\u0000${group[k]}`, res[k]);
             } else {
                 failed++;
             }
