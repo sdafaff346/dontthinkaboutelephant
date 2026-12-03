@@ -163,6 +163,8 @@ function stableInputsKey(memory) {
         (memory.cast || []).map(m => [m.name, m.core, m.speech, (m.growth || []).map(g => g.text).join('|')].join('~')).join('\n'),
         memory.castCompact || 0,
         memory.saga?.text || '',
+        JSON.stringify((memory.saga?.parts || []).map(p => [p.from, p.to, p.when || ''])),
+        s.layeredMemory, s.coreRecentNodes,
         memory.timeline.map(n => `${n.id}|${n.title}|${n.when || ''}|${n.from}|${n.to}|${hashString(n.text || '')}`).join('\n'),
         JSON.stringify((memory.canon?.facts || []).map(f => f.text)),
         JSON.stringify((memory.hooks || []).map(h => [h.id, h.status, h.text])),
@@ -209,7 +211,7 @@ function buildStableMemoryText(memory) {
     if (!memory) return '';
     ensureCheckpoint(memory);
     // The stable block shows the ledger as of the checkpoint.
-    const base = { ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } };
+    const base = layeredView({ ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } });
     const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
     const full = buildStableMemoryTextRaw(base);
     if (estTokens(full) <= budget * 1.1) return full;
@@ -217,6 +219,7 @@ function buildStableMemoryText(memory) {
 }
 
 function buildStableMemoryTextRaw(memory) {
+    memory = layeredView(memory);
     const sections = [];
     const frame = frameText(memory.frame);
     if (frame) sections.push(`[Story frame]\n${frame}`);
@@ -224,8 +227,11 @@ function buildStableMemoryTextRaw(memory) {
     if (cast) sections.push(`[Characters: personality and voice]\n${cast}`);
     const canon = canonText(memory);
     if (canon) sections.push(canon);
-    if (memory.saga.text.trim()) sections.push(`[The story so far]\n${memory.saga.text.trim()}`);
-    if (memory.timeline.length) sections.push(`[Timeline, oldest to newest]\n${timelineText(memory)}`);
+    const saga = sagaSection(memory);
+    if (saga) sections.push(saga);
+    const earlier = earlierIndexText(memory);
+    if (earlier) sections.push(earlier);
+    if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
     const ledger = ledgerText(memory.ledger);
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';

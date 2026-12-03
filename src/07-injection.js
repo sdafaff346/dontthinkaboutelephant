@@ -258,20 +258,127 @@ async function openRepeatFinder() {
 
 // ---------------------------------------------------------------- injection
 
+// ---------------------------------------------------------------- macros (v2.1.0)
+// Some presets do not keep an extension's text where it is put (or the user wants it somewhere
+// else), so each layer is also available as a macro. With "넣는 방식: 매크로" nothing is placed
+// automatically and the layers go only where the macros are written in the preset.
+const macroTexts = { main: '', anchor: '', recall: '' };
+const ELEPHANT_MACROS = {
+    elephantMemory: ['main', '코끼리: 항상 넣는 핵심 기억 (작품 설정, 인물, 핵심 사실, 지금까지의 이야기, 최근 요약, 기록부)'],
+    elephantNow: ['anchor', '코끼리: 현재 상태 리마인더 (지금 장면, 바뀐 점, 말투)'],
+    elephantRecall: ['recall', '코끼리: 이번 답변과 관련된 옛 기억 (회상)'],
+    elephant: ['all', '코끼리: 핵심 기억 + 현재 상태 + 관련 옛 기억을 한 자리에'],
+};
+let macroNoticeShown = false;
+
+function macroValue(which) {
+    const s = getSettings();
+    if (!s.enabled) return '';
+    if (s.injectMode !== 'macro') {
+        // Placed automatically as well: returning the text here would send it twice.
+        if (!macroNoticeShown) {
+            macroNoticeShown = true;
+            logActivity('inject', '프리셋에 코끼리 매크로가 있어요. 설정 → 넣는 위치에서 넣는 방식을 "매크로"로 바꾸면 그 자리에 들어가요 (지금은 자동 위치에 넣고 매크로는 비워 둬요)', 'warn');
+        }
+        return '';
+    }
+    if (which === 'all') return [macroTexts.main, macroTexts.anchor, macroTexts.recall].filter(Boolean).join('\n\n');
+    return macroTexts[which] || '';
+}
+
+function registerMacros() {
+    const c = ctx();
+    for (const [name, [which, description]] of Object.entries(ELEPHANT_MACROS)) {
+        try {
+            if (c.macros?.register) c.macros.register(name, { handler: () => macroValue(which), description, category: c.macros.category?.MISC || 'misc' });
+            else if (c.registerMacro) c.registerMacro(name, () => macroValue(which), description);
+        } catch (err) {
+            console.warn(LOG_PREFIX, `macro ${name} not registered`, err);
+        }
+    }
+}
+
+// Puts one layer in the prompt (or only keeps it for its macro).
+function placeLayer(key, which, text, position, depth, role = ROLES.system) {
+    macroTexts[which] = text || '';
+    const auto = getSettings().injectMode !== 'macro';
+    ctx().setExtensionPrompt(key, auto ? text || '' : '', position, depth, false, role);
+}
+
 function refreshInjection() {
     const s = getSettings();
-    const { setExtensionPrompt } = ctx();
     const memory = s.enabled ? getMemory(false) : null;
     if (!memory) {
-        setExtensionPrompt(PROMPT_KEY_MAIN, '', POSITIONS.in_prompt, 0);
-        setExtensionPrompt(PROMPT_KEY_ANCHOR, '', POSITIONS.in_chat, 0);
-        setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
+        placeLayer(PROMPT_KEY_MAIN, 'main', '', POSITIONS.in_prompt, 0);
+        placeLayer(PROMPT_KEY_ANCHOR, 'anchor', '', POSITIONS.in_chat, 0);
+        placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, 0);
         return;
     }
     const { main, anchor } = composeInjection(memory);
     const position = POSITIONS[s.injectPosition] ?? POSITIONS.in_prompt;
-    setExtensionPrompt(PROMPT_KEY_MAIN, main, position, s.injectDepth, false, ROLES[s.injectRole] ?? ROLES.system);
-    setExtensionPrompt(PROMPT_KEY_ANCHOR, anchor, POSITIONS.in_chat, s.anchorDepth, false, ROLES.system);
+    placeLayer(PROMPT_KEY_MAIN, 'main', main, position, s.injectDepth, ROLES[s.injectRole] ?? ROLES.system);
+    placeLayer(PROMPT_KEY_ANCHOR, 'anchor', anchor, POSITIONS.in_chat, s.anchorDepth);
+    // Recall is found again before every reply; this only moves it when the mode changes.
+    placeLayer(PROMPT_KEY_RECALL, 'recall', macroTexts.recall, POSITIONS.in_chat, s.recallDepth);
+}
+
+// ---------------------------------------------------------------- what went in (v2.1.0)
+// What the last reply was given, layer by layer, and which old memories recall picked and why,
+// so the user can see (and fix or mute) what the AI was shown instead of guessing.
+let lastInjection = null;
+let lastRecallResults = [];
+
+const SECTION_KO = [
+    [/^Story frame/, '작품 설정'],
+    [/^Characters: personality/, '인물 성격·말투'],
+    [/^Established facts the story/, '핵심 사실'],
+    [/^The story so far/, '지금까지의 이야기'],
+    [/^Earlier chapters and episodes/, '옛 요약 목록 (제목만)'],
+    [/^Recent timeline|^Timeline/, '최근 요약'],
+    [/^Current situation|^Situation at/, '현재 상황'],
+    [/^Must-remember|^Characters\]|^Relationships|^Open threads|^Established facts, world|^Important items|^Canon divergences/, '기록부'],
+    [/^Foreshadowing|^Open foreshadowing|^Hooks/i, '복선'],
+];
+
+function memorySections(text) {
+    const out = [];
+    const body = String(text || '').replace(/^<story_memory>[\s\S]*?\n\n/, '').replace(/<\/story_memory>\s*$/, '');
+    for (const chunk of body.split(/\n\n(?=\[)/)) {
+        const head = (chunk.match(/^\[([^\]\n]+)\]/) || [])[1];
+        if (!head) { if (out.length) out[out.length - 1].tokens += estTokens(chunk); continue; }
+        const label = (SECTION_KO.find(([re]) => re.test(head)) || [null, head])[1];
+        const prev = out.find(x => x.label === label);
+        if (prev) prev.tokens += estTokens(chunk);
+        else out.push({ label, tokens: estTokens(chunk) });
+    }
+    return out;
+}
+
+function recordInjection(type, recalled) {
+    const s = getSettings();
+    const memory = s.enabled ? getMemory(false) : null;
+    if (!memory) { lastInjection = null; return; }
+    const view = layeredView(memory);
+    lastInjection = {
+        at: Date.now(),
+        chatId: ctx().getCurrentChatId?.() ?? null,
+        type: type || 'normal',
+        mode: s.injectMode === 'macro' ? 'macro' : 'auto',
+        main: { tokens: estTokens(macroTexts.main), sections: memorySections(macroTexts.main), core: view.timeline.length, earlier: (view.earlier || []).length },
+        anchor: { tokens: estTokens(macroTexts.anchor) },
+        recall: {
+            tokens: estTokens(recalled || ''),
+            items: lastRecallResults.map(r => ({
+                kind: r.item.kind,
+                from: r.item.from,
+                to: r.item.to,
+                when: r.item.when || '',
+                text: String(r.item.display || '').replace(/\s+/g, ' ').slice(0, 220),
+                score: Math.round((r.score || 0) * 100),
+                why: r.why || '',
+            })),
+        },
+    };
 }
 
 
@@ -337,7 +444,7 @@ async function expandQueries(memory, recentChat) {
 
 async function refreshRecall(recentChat, { noInput = false } = {}) {
     const s = getSettings();
-    const { setExtensionPrompt } = ctx();
+    lastRecallResults = [];
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
@@ -371,6 +478,7 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
         }
         const { results, dense, queries } = outcome;
         noteRecallTurn(results);
+        lastRecallResults = results;
         text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
@@ -379,7 +487,7 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
             : '관련된 과거를 찾지 못했어요'}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     text = scrubBanned(text);
-    setExtensionPrompt(PROMPT_KEY_RECALL, text, POSITIONS.in_chat, s.recallDepth, false, ROLES.system);
+    placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
     return text;
 }
 
@@ -407,11 +515,11 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         try { refreshInjection(); } finally { statusCutoff = null; }
         const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type) });
         maskBannedInPrompt(chat, type);
-        const s = getSettings();
-        const memory = s.enabled ? getMemory(false) : null;
-        if (memory) {
-            const tokens = estTokens(buildMemoryText(memory)) + estTokens(recalled || '');
-            if (tokens) logActivity('inject', `답변에 기억 약 ${tokens.toLocaleString()}토큰을 넣음`);
+        recordInjection(type, recalled);
+        if (lastInjection) {
+            const { main, anchor, recall } = lastInjection;
+            const tokens = main.tokens + anchor.tokens + recall.tokens;
+            if (tokens) logActivity('inject', `답변에 기억 약 ${tokens.toLocaleString()}토큰을 넣음 (핵심 ${main.tokens.toLocaleString()} · 현재 상태 ${anchor.tokens.toLocaleString()} · 관련 옛 기억 ${recall.items.length}개 ${recall.tokens.toLocaleString()})${lastInjection.mode === 'macro' ? ' · 매크로 자리에' : ''}`);
         }
     } catch (err) {
         console.error(LOG_PREFIX, 'interceptor failed', err);

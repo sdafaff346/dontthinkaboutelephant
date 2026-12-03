@@ -50,7 +50,7 @@ function selectOptions(map, selected, useLabelKey = true) {
 const UNITS = {
     keepRecent: '개', batchMessages: '개', batchTokens: '토큰', maxOutputTokens: '토큰', retries: '회',
     remindAt: '개', autoBackupEvery: '번', backupKeep: '개', expansionTimeoutMs: 'ms', memoryBudget: '토큰', protectRecent: '개', maxEpisodes: '개', chapterSize: '개',
-    maxChapters: '개', sagaMaxWords: '단어', staleAfter: '메시지', archiveMax: '개', maxUndo: '회',
+    maxChapters: '개', sagaMaxWords: '단어', coreRecentNodes: '개', relevantNodes: '개', relevantNodeBudget: '토큰', staleAfter: '메시지', archiveMax: '개', maxUndo: '회',
     voiceQuotes: '줄', voiceKeep: '줄', recallTopK: '개', recallTokenBudget: '토큰', recallScan: '개', vectorThreshold: '%', rawChunkMessages: '개',
     rawChunkChars: '자', eventMax: '개', queryTimeoutMs: 'ms', recallMaxWaitMs: 'ms', canonCount: '개', canonEvery: '개', loreTokenBudget: '토큰',
 };
@@ -194,6 +194,20 @@ function ledgerGroups(memory) {
 // Small titled groups inside a settings tab, so related switches sit together.
 function group(title, hint = '') {
     return `<div class="lm-setgroup"><span class="lm-setgroup-title">${title}</span>${hint ? `<span class="lm-setgroup-hint">${hint}</span>` : ''}</div>`;
+}
+
+// The macro names, each a button that copies it, for users who place the memory in their preset.
+function macroBoxHtml() {
+    const rows = [
+        ['{{elephantMemory}}', '핵심 기억', '캐릭터 설정 근처'],
+        ['{{elephantNow}}', '현재 상태', '최근 대화 바로 앞'],
+        ['{{elephantRecall}}', '관련 옛 기억', '최근 대화 바로 앞'],
+        ['{{elephant}}', '셋 다 한 자리에', ''],
+    ];
+    return `<div class="lm-field lm-field-stack lm-macro-box">
+  <div class="lm-field-text"><span class="lm-field-label">매크로</span><span class="lm-hint">누르면 복사돼요. 프리셋의 원하는 자리에 붙여 넣고, 위 넣는 방식을 매크로로 바꿔요. 모델은 프롬프트 가운데에 묻힌 내용을 잘 놓치니까 현재 상태와 관련 옛 기억은 최근 대화 가까이에 두는 게 좋아요.</span></div>
+  <div class="lm-macro-list">${rows.map(([m, label, where]) => `<button type="button" class="lm-macro" data-macro="${m}" title="복사"><code>${m}</code><span class="lm-macro-label">${label}</span>${where ? `<span class="lm-hint">${where}</span>` : ''}</button>`).join('')}</div>
+</div>`;
 }
 
 function advanced(content, label = '고급 설정') {
@@ -459,6 +473,11 @@ function settingsHtml() {
         <section class="lm-pane" data-lm-pane="inject" role="tabpanel" data-lm-pane-title="넣는 위치">
           ${selectRow('injectPreset', '주입 프리셋', selectOptions(Object.fromEntries(Object.entries(INJECT_PRESETS).map(([k, v]) => [k, v.label])), s.injectPreset), s.injectPreset, '')}
           <div class="lm-preset-row"><span class="lm-hint" id="lm_preset_desc">${esc(INJECT_PRESETS[s.injectPreset]?.desc || '')}</span><button type="button" class="lm-chipbtn" id="lm_apply_preset">${icon('check')}<span>적용</span></button></div>
+          ${selectRow('injectMode', '넣는 방식', selectOptions({ auto: '자동 (아래 위치에 넣기)', macro: '매크로 (프리셋에 직접 넣기)' }, s.injectMode), s.injectMode, '매크로를 고르면 자동으로 넣지 않고, 프리셋에 적어 둔 매크로 자리에만 넣어요')}
+          ${macroBoxHtml()}
+          ${checkRow('layeredMemory', '기억 나눠 넣기', '최근 요약은 늘 넣고, 오래된 요약은 제목만 두었다가 지금 장면과 관련 있을 때 꺼내 넣어요. 끄면 예전처럼 모든 요약을 늘 넣어요')}
+          ${numberRow('coreRecentNodes', '늘 넣는 최근 요약', 1, 200, '이보다 오래된 요약은 관련 있을 때만 넣어요. ★ 표시하거나 고정한 요약은 늘 넣어요')}
+          ${numberRow('relevantNodes', '한 번에 꺼내는 옛 요약', 0, 10, '답변마다 관련 있는 옛 요약을 최대 몇 개까지 넣을지. 0이면 사건·원본 대사만 꺼내요')}
           ${checkRow('anchorEnabled', '현재 상태 리마인더', '최근 대화 근처에 짧게 넣어 긴 채팅에서도 흐름과 말투를 놓치지 않게 해요')}
           ${checkRow('stableBlock', '기억 블록 고정 (캐시 아끼기)', '답변마다 바뀌는 장면·자동 메모는 리마인더로 보내고, 큰 기억 블록은 요약이 바뀔 때만 바꿔요. 프롬프트 캐싱이 잘 맞아서 빠르고 싸져요. 리마인더가 꺼져 있으면 쓰지 않아요')}
           ${numberRow('voiceQuotes', '대사 샘플 (장면 속 인물당)', 0, 10, '캐릭터의 실제 대사를 몇 줄 보여줄지. 0이면 넣지 않아요')}
@@ -467,7 +486,8 @@ function settingsHtml() {
             ${numberRow('injectDepth', '채팅 안 깊이', 0, 10000, '위치가 채팅 안일 때만 써요')}
             ${selectRow('injectRole', '역할', selectOptions({ system: 'system', user: 'user', assistant: 'assistant' }, s.injectRole), s.injectRole)}
             ${numberRow('anchorDepth', '리마인더 깊이', 0, 10000)}
-            ${numberRow('recallDepth', '회상 넣을 깊이', 0, 10000, '0이면 마지막 메시지 바로 뒤')}`)}
+            ${numberRow('recallDepth', '회상 넣을 깊이', 0, 10000, '0이면 마지막 메시지 바로 뒤')}
+            ${numberRow('relevantNodeBudget', '옛 요약 크기 한도', 200, 20000, '꺼내 넣는 옛 요약을 모두 합친 크기. 회상 크기와 따로 세요')}`)}
           ${resetFoot()}
         </section>
         <section class="lm-pane" data-lm-pane="prompt" role="tabpanel" data-lm-pane-title="프롬프트">
@@ -1039,6 +1059,20 @@ function bindSettings(root) {
     root.querySelector('#lm_btn_ask').addEventListener('click', () => openAsk());
     root.querySelector('#lm_btn_log').addEventListener('click', () => openActivityLog());
     root.querySelector('#lm_btn_peek').addEventListener('click', () => openPeek());
+    root.querySelectorAll('.lm-macro').forEach(btn => btn.addEventListener('click', async () => {
+        const text = btn.dataset.macro;
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch {
+            const area = document.createElement('textarea');
+            area.value = text;
+            document.body.appendChild(area);
+            area.select();
+            try { document.execCommand('copy'); } catch { /* shown below anyway */ }
+            area.remove();
+        }
+        toastr.info(`${text} 를 복사했어요. 프리셋에 붙여 넣어 주세요.`, APP_NAME);
+    }));
     root.querySelector('#lm_live').addEventListener('change', (event) => {
         const box = event.target.closest('[data-lm-live-toggle]');
         if (!box) return;

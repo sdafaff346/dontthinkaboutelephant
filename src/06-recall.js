@@ -56,6 +56,7 @@ function eventEmbedText(e) {
     if (e.place) bits.push(`Place: ${e.place}`);
     if (e.items?.length) bits.push(`Items: ${e.items.join(', ')}`);
     if (e.keywords?.length) bits.push(`Keywords: ${e.keywords.join(', ')}`);
+    if (e.tags?.length) bits.push(`Tags: ${e.tags.join(', ')}`);
     return bits.join(' | ');
 }
 
@@ -64,7 +65,15 @@ function buildCorpus(memory) {
     const items = [];
     for (const e of memory.events || []) {
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])] });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])], tags: e.tags || [], characters: e.characters || [] });
+    }
+    // Summaries in the timeline. With layered memory the older ones are not in the always-on
+    // block, so recall brings them back when the scene is about them; the ones in the block are
+    // left out at search time (hybridRecall), so the index does not change as the window moves.
+    for (const n of memory.timeline || []) {
+        if (!n?.text) continue;
+        const text = `${n.title}: ${n.text}${n.keywords?.length ? ` | Keywords: ${n.keywords.join(', ')}` : ''}`;
+        items.push({ hash: hashString(`nd|${n.id}|${text}`), kind: 'node', nodeId: n.id, tier: n.tier, title: n.title, text, display: `${n.title}: ${n.text}`, importance: n.importance || 3, from: n.from, to: n.to, when: n.when || '', keywords: n.keywords || [] });
     }
     for (const a of memory.archive || []) {
         if (a.rewound) continue;
@@ -933,22 +942,42 @@ function docRoots(item) {
     return roots;
 }
 
-function turnTopicGate(memory, focus, recentChat, corpus) {
-    const tokens = turnTopicTokens(memory, focus, recentChat);
+function turnTopicGate(memory, focus, recentChat, corpus, { extra = '' } = {}) {
+    const tokens = turnTopicTokens(memory, `${focus}\n${extra}`, recentChat);
+    const df = (t) => { let n = 0; for (const x of corpus) if (docRoots(x).has(t)) n++; return n; };
     // Words found in most notes (a name the cast list misses, the narrator's habits) are no topic.
     if (corpus.length >= 8) {
-        for (const t of [...tokens]) {
-            let df = 0;
-            for (const x of corpus) if (docRoots(x).has(t)) df++;
-            if (df > corpus.length * 0.5) tokens.delete(t);
-        }
+        for (const t of [...tokens]) if (df(t) > corpus.length * 0.5) tokens.delete(t);
+        // A name that is in only a few notes says what the scene is about (a side character, a
+        // rival who comes back), unlike the user's and the main character's names, which are in
+        // nearly all of them. Such a rare name counts as a topic word.
+        for (const t of rareNameTokens(memory, focus, recentChat)) if (df(t) <= Math.max(1, corpus.length * RARE_NAME_SHARE)) tokens.add(t);
     }
     return (item) => {
         if (!tokens.size) return false;
         const roots = docRoots(item);
-        for (const t of tokens) if (roots.has(t)) return true;
+        for (const t of tokens) if (roots.has(t)) return t;
         return false;
     };
+}
+
+// A name in at most this share of the notes counts as a topic word for the per-turn gate.
+const RARE_NAME_SHARE = 0.15;
+
+function rareNameTokens(memory, focus, recentChat) {
+    const names = personNameKeys(memory, recentChat);
+    const c = ctx();
+    const main = new Set([c.name1, c.name2].filter(Boolean).flatMap(n => nameParts(n)).map(n => normName(n)));
+    const out = new Set();
+    for (const w of wordsOf(focus)) {
+        const base = hasHangul(w) ? (koStem(w) || w) : w;
+        const key = normName(base);
+        const isName = names.has(key) || names.has(normName(w));
+        if (!isName || main.has(key) || main.has(normName(w))) continue;
+        for (const t of rootTokens(base)) out.add(t);
+        if ([...base].length >= 2) out.add(base.toLowerCase());
+    }
+    return out;
 }
 
 // How many of the newest chat messages count as "still in the prompt" when they are not hidden.
@@ -1077,7 +1106,11 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         && (x.kind === 'raw' ? x.from > memory.cursor || x.from >= recentFrom : forTurn && x.from >= recentFrom)
         && rangeIndices(x.from, x.to ?? x.from).every(i => chatNow[i] && !chatNow[i].is_system);
     const muted = forTurn ? recallMuteWords(memory) : [];
-    const searchable = corpus.filter(x => !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    // Timeline summaries: only the ones not already in the always-on block, and only when the
+    // memory is layered (otherwise every summary is in the block).
+    const core = coreNodeIds(memory);
+    const nodeOut = (x) => x.kind === 'node' && (!core || core.has(x.nodeId));
+    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
     const byHash = new Map(searchable.map(x => [x.hash, x]));
     const lists = [];
     let dense = false;
@@ -1095,7 +1128,10 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // Per-turn recall follows the latest exchange: keyword matches need a shared word that is not
     // a name. Meaning search finds paraphrases and other languages, so its top hits stay, but
     // the rest of its list must pass the same check.
-    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable) : null;
+    // Queries the model wrote from the latest messages (search expansion) say the same topic in
+    // other words, so their words count for the check too: "처음 만난 날" can then reach a note
+    // about "카페에서 우연히 마주친 일" through the expansion's "카페".
+    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable, { extra: queries.slice(1).join('\n') }) : null;
     queries.forEach((q, i) => {
         const items = denseLists[i];
         if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);
@@ -1123,18 +1159,43 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         const relevance = rrf / maxRrf;
         const importance = ((item.importance || 3) - 1) / 4;
         const recency = Math.min(1, Math.max(0, (item.to ?? 0) / cursor));
-        return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance };
+        return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance, why: onTopic ? onTopic(item) || '' : '' };
     }).sort((a, b) => b.score - a.score);
 
     const picked = [];
     let tokens = 0;
+    let count = 0;
     const usedRaw = [];
+    // Older summaries have their own small quota and budget, so a long chapter does not push the
+    // events and lines out (and the other way round).
+    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) : 0;
+    const nodeBudget = Math.max(200, Number(s.relevantNodeBudget) || 1200);
+    let nodes = 0;
+    let nodeTokens = 0;
     for (const r of ranked) {
-        if (picked.length >= maxItems) break;
+        if (r.item.kind === 'node') {
+            if (nodes >= nodeMax) continue;
+            let cost = estTokens(r.item.display);
+            if (nodeTokens + cost > nodeBudget) {
+                if (nodes) continue;
+                // One summary longer than the whole budget is cut at a sentence end.
+                const keep = Math.max(200, Math.floor(r.item.display.length * nodeBudget / cost));
+                const cut = r.item.display.slice(0, keep);
+                const end = cut.search(/[.!?。…][^.!?。…]*$/);
+                r.item = { ...r.item, display: `${cut.slice(0, end > keep * 0.5 ? end + 1 : keep)}…` };
+                cost = estTokens(r.item.display);
+            }
+            picked.push(r);
+            nodes++;
+            nodeTokens += cost;
+            continue;
+        }
+        if (count >= maxItems) continue;
         if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) continue;
         const cost = estTokens(r.item.display);
-        if (picked.length && tokens + cost > maxTokens) continue;
+        if (count && tokens + cost > maxTokens) continue;
         picked.push(r);
+        count++;
         tokens += cost;
         if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
     }
@@ -1144,7 +1205,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
 
 function recallText(results, { noInput = false } = {}) {
     if (!results.length) return '';
-    const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue' };
+    const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue', node: 'earlier summary' };
     const last = (ctx().chat?.length || 1) - 1;
     const ago = (to) => {
         if (!(to >= 0)) return '';

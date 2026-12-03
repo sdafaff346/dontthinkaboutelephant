@@ -254,8 +254,11 @@ async function stepCondense(memory, { allowImportant = false, allowAll = false, 
         || (allowImportant && n.importance === 4 && !(n.condensed || 0))
         || (allowAll && !(n.condensed || 0))
         || (allowRecent && (n.condensed || 0) < 2);
+    // Older summaries outside the always-on core are not in the block, so shortening them would
+    // only wear them down without making the block smaller: they stay as written.
+    const core = coreNodeIds(memory);
     const candidates = memory.timeline
-        .filter(n => !n.pinned && !n.starred && !protectedIds.has(n.id) && fits(n) && estTokens(n.text) > 60)
+        .filter(n => !n.pinned && !n.starred && !protectedIds.has(n.id) && (!core || core.has(n.id)) && fits(n) && estTokens(n.text) > 60)
         .sort((a, b) => (a.importance - b.importance) || (a.from - b.from))
         .slice(0, 8);
     if (!candidates.length) return false;
@@ -351,6 +354,7 @@ summary:
 
 async function stepSaga(memory, force) {
     const s = getSettings();
+    syncSagaParts(memory);
     const chapters = memory.timeline.filter(n => n.tier === 'chapter');
     if (!force && chapters.length <= s.maxChapters) return false;
     const run = [];
@@ -367,42 +371,55 @@ async function stepSaga(memory, force) {
         else break;
     }
     if (!run.length) return false;
-    const task = `${getPrompt('saga', { sagaWords: s.sagaMaxWords })}
+    // The chapters are not rewritten into one growing text any more: they get one short part of
+    // their own, added after the earlier parts, which stay exactly as they were. The chapters
+    // themselves are frozen in the archive, where recall finds them in full.
+    const words = sagaPartWords();
+    const earlier = sagaPartsText(memory, { labels: true });
+    const task = `${getPrompt('saga', { sagaWords: words })}
+
+Write ONLY the new part, about the chapters in <new_chapters>. The earlier parts in <story_so_far> stay exactly as they are: do not repeat, retell or rewrite them; read them only to keep names and threads consistent, and name an earlier event briefly when a chapter pays it off. Stay under ${words} words.
 
 Reply with exactly this block and nothing else:
 <saga>
-<the updated story so far>
+<the new part>
 </saga>`;
     const user = [
-        `<story_so_far>\n${memory.saga.text.trim() || '(empty)'}\n</story_so_far>`,
-        ...run.map(n => `<chapter messages="#${n.from}-#${n.to}" title="${esc(n.title)}">\n${n.text}\n</chapter>`),
+        `<story_so_far>\n${earlier || '(empty)'}\n</story_so_far>`,
+        `<new_chapters>\n${run.map(n => `<chapter messages="#${n.from}-#${n.to}" title="${esc(n.title)}">\n${n.text}\n</chapter>`).join('\n\n')}\n</new_chapters>`,
     ].join('\n\n');
-    const oldSaga = memory.saga.text.trim();
-    let saga = extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }), 'saga');
-    if (!saga) throw new Error('전체 줄거리 갱신 응답을 해석하지 못했습니다.');
-    // Small models sometimes return only the new chapters and drop the old story. The result
-    // folds in more than the old text, so far shorter than it means content was lost: ask once
-    // more, then keep everything as it was rather than lose the start of the story.
-    const tooShort = (text) => oldSaga.length > 400 && text.length < oldSaga.length * 0.45;
-    if (tooShort(saga)) {
-        const strict = `${task}
-
-IMPORTANT: your result must keep everything in <story_so_far> (compressed if needed) and then add the chapters. Do not drop the earlier story.`;
-        const again = extractTag(await callModel(compactSystemPrompt(strict), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }).catch(() => ''), 'saga');
-        if (again && !tooShort(again)) saga = again;
-        else throw new Error('새 줄거리가 이전 줄거리를 많이 빠뜨려서 바꾸지 않았어요.');
-    }
+    const part = (extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }), 'saga') || '').trim();
+    if (!part) throw new Error('지금까지의 이야기에 덧붙일 단락을 해석하지 못했습니다.');
     const runIds = run.map(n => n.id);
     for (const n of run) archiveNode(memory, n, 'timeline', SAGA_OWNER);
     retagOwners(runIds, SAGA_OWNER);
     for (const e of memory.events) if (runIds.includes(e.episodeId)) e.episodeId = SAGA_OWNER;
     for (const x of memory.shifts || []) if (runIds.includes(x.episodeId)) x.episodeId = SAGA_OWNER;
     for (const a of memory.archive) if (runIds.includes(a.ownerId)) a.ownerId = SAGA_OWNER;
-    // The version being replaced stays findable by recall, like the chapters folded into it.
-    if (oldSaga) archiveNode(memory, { id: newId(), title: 'Story so far, earlier version', text: oldSaga, keywords: [], importance: 4, from: -1, to: memory.saga.coversTo ?? -1 }, 'timeline', SAGA_OWNER);
-    memory.saga = { text: saga, coversTo: run[run.length - 1].to };
+    const from = run.reduce((m, n) => (n.from >= 0 && (m < 0 || n.from < m) ? n.from : m), -1);
+    const to = run[run.length - 1].to;
+    setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: [run[0].when, run[run.length - 1].when].filter(Boolean).join(' ~ ') }], to);
     memory.timeline = memory.timeline.filter(n => !runIds.includes(n.id));
     return true;
+}
+
+// How long one new part of the story so far may be: the whole overview is kept under
+// sagaMaxWords by merging the oldest parts, so each part is a slice of it.
+function sagaPartWords() {
+    const s = getSettings();
+    return Math.max(120, Math.min(400, Math.round((Number(s.sagaMaxWords) || 1500) / 6)));
+}
+
+function sagaPartRange(p) {
+    if (!(p.to >= 0)) return 'earlier story';
+    return p.from >= 0 ? `#${p.from}-#${p.to}` : `up to #${p.to}`;
+}
+
+// The parts in order, each with the messages it covers when labels are wanted (for the prompt).
+function sagaPartsText(memory, { labels = false } = {}) {
+    const parts = memory.saga?.parts || [];
+    if (!labels || parts.length < 2) return String(memory.saga?.text || '').trim();
+    return parts.map(p => `(${sagaPartRange(p)}${p.when ? `; in-story ${p.when}` : ''}) ${String(p.text).trim()}`).join('\n\n');
 }
 
 // How the injected memory splits up, so the status panel can show what is large.
@@ -410,7 +427,7 @@ function memoryBreakdown(memory) {
     const s = getSettings();
     return {
         saga: estTokens(memory.saga.text || ''),
-        timeline: estTokens(timelineText(memory)),
+        timeline: estTokens(timelineText(layeredView(memory))) + estTokens(earlierIndexText(layeredView(memory))),
         ledger: estTokens(ledgerText(memory.ledger)),
         cast: s.voiceEnabled ? estTokens(castText(memory)) : 0,
         hooks: s.hooksEnabled ? estTokens(hooksMemoryText(memory)) : 0,
@@ -529,12 +546,69 @@ function splitParagraphs(text, maxTokens) {
 }
 
 async function condenseSaga(memory, target = sagaTarget()) {
+    syncSagaParts(memory);
     let changed = false;
+    // First the layered way: the oldest parts become one shorter part. Each piece of the story is
+    // only summarized again when the overview really is too long, not every time a chapter folds.
+    for (let pass = 0; pass < 4; pass++) {
+        if (!(await mergeOldestSagaParts(memory, target))) break;
+        changed = true;
+    }
+    if (changed || (memory.saga.parts || []).length > 1) return changed;
+    // A single old-style text (from before v2.1.0) can only be shortened as a whole.
     for (let pass = 0; pass < 3; pass++) {
         if (!(await condenseSagaOnce(memory, pass, target))) break;
         changed = true;
     }
+    if (changed) setSagaParts(memory, [{ ...(memory.saga.parts?.[0] || { id: newId(), from: -1 }), text: memory.saga.text, to: memory.saga.coversTo }], memory.saga.coversTo);
     return changed;
+}
+
+// Folds the oldest parts (at least two, never one the user edited) into one part about half as
+// long. The parts it replaces go to the archive, so recall still finds their wording.
+async function mergeOldestSagaParts(memory, target) {
+    const parts = memory.saga.parts || [];
+    const total = estTokens(memory.saga.text || '');
+    if (parts.length < 2 || total <= target * 1.15) return false;
+    if (memory.sagaMergeFailed?.n >= 2 && memory.sagaMergeFailed.len === memory.saga.text.length) return false;
+    const run = [];
+    for (const p of parts) {
+        if (p.edited) { if (run.length >= 2) break; run.length = 0; continue; }
+        run.push(p);
+        // Take the oldest third of the overview (at least two parts), so later parts stay as written.
+        if (run.length >= 2 && run.reduce((n, x) => n + estTokens(x.text), 0) >= total / 3) break;
+    }
+    if (run.length < 2) return false;
+    const size = run.reduce((n, x) => n + estTokens(x.text), 0);
+    const goal = Math.max(150, Math.round(size * Math.max(0.35, Math.min(0.6, 1 - (total - target) / size))));
+    const words = Math.max(80, Math.round(goal / 1.6));
+    setProgress('지금까지의 이야기 앞부분 묶는 중');
+    const task = `Task: these are the oldest consecutive parts of "the story so far", in order. Merge them into one part of about ${words} words (Korean/Japanese/Chinese text: at most ${goal} characters). Keep who the characters are to each other, major turning points, lasting promises and secrets (and who knows them), deaths and injuries with lasting effect, and anything still unresolved. Drop scene detail and repetition. Do not flatten or reinterpret personalities. ${rewriteLanguageRule('the text')}
+
+Reply with exactly this block and nothing else:
+<part>
+<the merged part>
+</part>`;
+    const user = run.map(p => `<part messages="${sagaPartRange(p)}">\n${p.text}\n</part>`).join('\n\n');
+    let merged = '';
+    try {
+        merged = (extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'part' }), 'part') || '').trim();
+    } catch (err) {
+        if (isAuthError?.(err) || String(err?.message) === 'aborted') throw err;
+        console.warn(LOG_PREFIX, 'saga merge failed', err);
+    }
+    if (!merged || estTokens(merged) >= size * 0.9) {
+        memory.sagaMergeFailed = { len: memory.saga.text.length, n: (memory.sagaMergeFailed?.n || 0) + 1 };
+        return false;
+    }
+    for (const p of run) archiveNode(memory, { id: p.id, title: `Story so far, part (${sagaPartRange(p)})`, text: p.text, keywords: [], importance: 4, from: p.from, to: p.to }, 'timeline', SAGA_OWNER);
+    const first = parts.indexOf(run[0]);
+    const froms = run.map(p => p.from).filter(f => f >= 0);
+    const next = [...parts];
+    next.splice(first, run.length, { id: newId(), from: froms.length === run.length ? Math.min(...froms) : -1, to: run[run.length - 1].to, text: merged, merged: run.length + run.reduce((n, p) => n + (p.merged ? p.merged - 1 : 0), 0) });
+    setSagaParts(memory, next);
+    delete memory.sagaMergeFailed;
+    return true;
 }
 
 async function condenseSagaOnce(memory, pass, target) {
@@ -653,7 +727,7 @@ async function compactInternalImpl(chatId, { force }) {
         }
         const lim = overBudget ? sectionLimits(memory) : null;
         const sagaGoal = lim ? Math.min(sagaTarget(), lim.saga) : sagaTarget();
-        if (overBudget || forceThisRound || estTokens(memory.saga.text) > sagaTarget() * 2) await tryStep('saga:shrink', () => condenseSaga(memory, sagaGoal));
+        if (overBudget || forceThisRound || estTokens(memory.saga.text) > sagaTarget() * ((memory.saga.parts || []).length > 1 ? 1.15 : 2)) await tryStep('saga:shrink', () => condenseSaga(memory, sagaGoal));
         if (overBudget) {
             const ledgerLimit = Math.min(Math.floor(s.memoryBudget * 0.4), lim.ledger);
             const castLimit = Math.min(Math.floor(s.memoryBudget * 0.2), lim.cast);

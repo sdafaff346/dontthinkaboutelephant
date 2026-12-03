@@ -839,6 +839,7 @@
 .lm-chip-chapter { background: color-mix(in srgb, var(--lm-elephant) 22%, transparent); color: color-mix(in srgb, var(--lm-elephant-deep) 85%, var(--lm-text)); }
 .lm-chip-event { background: var(--lm-accent-soft); color: var(--lm-accent-ink); }
 .lm-chip-archive { background: var(--lm-sunken); color: var(--lm-muted); }
+.lm-chip-node { background: color-mix(in srgb, #7FA7C9 20%, transparent); color: color-mix(in srgb, #3F6F99 80%, var(--lm-text)); }
 .lm-chip-raw { background: color-mix(in srgb, #C9798A 18%, transparent); color: color-mix(in srgb, #B0566B 80%, var(--lm-text)); }
 .lm-chip-wiki-character { background: color-mix(in srgb, #6C8FD6 16%, transparent); color: color-mix(in srgb, #4A6CB5 85%, var(--lm-text)); }
 .lm-chip-wiki-place { background: color-mix(in srgb, var(--lm-sage) 20%, transparent); color: color-mix(in srgb, var(--lm-sage) 70%, var(--lm-text)); }
@@ -2961,3 +2962,36 @@
 .lm-root .lm-relko-more { font-size: 13px; }
 .lm-root .lm-rel-orig { margin-left: 5px; font-size: 12px; font-weight: 400; color: var(--lm-muted); }
 .lm-root .lm-relko-more[hidden] { display: none; }
+
+/* ---------------------------------------------------------------- v2.1.0 layered memory */
+.lm-last-inj .lm-inj-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 14px 0; }
+.lm-last-inj .lm-inj-name { font-weight: 600; font-size: 13px; color: var(--lm-text); }
+.lm-last-inj .lm-inj-row .lm-hint { flex-basis: 100%; }
+.lm-last-inj .lm-inj-sections { margin: 4px 14px 0; overflow-wrap: anywhere; }
+.lm-inj-list { list-style: none; margin: 10px 0 0; padding: 0 14px 12px; display: flex; flex-direction: column; gap: 8px; }
+.lm-inj-item { padding: 8px 10px; border-radius: 10px; background: var(--lm-sunken); min-width: 0; }
+.lm-inj-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.lm-inj-head .lm-score { margin-left: 0; }
+.lm-inj-why { font-size: 12px; color: var(--lm-muted); overflow-wrap: anywhere; }
+.lm-inj-text { margin-top: 4px; font-size: 13px; line-height: 1.5; color: var(--lm-text); overflow-wrap: anywhere; }
+.lm-last-inj > p.lm-hint { margin: 10px 14px 12px; }
+
+.lm-macro-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 6px; margin-top: 8px; }
+.lm-root .lm-macro {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0;
+    padding: 8px 10px; border: 1px solid var(--lm-line); border-radius: 10px;
+    background: var(--lm-card); color: var(--lm-text); text-align: left; cursor: pointer; font: inherit;
+}
+.lm-root .lm-macro:hover { border-color: var(--lm-accent); }
+.lm-root .lm-macro code { font-size: 12.5px; color: var(--lm-accent-ink); background: none; padding: 0; overflow-wrap: anywhere; }
+.lm-root .lm-macro .lm-macro-label { font-size: 13px; font-weight: 600; }
+.lm-root .lm-macro .lm-hint { flex-basis: 100%; }
+
+.lm-saga-parts { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.lm-saga-part { padding: 8px 10px; border-radius: 10px; background: var(--lm-sunken); min-width: 0; }
+.lm-saga-part-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.lm-saga-part textarea { width: 100%; margin-top: 6px; resize: vertical; }
+.lm-event-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.lm-root .lm-preset-row .lm-chipbtn { flex-shrink: 0; white-space: nowrap; }
+/* The setup banner's buttons wrap inside a narrow side panel too (they used to stick out on PC). */
+.lm-root .lm-setup-btns { flex: 1 1 auto; max-width: 100%; min-width: 0; justify-content: flex-end; }

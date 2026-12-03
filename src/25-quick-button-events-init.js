@@ -9,6 +9,7 @@ function quickMenuItems() {
         ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
         bgOn && ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}${bgQueue.length ? ` 외 ${bgQueue.length}` : ''}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgRunningFor() ? toastr.info(`이 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
         ['manager', 'book', '기억장', () => openManager()],
+        ['injected', 'search', '방금 넣은 기억 보기', () => openPeek()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
         ['memtest', 'target', '기억력 시험', () => openMemTest()],
@@ -145,7 +146,7 @@ function onChatChanged() {
             c.saveMetadataDebounced?.();
         }
     }
-    ctx().setExtensionPrompt(PROMPT_KEY_RECALL, '', POSITIONS.in_chat, 0);
+    placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, 0);
     const existing = getMemory(false);
     if (existing && existing.tagVersion !== 1) {
         retagFromRanges(existing);
@@ -307,6 +308,7 @@ function guarded(label, fn) {
         if (!commandsRegistered) {
             commandsRegistered = true;
             try { registerCommands(); } catch (err) { console.error(LOG_PREFIX, 'slash commands failed', err); }
+            try { registerMacros(); } catch (err) { console.error(LOG_PREFIX, 'macros failed', err); }
         }
         onChatChanged();
     });
