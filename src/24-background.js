@@ -24,6 +24,36 @@ let bgQueue = [];      // chats waiting: [{ ref, label, settings, at }]
 let bgNotice = null;   // the last finished job, for the status row
 let bgPumping = false;
 let bgResumeAsked = false;
+let bgWaitingTab = null; // another tab of this device is running the line
+
+// Two tabs share one line (it is kept on this device). Only one runs it at a time: the tab that
+// runs it writes a heartbeat; another tab waits instead of compressing the same chat twice.
+const BG_LOCK_KEY = 'lm_bg_lock';
+const BG_LOCK_FRESH_MS = 15000;
+const BG_TAB_ID = Math.random().toString(36).slice(2);
+
+function bgOtherTab() {
+    try {
+        const l = JSON.parse(globalThis.localStorage?.getItem(BG_LOCK_KEY) || 'null');
+        return l && l.tab !== BG_TAB_ID && Date.now() - Number(l.at || 0) < BG_LOCK_FRESH_MS ? l : null;
+    } catch { return null; }
+}
+
+function bgHoldLock(on) {
+    try {
+        const ls = globalThis.localStorage;
+        if (!ls) return;
+        if (on) ls.setItem(BG_LOCK_KEY, JSON.stringify({ tab: BG_TAB_ID, at: Date.now(), label: bgJob?.label || '' }));
+        else if (JSON.parse(ls.getItem(BG_LOCK_KEY) || 'null')?.tab === BG_TAB_ID) ls.removeItem(BG_LOCK_KEY);
+    } catch { /* private mode: one tab is the usual case */ }
+}
+
+// How long a job may go without any sign of progress before it is given up: longer than the
+// slowest model call with all its retries.
+function bgStallMs(settings = getSettings()) {
+    const perCall = (Number(settings.callTimeoutSec) || 180) * 1000 * ((Number(settings.retries) || 0) + 1);
+    return Math.max(10 * 60 * 1000, perCall * 1.5);
+}
 
 function bgKey(chatId) {
     return `lm_bg_${hashString(String(chatId))}`;
@@ -46,6 +76,8 @@ function memoryFingerprint(memory) {
         m.saga?.text || '',
         (m.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
         (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
+        (m.events || []).map(e => [e.id, e.text, e.importance]),
+        (m.hooks || []).map(h => [h.id, h.text, h.status, h.importance]),
     ])));
 }
 
@@ -212,6 +244,9 @@ async function bgKeep(job, { partial }) {
             result.lastFp = job.lastFp;
             await bgSave(result);
         }
+        // The last stretch was already written by the progress save a moment ago: that is done,
+        // not "open the chat to put it in".
+        if (outcome === 'behind' && job.written >= result.memory.cursor) return 'ok';
         return outcome;
     } catch (err) {
         console.warn(LOG_PREFIX, 'background result not written to the chat file', err);
@@ -309,13 +344,34 @@ async function runBackgroundJob(entry) {
         lastSaved: baseMemory.cursor ?? -1,
         written: -1,
         progress: '',
+        lastMove: Date.now(),
+        seen: '',
     };
+    let killNow = null;
+    const killed = new Promise(resolve => { killNow = resolve; });
+    job.kill = (why) => {
+        if (job.killedWhy) return;
+        job.killedWhy = why;
+        if (why) errors.push(why);
+        try { win.runStop({ quiet: true }); } catch { /* frame gone */ }
+        killNow();
+    };
+    const stallMs = bgStallMs(settings);
     await bgSaveQueue();
     logActivity('compress', `백그라운드 압축 시작 · ${entry.label} · #${job.baseCursor + 1}~#${end}`);
     job.timer = setInterval(() => {
+        bgHoldLock(true);
+        const now = Date.now();
+        // The frame went away (or the page tore it down): end the job with what is kept.
+        if (!frame.isConnected || !frame.contentWindow) { job.kill('작업 창이 닫혔어요'); return; }
+        // A stop that the model call does not answer to is finished from outside.
+        if (job.state === 'stopping' && now - (job.stopAt || now) > 45000) { job.kill(''); return; }
+        if (now - job.lastMove > stallMs) { job.kill(`${Math.round(stallMs / 60000)}분 넘게 진행이 없어서 멈췄어요`); return; }
         if (job.saving) return;
         try {
             const st = win.detachedStatus();
+            const sign = `${st.cursor}|${st.progress}`;
+            if (sign !== job.seen) { job.seen = sign; job.lastMove = now; }
             job.progress = st.progress;
             if (st.cursor > job.lastSaved) {
                 job.lastSaved = st.cursor;
@@ -328,9 +384,14 @@ async function runBackgroundJob(entry) {
     renderLive();
     updateStatus();
 
-    await win.runCompress({ all: true, skipGaps: true }).catch(err => errors.push(errorDetail(err)));
+    await Promise.race([
+        Promise.resolve().then(() => win.runCompress({ all: true, skipGaps: true })).catch(err => errors.push(errorDetail(err))),
+        killed,
+    ]);
     clearInterval(job.timer);
-    while (job.saving) await sleep(200);
+    const waitSave = Date.now();
+    while (job.saving && Date.now() - waitSave < 30000) await sleep(200);
+    job.saving = false;
     const stopped = job.state === 'stopping';
     let result = null;
     let outcome = null;
@@ -379,6 +440,15 @@ async function bgPump() {
     bgPumping = true;
     try {
         while (bgQueue.length) {
+            // Another tab is running the line: wait for it instead of doing the same chat twice.
+            for (let other = bgOtherTab(); other; other = bgOtherTab()) {
+                if (bgWaitingTab?.tab !== other.tab) { bgWaitingTab = other; renderLive(); }
+                await sleep(5000);
+                if (!bgQueue.length) break;
+            }
+            if (bgWaitingTab) { bgWaitingTab = null; renderLive(); }
+            if (!bgQueue.length) break;
+            bgHoldLock(true);
             const entry = bgQueue.shift();
             let out;
             try {
@@ -404,6 +474,7 @@ async function bgPump() {
         }
     } finally {
         bgPumping = false;
+        bgHoldLock(false);
     }
 }
 
@@ -456,6 +527,7 @@ function stopBackgroundCompress() {
     }
     if (!bgJob || bgJob.state !== 'running') { renderLive(); return; }
     bgJob.state = 'stopping';
+    bgJob.stopAt = Date.now();
     try { bgJob.win.runStop({ quiet: true }); } catch { /* frame gone */ }
     toastr.info('백그라운드 압축을 멈추는 중이에요. 끝난 구간은 남아요.', APP_NAME);
     renderLive();
@@ -464,6 +536,8 @@ function stopBackgroundCompress() {
 // After a reload: a line that was interrupted is offered again.
 async function resumeBackgroundQueue() {
     if (globalThis.__LM_DETACHED__ || bgJob || bgQueue.length) return;
+    // The line belongs to another tab that is still working on it.
+    if (bgOtherTab()) return;
     let list = null;
     try { list = await store()?.getItem(BG_QUEUE_KEY); } catch { return; }
     if (!Array.isArray(list) || !list.length) return;
@@ -534,3 +608,13 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     return true;
 }
 
+
+// Closing or reloading the tab stops the stretch in progress: the browser asks first.
+if (!globalThis.__LM_DETACHED__) {
+    globalThis.addEventListener?.('beforeunload', (e) => {
+        if (bgJob?.state === 'running' && getSettings().bgCompress) {
+            e.preventDefault();
+            e.returnValue = '';
+        }
+    });
+}

@@ -66,10 +66,10 @@ function numberRow(key, label, min, max, hint = '') {
 
 function checkRow(key, label, hint = '') {
     return `
-<label class="lm-field lm-field-toggle">
+<div class="lm-field lm-field-toggle">
   <div class="lm-field-text"><span class="lm-field-label">${label}</span>${hint ? `<span class="lm-hint">${hint}</span>` : ''}</div>
-  <span class="lm-switch"><input type="checkbox" data-lm-setting="${key}" aria-label="${esc(label)}"><span class="lm-switch-track" aria-hidden="true"></span></span>
-</label>`;
+  <label class="lm-switch" title="켜기/끄기"><input type="checkbox" data-lm-setting="${key}" aria-label="${esc(label)}"><span class="lm-switch-track" aria-hidden="true"></span></label>
+</div>`;
 }
 
 function selectRow(key, label, map, selected, hint = '', id = '') {
@@ -329,6 +329,7 @@ function settingsHtml() {
           ${textRow('statusPattern', '직접 정한 모양 (정규식)', "'직접 정한 모양으로 찾기'일 때만 써요. 괄호 ( )로 묶은 부분을 상태창 내용으로 읽어요", '예: ^\\[(.+)\\]$')}
           ${checkRow('statusInject', '마지막 상태창을 AI에게 알려주기', '요약으로 옛 답변이 숨겨져도 가장 최근 상태창을 리마인더에 넣어서 시간·날짜·장소가 끊기지 않게 해요')}
           ${checkRow('statusWhen', '작중 시간은 상태창 기준으로', '요약할 때 그 구간 상태창의 첫 시간과 끝 시간을 에피소드의 작중 시간으로 써요. 연표가 정확해져요')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status_detect">${icon('search')}<span>상태창 자동 인식</span></button><span class="lm-hint" id="lm_status_pin_note">이 채팅의 답변을 보고 상태창 모양을 찾아서, 고르면 그 모양으로 고정해요</span></div>
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
           ${group('함께 챙길 것', '캐해·검수·복선')}
           ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
@@ -548,7 +549,7 @@ function settingsHtml() {
 // choices. The rest is one click away and the search box finds everything.
 const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
     'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress']);
-const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall']);
+const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall', 'lm_btn_status_detect']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
 function applySimpleView(root) {
@@ -1115,6 +1116,7 @@ function bindSettings(root) {
     });
     root.querySelector('#lm_btn_qrsort')?.addEventListener('click', () => openQrSorter());
     root.querySelector('#lm_btn_status')?.addEventListener('click', () => openStatusHistory());
+    root.querySelector('#lm_btn_status_detect')?.addEventListener('click', () => openStatusDetect());
     root.querySelector('#lm_btn_repeat')?.addEventListener('click', () => openRepeatFinder());
     renderPromptEditors(root);
     let pickedStyle = s.promptStyle || 'default';

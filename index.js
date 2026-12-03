@@ -1304,10 +1304,220 @@ function statusRegex() {
     }
 }
 
-// All status bars in a message text, in order.
-function findStatusBars(text) {
+// ---- 이 채팅에 고정한 상태창 모양 (v2.2.0)
+// "상태창 자동 인식" looks at this chat's replies, finds the shapes that come back in many of them
+// (a custom tag, a <details> box, a code block, a bracketed line, labelled lines, lines between
+// rules) and offers each as a pattern. The one the user picks is kept in this chat's metadata
+// and wins over the global setting. It is matched against the reply as written (before HTML is
+// stripped), because many status windows are tags that a regex script turns into a box.
+const STATUS_PIN_KEY = 'lm_status_pin';
+
+function statusPin() {
+    const p = ctx().chatMetadata?.[STATUS_PIN_KEY];
+    return p && typeof p.pattern === 'string' && p.pattern.trim() ? p : null;
+}
+
+function statusPinRegex() {
+    const p = statusPin();
+    if (!p) return null;
+    try { return new RegExp(p.pattern, 'gim'); } catch { return null; }
+}
+
+function rawForStatus(text) {
+    let t = String(text ?? '');
+    if (t.includes(';base64,')) t = t.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/gi, '');
+    return removeBlocks(removeBlocks(t, 'think'), 'thinking');
+}
+
+function statusBodyText(body) {
+    let t = String(body ?? '');
+    if (/<[a-z!/]/i.test(t)) t = htmlToLines(removeBlocks(removeBlocks(t.replace(/<!--[\s\S]*?-->/g, ''), 'style'), 'script'));
+    return t.replace(/^```[^\n]*\n?|```\s*$/g, '').replace(/\n{2,}/g, '\n').trim();
+}
+
+function barsFromRegex(text, re, { html = false } = {}) {
+    const out = [];
+    for (const m of String(text).matchAll(re)) {
+        if (!m[0].trim()) continue;
+        const body = html ? statusBodyText(m[1] ?? m[0]) : (m[1] ?? m[0]).trim();
+        if (!body) continue;
+        const lines = body.split('\n').map(l => l.trim()).filter(Boolean);
+        const labelled = lines.length > 1 ? statusFromLabels(lines, 0) : null;
+        const fields = labelled ? labelled.bar : statusFields(lines.length > 1 ? lines.flatMap(splitStatusLine) : splitStatusLine(body.replace(/^[[【〔「『〈(（]\s*|\s*[\]】〕」』〉)）]$/g, '')));
+        out.push({ ...fields, raw: html ? body : m[0].trim() });
+        if (out.length >= 6) break;
+        if (!re.global) break;
+    }
+    return out;
+}
+
+const STATUS_PLAIN_TAGS = new Set('p br span div b i em strong u s small big font center hr a img ul ol li table thead tbody tr td th blockquote q code pre h1 h2 h3 h4 h5 h6 sup sub ruby rt rp mark del ins abbr cite kbd style script think thinking details summary section article header footer nav main figure figcaption audio video source iframe svg path g circle rect line polyline polygon text label input button select option textarea'.split(' '));
+const reEsc = (t) => String(t).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const STATUS_BRACKETS = { '[': ']', '【': '】', '〔': '〕', '「': '」', '『': '』', '〈': '〉', '(': ')', '（': '）', '<': '>' };
+
+// Shapes that come back in this chat's replies, most common first.
+function detectStatusFormats({ limit = 60 } = {}) {
+    const { chat } = ctx();
+    const msgs = [];
+    for (let i = chat.length - 1; i >= 0 && msgs.length < limit; i--) {
+        const m = chat[i];
+        if (!m || m.is_user || isQrMessage(m) || !m.mes) continue;
+        msgs.push({ i, text: rawForStatus(m.mes) });
+    }
+    const cands = new Map();
+    const add = (key, kind, label, pattern, i, body) => {
+        let c = cands.get(key);
+        if (!c) cands.set(key, c = { key, kind, label, pattern, hits: new Set(), sample: '', sampleAt: -1 });
+        c.hits.add(i);
+        if (i > c.sampleAt) { c.sampleAt = i; c.sample = body; }
+    };
+    for (const { i, text } of msgs) {
+        // <status>…</status>, <상태창>…</상태창>
+        for (const m of text.matchAll(/<([A-Za-z][\w:-]{0,40}|[가-힣][가-힣\w-]{0,20})(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/g)) {
+            const tag = m[1];
+            if (STATUS_PLAIN_TAGS.has(tag.toLowerCase()) || !m[2].trim() || m[2].length > 6000) continue;
+            add(`tag:${tag}`, 'tag', `<${tag}> 태그`, `<${reEsc(tag)}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${reEsc(tag)}\\s*>`, i, m[2]);
+        }
+        // <details><summary>상태창</summary>…</details>
+        for (const m of text.matchAll(/<details[^>]*>\s*<summary[^>]*>([\s\S]{1,80}?)<\/summary>([\s\S]*?)<\/details>/gi)) {
+            const title = statusBodyText(m[1]).replace(/\s+/g, ' ').trim();
+            if (!title || !m[2].trim()) continue;
+            add(`details:${title}`, 'details', `"${title}" 접는 상자`, `<details[^>]*>\\s*<summary[^>]*>[\\s\\S]{0,40}?${reEsc(m[1].trim())}[\\s\\S]{0,40}?<\\/summary>([\\s\\S]*?)<\\/details>`, i, m[2]);
+        }
+        // ```status … ```
+        for (const m of text.matchAll(/```([\w가-힣-]*)[^\n]*\n([\s\S]*?)```/g)) {
+            if (!m[2].trim() || m[2].length > 4000) continue;
+            const lang = m[1];
+            add(`fence:${lang}`, 'fence', lang ? `\`\`\`${lang} 코드 상자` : '코드 상자 (```)', lang ? `\`\`\`${reEsc(lang)}[^\\n]*\\n([\\s\\S]*?)\`\`\`` : '```[^\\n]*\\n([\\s\\S]*?)```', i, m[2]);
+        }
+        // Lines between two rules: ─── … ───
+        for (const m of text.matchAll(/^[ \t]*([─━═=~*\-])\1{2,}[ \t]*\n([\s\S]{4,1500}?)\n[ \t]*\1{3,}[ \t]*$/gm)) {
+            const ch = m[1];
+            add(`rule:${ch}`, 'rule', `${ch.repeat(3)} 줄 사이`, `^[ \\t]*${reEsc(ch)}{3,}[ \\t]*\\n([\\s\\S]{4,1500}?)\\n[ \\t]*${reEsc(ch)}{3,}[ \\t]*$`, i, m[2]);
+        }
+        const lines = text.split('\n');
+        for (let k = 0; k < lines.length; k++) {
+            const line = lines[k].trim();
+            // [ 오후 8:15 · 호그와트 → 병동 ]
+            const open = line[0];
+            const close = STATUS_BRACKETS[open];
+            if (close && line.endsWith(close) && line.length >= 10 && line.length <= 320 && !/^<\/?[a-z]/i.test(line)) {
+                const inner = line.slice(1, -1);
+                if (splitStatusLine(inner).length >= 2 || SB_CLOCK.test(inner) || SB_DATE.test(inner)) {
+                    add(`line:${open}`, 'line', `${open} … ${close} 한 줄`, `^[ \\t>*_]*${reEsc(open)}([^\\n]+)${reEsc(close)}[ \\t*_]*$`, i, line);
+                }
+            }
+            // 📅 날짜: … / 📍 장소: … (two or more labelled lines in a row)
+            const lm = lines[k].match(SB_LABEL);
+            if (lm && k + 1 < lines.length && SB_LABEL.test(lines[k + 1])) {
+                const first = sbClean(lm[1]);
+                if (!first || first.length > 12) continue;
+                let e = k;
+                while (e + 1 < lines.length && SB_LABEL.test(lines[e + 1]) && e - k < 14) e++;
+                add(`labels:${first}`, 'labels', `"${first}:"로 시작하는 줄 묶음`, `^([^\\n]*?${reEsc(first)}[*_\\s]*[:：][^\\n]*(?:\\n[^\\n]*[:：][^\\n]*){1,14})`, i, lines.slice(k, e + 1).join('\n'));
+                k = e;
+            }
+        }
+    }
+    const out = [];
+    for (const c of cands.values()) {
+        let re;
+        try { re = new RegExp(c.pattern, 'gim'); } catch { continue; }
+        const sampleMsg = chat[c.sampleAt];
+        const bars = sampleMsg ? barsFromRegex(rawForStatus(sampleMsg.mes), re, { html: true }) : [];
+        if (!bars.length) continue;
+        const bar = bars[bars.length - 1];
+        const fields = [bar.when, bar.place, bar.weather].filter(Boolean).length;
+        // A shape seen once in a long chat is a one-off, not a status window.
+        if (c.hits.size < Math.min(2, msgs.length)) continue;
+        out.push({ ...c, count: c.hits.size, total: msgs.length, bar, fields, score: c.hits.size * 10 + fields * 6 + (c.kind === 'labels' || c.kind === 'line' ? 0 : 2) });
+    }
+    out.sort((a, b) => b.score - a.score);
+    // One per kind of box first, so the list is not five versions of the same thing.
+    return out.slice(0, 6).map(({ hits, ...c }) => c);
+}
+
+async function pinStatusFormat(cand) {
+    const c = ctx();
+    if (!c.chatMetadata) return;
+    if (cand) c.chatMetadata[STATUS_PIN_KEY] = { pattern: cand.pattern, label: cand.label, at: Date.now() };
+    else delete c.chatMetadata[STATUS_PIN_KEY];
+    await (c.saveMetadata?.() ?? c.saveMetadataDebounced?.());
+    const memory = getMemory(false);
+    if (memory) delete memory.statusBar;
+    latestStatus(memory);
+    refreshInjection();
+    updateStatus();
+    renderStatusPinNote();
+    logActivity('settings', cand ? `이 채팅의 상태창을 ${cand.label} 모양으로 고정했어요` : '이 채팅의 상태창 고정을 풀었어요');
+}
+
+function renderStatusPinNote() {
+    const el = document.getElementById('lm_status_pin_note');
+    if (!el) return;
+    const pin = hasChat() ? statusPin() : null;
+    el.innerHTML = pin ? `이 채팅은 상태창을 <b>${esc(pin.label || '직접 고른')}</b> 모양으로 고정했어요` : '이 채팅의 답변을 보고 상태창 모양을 찾아서, 고르면 그 모양으로 고정해요';
+}
+
+async function openStatusDetect() {
+    const c = ctx();
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    if (getSettings().statusMode === 'off') return toastr.info('설정 → 요약 → 상태창 기억이 꺼져 있어요. 켜고 다시 눌러 주세요.', APP_NAME);
+    const wrap = document.createElement('div');
+    let popup = null;
+    const render = () => {
+        const found = detectStatusFormats();
+        const pin = statusPin();
+        const autoCount = (() => {
+            const { chat } = ctx();
+            let n = 0, total = 0;
+            for (let i = chat.length - 1; i >= 0 && total < 60; i--) {
+                const m = chat[i];
+                if (!m || m.is_user || isQrMessage(m) || !m.mes) continue;
+                total++;
+                try { if (findStatusBars(stripMessage(m.mes), { noPin: true }).length) n++; } catch { /* skip */ }
+            }
+            return { n, total };
+        })();
+        const fieldText = (bar) => [bar.when && `시간 ${bar.when}`, bar.place && `장소 ${bar.place}`, bar.weather && `날씨 ${bar.weather}`].filter(Boolean).join(' / ');
+        const card = (f, k) => {
+            const on = pin?.pattern === f.pattern;
+            return `<div class="lm-sd-card${on ? ' lm-sd-on' : ''}">
+  <div class="lm-sd-head"><b>${esc(f.label)}</b><span class="lm-sd-count">최근 답변 ${f.total}개 중 <b>${f.count}개</b></span></div>
+  <pre class="lm-sd-sample">${esc(statusBodyText(f.sample).slice(0, 360))}</pre>
+  <div class="lm-sd-foot"><span class="lm-hint">${fieldText(f.bar) ? `읽은 값: ${esc(fieldText(f.bar))}` : '시간·장소는 못 읽었지만 내용은 그대로 AI에게 알려 줘요'}</span>
+  ${on ? `<span class="lm-chip lm-chip-on">${icon('check')}고정됨</span>` : `<button type="button" class="menu_button lm-btn lm-btn-primary lm-sd-pin" data-k="${k}">이걸로 고정</button>`}</div>
+</div>`;
+        };
+        wrap.innerHTML = `<div class="lm-root lm-manager lm-status-detect"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>상태창 자동 인식</h3></div>
+  <p class="lm-hint lm-pane-intro">이 채팅의 최근 답변에서 되풀이되는 상태창 모양을 찾았어요. 맞는 것을 고르면 <b>이 채팅에서는 그 모양으로만</b> 상태창을 읽어요. 다른 채팅에는 영향이 없어요.</p>
+  ${pin ? `<div class="lm-sd-pinned">${icon('check')}<span>지금 고정: <b>${esc(pin.label || '직접 고른 모양')}</b></span><button type="button" class="lm-link-btn" id="lm_sd_unpin">고정 풀고 자동으로</button></div>` : `<div class="lm-sd-pinned lm-sd-auto"><span>지금은 자동으로 찾는 중 · 최근 답변 ${autoCount.total}개 중 ${autoCount.n}개에서 찾았어요</span></div>`}
+  ${found.length ? `<div class="lm-sd-list">${found.map(card).join('')}</div>` : `<div class="lm-empty">되풀이되는 상태창 모양을 찾지 못했어요. 답변이 몇 개 더 쌓인 뒤 다시 눌러 보세요. 모양이 특이하면 설정의 '직접 정한 모양 (정규식)'에 적을 수 있어요.</div>`}
+</div>`;
+        applyThemeMode(wrap.firstElementChild);
+        wrap.querySelectorAll('.lm-sd-pin').forEach(btn => btn.addEventListener('click', async () => {
+            const f = found[Number(btn.dataset.k)];
+            await pinStatusFormat(f);
+            toastr.success(`이 채팅의 상태창을 ${f.label} 모양으로 고정했어요.`, APP_NAME);
+            render();
+        }));
+        wrap.querySelector('#lm_sd_unpin')?.addEventListener('click', async () => {
+            await pinStatusFormat(null);
+            toastr.info('고정을 풀었어요. 다시 자동으로 찾아요.', APP_NAME);
+            render();
+        });
+    };
+    render();
+    popup = new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true });
+    await popup.show();
+}
+
+// All status bars in a message text, in order. raw is the message as written, for a pinned shape.
+function findStatusBars(text, { raw = null, noPin = false } = {}) {
     const s = getSettings();
     if (s.statusMode === 'off' || !text) return [];
+    const pinRe = noPin ? null : statusPinRegex();
+    if (pinRe) return barsFromRegex(rawForStatus(raw ?? text), pinRe, { html: true });
     const re = statusRegex();
     if (re) {
         const out = [];
@@ -1337,7 +1547,7 @@ function findStatusBars(text) {
 
 function statusSettingsKey() {
     const s = getSettings();
-    return `${s.statusMode}|${s.statusMode === 'custom' ? s.statusPattern : ''}|${s.stripHtml}`;
+    return `${s.statusMode}|${s.statusMode === 'custom' ? s.statusPattern : ''}|${s.stripHtml}|${statusPin()?.pattern || ''}`;
 }
 
 // Status bars of one chat message, cached per message text.
@@ -1347,7 +1557,7 @@ function messageStatusBars(msg) {
     let hit = STATUS_CACHE.get(msg);
     if (!hit || hit.mes !== msg.mes || hit.key !== key) {
         let bars = [];
-        try { bars = findStatusBars(stripMessage(msg.mes)); } catch (err) { console.warn(LOG_PREFIX, 'status bar read failed', err); }
+        try { bars = findStatusBars(stripMessage(msg.mes), { raw: msg.mes }); } catch (err) { console.warn(LOG_PREFIX, 'status bar read failed', err); }
         hit = { mes: msg.mes, key, bars };
         STATUS_CACHE.set(msg, hit);
     }
@@ -1706,7 +1916,8 @@ async function openStatusHistory() {
     </button>`;
     wrap.innerHTML = `<div class="lm-root lm-manager lm-statuslog"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>상태창 기록</h3></div>
   <p class="lm-hint lm-pane-intro">답변에 붙은 상태창을 그대로 읽어서 모아 둔 거예요. 가장 최근 상태창은 AI에게 알려 줘서 시간·날짜·장소가 이어지게 하고, 요약할 때 에피소드의 작중 시간으로 써요. API는 쓰지 않아요.</p>
-  ${latest ? `<div class="lm-status-latest"><span class="lm-field-label">가장 최근 상태창 · #${latest.at}</span><pre>${esc(latest.raw)}</pre><span class="lm-hint">읽은 값: ${esc([latest.when && `시간 ${latest.when}`, latest.place && `장소 ${latest.place}`, latest.weather && `날씨 ${latest.weather}`].filter(Boolean).join(' / ') || '없음')}</span></div>` : `<div class="lm-empty">이 채팅에서 상태창을 찾지 못했어요. 상태창 모양이 특이하면 설정 → 요약 → 상태창 기억을 '직접 정한 모양으로 찾기'로 바꾸고 정규식을 적어 주세요.</div>`}
+  <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_status_detect">${icon('search')}<span>상태창 자동 인식</span></button><span class="lm-hint">${statusPin() ? `이 채팅은 상태창을 <b>${esc(statusPin().label || '직접 고른')}</b> 모양으로 고정했어요` : '잘못 읽거나 못 찾으면 눌러서 모양을 골라 고정해요'}</span></div>
+  ${latest ? `<div class="lm-status-latest"><span class="lm-field-label">가장 최근 상태창 · #${latest.at}</span><pre>${esc(latest.raw)}</pre><span class="lm-hint">읽은 값: ${esc([latest.when && `시간 ${latest.when}`, latest.place && `장소 ${latest.place}`, latest.weather && `날씨 ${latest.weather}`].filter(Boolean).join(' / ') || '없음')}</span></div>` : `<div class="lm-empty">이 채팅에서 상태창을 찾지 못했어요. 위의 <b>상태창 자동 인식</b>을 눌러 보세요.</div>`}
   ${nodes && rows.length ? `<div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_status_fill">${icon('rotate')}<span>지난 요약의 작중 시간 채우기</span></button><span class="lm-hint">이미 만든 에피소드·챕터의 작중 시간을 상태창 기준으로 다시 적어요. 연표가 정확해져요</span></div>` : ''}
   ${rows.length ? `<div class="lm-status-list">${rows.slice(-300).reverse().map(row).join('')}</div>` : ''}
 </div>`;
@@ -1716,6 +1927,10 @@ async function openStatusHistory() {
         await popup.completeCancelled();
         jumpToMessage(Number(btn.dataset.jump));
     }));
+    wrap.querySelector('#lm_status_detect')?.addEventListener('click', async () => {
+        await popup.completeCancelled();
+        openStatusDetect();
+    });
     wrap.querySelector('#lm_status_fill')?.addEventListener('click', async (e) => {
         const mem = getMemory(false);
         if (!mem) return;
@@ -3755,13 +3970,16 @@ function fnv1a(str) {
     return (h >>> 0) || 1;
 }
 
+// Lists in old or hand-edited memory can be a string or missing.
+const asList = (v) => (Array.isArray(v) ? v.filter(x => x != null && String(x).trim()).map(String) : typeof v === 'string' && v.trim() ? v.split(/\s*[,，、]\s*/).filter(Boolean) : []);
+
 function eventEmbedText(e) {
     const bits = [e.text];
-    if (e.characters?.length) bits.push(`Characters: ${e.characters.join(', ')}`);
+    if (asList(e.characters).length) bits.push(`Characters: ${asList(e.characters).join(', ')}`);
     if (e.place) bits.push(`Place: ${e.place}`);
-    if (e.items?.length) bits.push(`Items: ${e.items.join(', ')}`);
-    if (e.keywords?.length) bits.push(`Keywords: ${e.keywords.join(', ')}`);
-    if (e.tags?.length) bits.push(`Tags: ${e.tags.join(', ')}`);
+    if (asList(e.items).length) bits.push(`Items: ${asList(e.items).join(', ')}`);
+    if (asList(e.keywords).length) bits.push(`Keywords: ${asList(e.keywords).join(', ')}`);
+    if (asList(e.tags).length) bits.push(`Tags: ${asList(e.tags).join(', ')}`);
     return bits.join(' | ');
 }
 
@@ -3769,21 +3987,24 @@ function buildCorpus(memory) {
     const s = getSettings();
     const items = [];
     for (const e of memory.events || []) {
+        // A note without text (an old import, a field cleared by hand) has nothing to find and
+        // would break the list sent to the AI.
+        if (!e || typeof e.text !== 'string' || !e.text.trim()) continue;
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...(e.keywords || []), ...(e.items || []), ...(e.place ? [e.place] : [])], tags: e.tags || [], characters: e.characters || [] });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
     }
     // Summaries in the timeline. With layered memory the older ones are not in the always-on
     // block, so recall brings them back when the scene is about them; the ones in the block are
     // left out at search time (hybridRecall), so the index does not change as the window moves.
     for (const n of memory.timeline || []) {
-        if (!n?.text) continue;
-        const text = `${n.title}: ${n.text}${n.keywords?.length ? ` | Keywords: ${n.keywords.join(', ')}` : ''}`;
-        items.push({ hash: hashString(`nd|${n.id}|${text}`), kind: 'node', nodeId: n.id, tier: n.tier, title: n.title, text, display: `${n.title}: ${n.text}`, importance: n.importance || 3, from: n.from, to: n.to, when: n.when || '', keywords: n.keywords || [] });
+        if (typeof n?.text !== 'string' || !n.text.trim()) continue;
+        const text = `${n.title}: ${n.text}${asList(n.keywords).length ? ` | Keywords: ${asList(n.keywords).join(', ')}` : ''}`;
+        items.push({ hash: hashString(`nd|${n.id}|${text}`), kind: 'node', nodeId: n.id, tier: n.tier, title: n.title, text, display: `${n.title}: ${n.text}`, importance: n.importance || 3, from: n.from, to: n.to, when: n.when || '', keywords: asList(n.keywords) });
     }
     for (const a of memory.archive || []) {
-        if (a.rewound) continue;
-        const text = `${a.title}: ${a.text}${a.keywords?.length ? ` | Keywords: ${a.keywords.join(', ')}` : ''}`;
-        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: a.keywords || [] });
+        if (!a || a.rewound || typeof a.text !== 'string' || !a.text.trim()) continue;
+        const text = `${a.title}: ${a.text}${asList(a.keywords).length ? ` | Keywords: ${asList(a.keywords).join(', ')}` : ''}`;
+        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: asList(a.keywords) });
     }
     const { chat } = ctx();
     const allMode = s.indexAllMessages;
@@ -5306,6 +5527,7 @@ function recordInjection(type, recalled) {
                 to: r.item.to,
                 when: r.item.when || '',
                 text: String(r.item.display || '').replace(/\s+/g, ' ').slice(0, 220),
+                full: String(r.item.display || '').slice(0, 1500),
                 score: Math.round((r.score || 0) * 100),
                 why: r.why || '',
             })),
@@ -7982,7 +8204,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                             continue;
                         }
                         if (choice.action === 'stop') stop = true;
-                        else summary.node = choice.node;
+                        else { summary.node = choice.node; summary.remember = choice.remember; }
                         break;
                     }
                     if (stop) { stopRun = true; break; }
@@ -7991,6 +8213,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                 const { node, ops, events, voices, hooks, changes } = summary;
                 markStarredNode(node, batch);
                 pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
+                for (const line of summary.remember || []) addMustRemember(memory, line, { key: `요약 #${batch.from}~#${batch.to}`, at: batch.to });
                 const episodeId = newId();
                 addEvents(memory, events, batch, episodeId);
                 addShifts(memory, changes, batch, episodeId);
@@ -8114,8 +8337,19 @@ async function previewEpisode(summary, batch) {
     <textarea class="text_pole lm-text" rows="9" aria-label="내용">${esc(node.text)}</textarea>
     <input class="text_pole lm-kw" value="${esc((node.keywords || []).join(', '))}" placeholder="회상 키워드" aria-label="회상 키워드">
   </div>
+  <div class="lm-remember-box">
+    <div class="lm-remember-head"><span class="lm-field-label">${icon('pin')}꼭 기억할 것 (선택)</span><button type="button" class="lm-chipbtn lm-remember-sel" title="위 요약에서 드래그로 고른 부분을 아래로 옮겨요">고른 글 넣기</button></div>
+    <textarea class="text_pole lm-remember-text" rows="2" placeholder="이 구간에서 절대 잊으면 안 되는 것이 있으면 한 줄에 하나씩 적어요. 요약과 따로 늘 AI에게 전달돼요" aria-label="꼭 기억할 것"></textarea>
+  </div>
   <p class="lm-hint">함께 찾은 사건 ${events?.length || 0}개와 기록부 변경 ${ops?.length || 0}건도 같이 저장돼요.</p>
 </div>`;
+    root.querySelector('.lm-remember-sel')?.addEventListener('click', () => {
+        const ta = root.querySelector('.lm-node-body .lm-text');
+        const picked = ta && ta.selectionEnd > ta.selectionStart ? ta.value.slice(ta.selectionStart, ta.selectionEnd).trim() : '';
+        if (!picked) return toastr.info('위 요약에서 넣을 부분을 먼저 드래그해서 골라 주세요.', APP_NAME);
+        const box = root.querySelector('.lm-remember-text');
+        box.value = [box.value.trim(), picked.replace(/\s*\n+\s*/g, ' ')].filter(Boolean).join('\n');
+    });
     applyThemeMode(root.firstElementChild);
     const popup = new c.Popup(root, c.POPUP_TYPE.CONFIRM, '', {
         okButton: '저장',
@@ -8139,6 +8373,7 @@ async function previewEpisode(summary, batch) {
             keywords: body.querySelector('.lm-kw').value.split(/[,，、]/).map(k => k.trim()).filter(k => k.length >= 2),
             importance: readImp(body),
         },
+        remember: (root.querySelector('.lm-remember-text')?.value || '').split('\n').map(l => l.trim()).filter(Boolean).slice(0, 10),
     };
 }
 
@@ -8837,6 +9072,47 @@ function decorateAll() {
     document.querySelectorAll('#chat .mes[mesid]').forEach(el => decorateMessage(Number(el.getAttribute('mesid'))));
 }
 
+// v2.2.0: one way in for "꼭 기억할 것", from a message, a summary, a recalled note or typed in.
+// The same text twice is kept once.
+function addMustRemember(memory, text, { key = '', at = null } = {}) {
+    const value = String(text ?? '').trim().slice(0, 1500);
+    if (!value || !memory?.ledger) return null;
+    const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const dup = memory.ledger.entries.find(e => e.cat === 'note' && norm(e.value) === norm(value));
+    if (dup) return { entry: dup, dup: true };
+    const where = Number.isInteger(at) && at >= 0 ? at : Math.max(0, (ctx().chat?.length || 1) - 1);
+    const entry = { id: newId(), cat: 'note', key: String(key || `메모 #${where}`).slice(0, 80), value, importance: 5, pinned: true, status: 'open', updatedAt: where, knownBy: [], due: '' };
+    memory.ledger.entries.push(entry);
+    return { entry, dup: false };
+}
+
+async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억할 것 추가' } = {}) {
+    if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return false; }
+    if (busy) { toastr.warning('코끼리가 작업 중이에요. 끝난 뒤에 다시 넣어 주세요.', APP_NAME); return false; }
+    const memory = getMemory(true);
+    pushHistory(memory, label);
+    const out = addMustRemember(memory, text, { key, at });
+    if (!out || out.dup) {
+        memory.history.pop();
+        if (out?.dup) toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
+        return false;
+    }
+    await ctx().saveMetadata();
+    refreshInjection();
+    updateStatus();
+    logActivity('compress', `꼭 기억할 것에 넣었어요 · ${out.entry.value.slice(0, 40)}`);
+    toastr.success('"꼭 기억할 것"에 넣었어요. 답변마다 AI에게 늘 전달돼요.', APP_NAME);
+    return true;
+}
+
+// Typed in from the 🐘 menu, the settings panel or the memory book.
+async function promptMustRemember(prefill = '', opts = {}) {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const value = await lmInput('꼭 기억할 것 추가', '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌거나 지워지지 않고, 답변마다 AI에게 늘 전달돼요. 짧고 분명하게 적을수록 좋아요.', prefill, { rows: 5, okButton: '넣기', cancelButton: '취소' });
+    if (value == null || !String(value).trim()) return false;
+    return saveMustRemember(value, opts);
+}
+
 async function pinMessage(id) {
     if (!hasChat()) return;
     const c = ctx();
@@ -8847,7 +9123,8 @@ async function pinMessage(id) {
     if (!text) return;
     const memory = getMemory(true);
     pushHistory(memory, '기억에 새기기');
-    memory.ledger.entries.push({ id: newId(), cat: 'note', key: `${msg.name || '메시지'} #${id}`, value: text, importance: 5, pinned: true, status: 'open', updatedAt: id, knownBy: [], due: '' });
+    const added = addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
+    if (added?.dup) { memory.history.pop(); toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME); return; }
     memory.events.push({ id: newId(), from: id, to: id, episodeId: null, text, characters: msg.name ? [msg.name] : [], place: '', items: [], keywords: [], when: '', importance: 5 });
     await c.saveMetadata();
     refreshInjection();
@@ -9321,7 +9598,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.1.1';
+const EXT_VERSION = '2.2.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -11059,10 +11336,10 @@ function numberRow(key, label, min, max, hint = '') {
 
 function checkRow(key, label, hint = '') {
     return `
-<label class="lm-field lm-field-toggle">
+<div class="lm-field lm-field-toggle">
   <div class="lm-field-text"><span class="lm-field-label">${label}</span>${hint ? `<span class="lm-hint">${hint}</span>` : ''}</div>
-  <span class="lm-switch"><input type="checkbox" data-lm-setting="${key}" aria-label="${esc(label)}"><span class="lm-switch-track" aria-hidden="true"></span></span>
-</label>`;
+  <label class="lm-switch" title="켜기/끄기"><input type="checkbox" data-lm-setting="${key}" aria-label="${esc(label)}"><span class="lm-switch-track" aria-hidden="true"></span></label>
+</div>`;
 }
 
 function selectRow(key, label, map, selected, hint = '', id = '') {
@@ -11322,6 +11599,7 @@ function settingsHtml() {
           ${textRow('statusPattern', '직접 정한 모양 (정규식)', "'직접 정한 모양으로 찾기'일 때만 써요. 괄호 ( )로 묶은 부분을 상태창 내용으로 읽어요", '예: ^\\[(.+)\\]$')}
           ${checkRow('statusInject', '마지막 상태창을 AI에게 알려주기', '요약으로 옛 답변이 숨겨져도 가장 최근 상태창을 리마인더에 넣어서 시간·날짜·장소가 끊기지 않게 해요')}
           ${checkRow('statusWhen', '작중 시간은 상태창 기준으로', '요약할 때 그 구간 상태창의 첫 시간과 끝 시간을 에피소드의 작중 시간으로 써요. 연표가 정확해져요')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status_detect">${icon('search')}<span>상태창 자동 인식</span></button><span class="lm-hint" id="lm_status_pin_note">이 채팅의 답변을 보고 상태창 모양을 찾아서, 고르면 그 모양으로 고정해요</span></div>
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
           ${group('함께 챙길 것', '캐해·검수·복선')}
           ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
@@ -11541,7 +11819,7 @@ function settingsHtml() {
 // choices. The rest is one click away and the search box finds everything.
 const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
     'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress']);
-const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall']);
+const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall', 'lm_btn_status_detect']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
 function applySimpleView(root) {
@@ -12108,6 +12386,7 @@ function bindSettings(root) {
     });
     root.querySelector('#lm_btn_qrsort')?.addEventListener('click', () => openQrSorter());
     root.querySelector('#lm_btn_status')?.addEventListener('click', () => openStatusHistory());
+    root.querySelector('#lm_btn_status_detect')?.addEventListener('click', () => openStatusDetect());
     root.querySelector('#lm_btn_repeat')?.addEventListener('click', () => openRepeatFinder());
     renderPromptEditors(root);
     let pickedStyle = s.promptStyle || 'default';
@@ -12365,6 +12644,8 @@ function renderLive() {
         const here = bgJob.ref.chatId === ctx().getCurrentChatId();
         const waiting = bgQueue.length ? ` · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}` : '';
         rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${waiting}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝난 구간은 바로 그 채팅에 저장돼요</span>`));
+    } else if (bgWaitingTab && bgQueue.length) {
+        rows.push(liveRow('busy', '백그라운드 압축', `다른 탭에서 압축하고 있어서 기다려요${bgWaitingTab.label ? ` (${esc(bgWaitingTab.label)})` : ''} · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}<span class="lm-live-sub">같은 채팅을 두 번 요약하지 않도록 한 탭씩 해요</span>`));
     } else if (bgNotice && Date.now() - bgNotice.at < 6 * 3600 * 1000) {
         rows.push(liveRow(bgNotice.level === 'err' ? 'err' : bgNotice.level === 'warn' ? 'warn' : 'on', '백그라운드 압축', `${esc(bgNotice.label)} · ${esc(bgNotice.text)}`, bgNotice.at));
     }
@@ -12554,10 +12835,11 @@ function lastInjectionHtml() {
     const time = new Date(li.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const row = (name, tokens, note = '') => `<div class="lm-inj-row"><span class="lm-inj-name">${name}</span><span class="lm-chip">${tokens ? `약 ${tokens.toLocaleString()}토큰` : '없음'}</span>${note ? `<span class="lm-hint">${note}</span>` : ''}</div>`;
     const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
-    const items = li.recall.items.map(it => `
+    const items = li.recall.items.map((it, k) => `
       <li class="lm-inj-item">
         <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">겹친 말: ${esc(it.why)}</span>` : ''}</div>
         <div class="lm-inj-text">${esc(it.text)}</div>
+        <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-inj-remember" data-k="${k}" title="이 옛 기억을 '꼭 기억할 것'에 넣어서 앞으로 늘 AI에게 전달해요">${icon('pin')}꼭 기억할 것으로</button></div>
       </li>`).join('');
     return `<section class="lm-peek lm-last-inj">
       <header><b>지난 답변에 넣은 기억</b><span class="lm-chip">${time}</span>${li.mode === 'macro' ? '<span class="lm-chip">매크로 자리에</span>' : ''}</header>
@@ -12604,6 +12886,12 @@ async function openPeek() {
       ${block('관련 옛 기억 (회상)', macro ? '{{elephantRecall}} 자리' : `채팅 안 깊이 ${s.recallDepth}`, recall, recallNote)}
     </div>`;
     applyThemeMode(wrap.firstElementChild);
+    wrap.querySelectorAll('.lm-inj-remember').forEach(btn => btn.addEventListener('click', async () => {
+        const it = lastInjection?.recall?.items?.[Number(btn.dataset.k)];
+        if (!it) return;
+        const ok = await promptMustRemember(it.full || it.text, { key: `${RECALL_KIND_KO[it.kind] || '옛 기억'} ${it.from >= 0 ? `#${it.from}~#${it.to}` : ''}`.trim(), at: it.to >= 0 ? it.to : null });
+        if (ok) { btn.disabled = true; btn.innerHTML = `${icon('check')}꼭 기억할 것에 넣음`; }
+    }));
     await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
@@ -12752,6 +13040,7 @@ function nodeCard(node) {
     <label class="lm-quiet-row"><span class="lm-quiet-k">작중 시간</span><input class="text_pole lm-when lm-quiet" value="${esc(node.when || '')}" placeholder="예: 3일째 저녁" aria-label="작중 시간"></label>
     <textarea class="text_pole lm-text lm-quiet" rows="4" aria-label="내용">${esc(node.text)}</textarea>
     <label class="lm-quiet-row"><span class="lm-quiet-k">키워드</span><input class="text_pole lm-kw lm-quiet" value="${esc((node.keywords || []).join(', '))}" placeholder="회상용, 쉼표로 구분" aria-label="회상 키워드"></label>
+    <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
   </div>
 </div>`;
 }
@@ -12852,6 +13141,7 @@ function eventRow(e) {
   </div>
   <textarea class="text_pole lm-text" rows="2" aria-label="사건 내용">${esc(e.text)}</textarea>
   ${e.tags?.length ? `<div class="lm-event-tags" title="회상할 때 쓰는 주제 꼬리표">${e.tags.map(t => `<span class="lm-chip"># ${esc(t)}</span>`).join('')}</div>` : ''}
+  <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </div>`;
 }
 
@@ -13427,7 +13717,8 @@ function managerHtml(memory) {
         .map(a => `
 <article class="lm-result lm-arch lm-item" data-archive-id="${esc(a.id)}">
   <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
-  <p><b>${esc(a.title)}</b><br>${esc(a.text)}</p>
+  <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span></p>
+  <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </article>`).join('');
     const frameModes = Object.entries(FRAME_MODES).map(([value, label]) => {
         const [name, desc] = label.split(' (');
@@ -13574,9 +13865,14 @@ function managerHtml(memory) {
   </section>
 
   <section class="lm-pane" data-lm-pane="ledger" role="tabpanel">
+    <div class="lm-remember-callout">
+      <div class="lm-remember-callout-text"><b>${icon('pin')}꼭 기억할 것 <span id="lm_note_count">${memory.ledger.entries.filter(e => e.cat === 'note').length}</span>개</b><span class="lm-hint">절대 잊으면 안 되는 것을 적어 두면 요약·정리를 해도 그대로 남고, 답변마다 AI에게 늘 전달돼요. 타임라인·사건·보관함 카드의 '꼭 기억할 것으로' 버튼으로도 넣을 수 있어요.</span></div>
+      <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_note_add">${icon('plus')}<span>추가</span></button>
+    </div>
     <div class="lm-wiki-tools">
       ${tool('lm_relmap', 'graph', '관계도 보기', '', '관계 항목을 드라마 인물 관계도처럼 그려요')}
       ${getSettings().statusMode !== 'off' ? tool('lm_statuslog', 'calendar', '상태창 기록', '', '답변에서 읽은 상태창을 모아 봐요') : ''}
+      ${getSettings().statusMode !== 'off' ? tool('lm_statusdetect', 'search', '상태창 자동 인식', '', '이 채팅의 상태창 모양을 찾아 고정해요') : ''}
     </div>
     ${(() => {
         const bar = getSettings().statusMode !== 'off' ? latestStatus(memory) : null;
@@ -14140,6 +14436,49 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             }
             return;
         }
+        // v2.2.0: a summary, an event or an archived note goes into "꼭 기억할 것" (in this draft;
+        // it is kept when the memory book is saved).
+        const toNote = event.target.closest('.lm-to-note');
+        const noteAdd = event.target.closest('#lm_note_add');
+        if (toNote || noteAdd) {
+            let text = '';
+            let key = '';
+            const card = toNote?.closest('.lm-item');
+            if (card?.matches('.lm-node')) {
+                text = card.querySelector('.lm-text')?.value || '';
+                key = `요약 ${card.querySelector('.lm-range')?.textContent || ''}`.trim();
+            } else if (card?.matches('.lm-event')) {
+                text = card.querySelector('.lm-text')?.value || '';
+                key = `사건 ${card.querySelector('.lm-range')?.textContent || ''}`.trim();
+            } else if (card?.matches('.lm-arch')) {
+                text = card.querySelector('.lm-arch-text')?.textContent || '';
+                key = `보관 ${card.querySelector('.lm-range')?.textContent || ''}`.trim();
+            }
+            const value = await lmInput(toNote ? '꼭 기억할 것으로 넣기' : '꼭 기억할 것 추가',
+                toNote ? '필요한 부분만 남기고 다듬어 주세요. 짧고 분명할수록 좋아요. 요약·정리를 해도 바뀌지 않고 답변마다 AI에게 늘 전달돼요.' : '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌지 않고 답변마다 AI에게 늘 전달돼요.',
+                text.trim().slice(0, 1500), { rows: 6, okButton: '넣기', cancelButton: '취소' });
+            const v = String(value ?? '').trim();
+            if (!v) return;
+            const list = root.querySelector('.lm-group[data-cat="note"] .lm-group-list');
+            const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+            if (list && [...list.querySelectorAll('.lm-val')].some(t => norm(t.value) === norm(v))) {
+                toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
+                return;
+            }
+            const entry = { id: newId(), cat: 'note', key: key || `메모 #${Math.max(0, ctx().chat.length - 1)}`, value: v, importance: 5, pinned: true, status: 'open', knownBy: [], due: '' };
+            list?.insertAdjacentHTML('beforeend', entryRow(entry));
+            const n = list ? list.querySelectorAll('.lm-entry').length : 0;
+            const cnt = root.querySelector('.lm-group[data-cat="note"] .lm-group-head .lm-count');
+            if (cnt) cnt.textContent = String(n);
+            const top = root.querySelector('#lm_note_count');
+            if (top) top.textContent = String(n);
+            if (toNote) {
+                toNote.disabled = true;
+                toNote.innerHTML = `${icon('check')}꼭 기억할 것에 넣음`;
+            }
+            toastr.success('기록부 › 꼭 기억할 것에 넣었어요. 아래 저장을 누르면 반영돼요.', APP_NAME);
+            return;
+        }
         const add = event.target.closest('.lm-add-entry');
         if (add) {
             const cat = add.dataset.cat;
@@ -14273,6 +14612,12 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_canon_pick':
                 await saveThen(async () => {
                     await runCanonPick();
+                    openManager({ tab: 'ledger' });
+                });
+                break;
+            case 'lm_statusdetect':
+                await saveThen(async () => {
+                    await openStatusDetect();
                     openManager({ tab: 'ledger' });
                 });
                 break;
@@ -17101,6 +17446,7 @@ function registerCommands() {
     simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
+    simple('lm-status-detect', '이 채팅의 상태창 모양을 자동으로 찾고, 고르면 이 채팅에 고정합니다.', () => { openStatusDetect(); return ''; });
     simple('lm-relations', '기록부의 관계 항목으로 인물 관계도를 그립니다.', () => { openRelationMap(); return ''; });
     simple('lm-merge', '다른 채팅이나 파일의 기억을 지금 기억에 합칩니다.', async () => { await openMerge(); return ''; });
     simple('lm-compare', '같은 대화를 두 지시문 방식으로 요약해 비교합니다.', async () => { await compareStyles(); return ''; });
@@ -17267,12 +17613,7 @@ function registerCommands() {
         callback: async (_args, value) => {
             const text = String(value || '').trim();
             if (!text || !hasChat()) return '';
-            const memory = getMemory(true);
-            pushHistory(memory, '기억에 새기기');
-            memory.ledger.entries.push({ id: newId(), cat: 'note', key: `메모 #${ctx().chat.length - 1}`, value: text, importance: 5, pinned: true, status: 'open', updatedAt: ctx().chat.length - 1, knownBy: [], due: '' });
-            await ctx().saveMetadata();
-            refreshInjection();
-            updateStatus();
+            await saveMustRemember(text, { label: '기억에 새기기' });
             return '';
         },
         unnamedArgumentList: [
@@ -17581,6 +17922,36 @@ let bgQueue = [];      // chats waiting: [{ ref, label, settings, at }]
 let bgNotice = null;   // the last finished job, for the status row
 let bgPumping = false;
 let bgResumeAsked = false;
+let bgWaitingTab = null; // another tab of this device is running the line
+
+// Two tabs share one line (it is kept on this device). Only one runs it at a time: the tab that
+// runs it writes a heartbeat; another tab waits instead of compressing the same chat twice.
+const BG_LOCK_KEY = 'lm_bg_lock';
+const BG_LOCK_FRESH_MS = 15000;
+const BG_TAB_ID = Math.random().toString(36).slice(2);
+
+function bgOtherTab() {
+    try {
+        const l = JSON.parse(globalThis.localStorage?.getItem(BG_LOCK_KEY) || 'null');
+        return l && l.tab !== BG_TAB_ID && Date.now() - Number(l.at || 0) < BG_LOCK_FRESH_MS ? l : null;
+    } catch { return null; }
+}
+
+function bgHoldLock(on) {
+    try {
+        const ls = globalThis.localStorage;
+        if (!ls) return;
+        if (on) ls.setItem(BG_LOCK_KEY, JSON.stringify({ tab: BG_TAB_ID, at: Date.now(), label: bgJob?.label || '' }));
+        else if (JSON.parse(ls.getItem(BG_LOCK_KEY) || 'null')?.tab === BG_TAB_ID) ls.removeItem(BG_LOCK_KEY);
+    } catch { /* private mode: one tab is the usual case */ }
+}
+
+// How long a job may go without any sign of progress before it is given up: longer than the
+// slowest model call with all its retries.
+function bgStallMs(settings = getSettings()) {
+    const perCall = (Number(settings.callTimeoutSec) || 180) * 1000 * ((Number(settings.retries) || 0) + 1);
+    return Math.max(10 * 60 * 1000, perCall * 1.5);
+}
 
 function bgKey(chatId) {
     return `lm_bg_${hashString(String(chatId))}`;
@@ -17603,6 +17974,8 @@ function memoryFingerprint(memory) {
         m.saga?.text || '',
         (m.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
         (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
+        (m.events || []).map(e => [e.id, e.text, e.importance]),
+        (m.hooks || []).map(h => [h.id, h.text, h.status, h.importance]),
     ])));
 }
 
@@ -17769,6 +18142,9 @@ async function bgKeep(job, { partial }) {
             result.lastFp = job.lastFp;
             await bgSave(result);
         }
+        // The last stretch was already written by the progress save a moment ago: that is done,
+        // not "open the chat to put it in".
+        if (outcome === 'behind' && job.written >= result.memory.cursor) return 'ok';
         return outcome;
     } catch (err) {
         console.warn(LOG_PREFIX, 'background result not written to the chat file', err);
@@ -17866,13 +18242,34 @@ async function runBackgroundJob(entry) {
         lastSaved: baseMemory.cursor ?? -1,
         written: -1,
         progress: '',
+        lastMove: Date.now(),
+        seen: '',
     };
+    let killNow = null;
+    const killed = new Promise(resolve => { killNow = resolve; });
+    job.kill = (why) => {
+        if (job.killedWhy) return;
+        job.killedWhy = why;
+        if (why) errors.push(why);
+        try { win.runStop({ quiet: true }); } catch { /* frame gone */ }
+        killNow();
+    };
+    const stallMs = bgStallMs(settings);
     await bgSaveQueue();
     logActivity('compress', `백그라운드 압축 시작 · ${entry.label} · #${job.baseCursor + 1}~#${end}`);
     job.timer = setInterval(() => {
+        bgHoldLock(true);
+        const now = Date.now();
+        // The frame went away (or the page tore it down): end the job with what is kept.
+        if (!frame.isConnected || !frame.contentWindow) { job.kill('작업 창이 닫혔어요'); return; }
+        // A stop that the model call does not answer to is finished from outside.
+        if (job.state === 'stopping' && now - (job.stopAt || now) > 45000) { job.kill(''); return; }
+        if (now - job.lastMove > stallMs) { job.kill(`${Math.round(stallMs / 60000)}분 넘게 진행이 없어서 멈췄어요`); return; }
         if (job.saving) return;
         try {
             const st = win.detachedStatus();
+            const sign = `${st.cursor}|${st.progress}`;
+            if (sign !== job.seen) { job.seen = sign; job.lastMove = now; }
             job.progress = st.progress;
             if (st.cursor > job.lastSaved) {
                 job.lastSaved = st.cursor;
@@ -17885,9 +18282,14 @@ async function runBackgroundJob(entry) {
     renderLive();
     updateStatus();
 
-    await win.runCompress({ all: true, skipGaps: true }).catch(err => errors.push(errorDetail(err)));
+    await Promise.race([
+        Promise.resolve().then(() => win.runCompress({ all: true, skipGaps: true })).catch(err => errors.push(errorDetail(err))),
+        killed,
+    ]);
     clearInterval(job.timer);
-    while (job.saving) await sleep(200);
+    const waitSave = Date.now();
+    while (job.saving && Date.now() - waitSave < 30000) await sleep(200);
+    job.saving = false;
     const stopped = job.state === 'stopping';
     let result = null;
     let outcome = null;
@@ -17936,6 +18338,15 @@ async function bgPump() {
     bgPumping = true;
     try {
         while (bgQueue.length) {
+            // Another tab is running the line: wait for it instead of doing the same chat twice.
+            for (let other = bgOtherTab(); other; other = bgOtherTab()) {
+                if (bgWaitingTab?.tab !== other.tab) { bgWaitingTab = other; renderLive(); }
+                await sleep(5000);
+                if (!bgQueue.length) break;
+            }
+            if (bgWaitingTab) { bgWaitingTab = null; renderLive(); }
+            if (!bgQueue.length) break;
+            bgHoldLock(true);
             const entry = bgQueue.shift();
             let out;
             try {
@@ -17961,6 +18372,7 @@ async function bgPump() {
         }
     } finally {
         bgPumping = false;
+        bgHoldLock(false);
     }
 }
 
@@ -18013,6 +18425,7 @@ function stopBackgroundCompress() {
     }
     if (!bgJob || bgJob.state !== 'running') { renderLive(); return; }
     bgJob.state = 'stopping';
+    bgJob.stopAt = Date.now();
     try { bgJob.win.runStop({ quiet: true }); } catch { /* frame gone */ }
     toastr.info('백그라운드 압축을 멈추는 중이에요. 끝난 구간은 남아요.', APP_NAME);
     renderLive();
@@ -18021,6 +18434,8 @@ function stopBackgroundCompress() {
 // After a reload: a line that was interrupted is offered again.
 async function resumeBackgroundQueue() {
     if (globalThis.__LM_DETACHED__ || bgJob || bgQueue.length) return;
+    // The line belongs to another tab that is still working on it.
+    if (bgOtherTab()) return;
     let list = null;
     try { list = await store()?.getItem(BG_QUEUE_KEY); } catch { return; }
     if (!Array.isArray(list) || !list.length) return;
@@ -18091,6 +18506,16 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     return true;
 }
 
+
+// Closing or reloading the tab stops the stretch in progress: the browser asks first.
+if (!globalThis.__LM_DETACHED__) {
+    globalThis.addEventListener?.('beforeunload', (e) => {
+        if (bgJob?.state === 'running' && getSettings().bgCompress) {
+            e.preventDefault();
+            e.returnValue = '';
+        }
+    });
+}
 // ---------------------------------------------------------------- button by the chat input
 // The extension panel is far away on a phone. A small button next to the input opens the
 // things people use while chatting.
@@ -18102,6 +18527,7 @@ function quickMenuItems() {
         ['compress', 'feather', `압축${Number.isFinite(pending) && pending > 0 ? ` · 미요약 ${pending}` : ''}`, () => runCompress({ all: false })],
         bgOn && ['bg', 'layers', bgJob?.state === 'running' ? `백그라운드 압축 중 · ${bgJob.label}${bgQueue.length ? ` 외 ${bgQueue.length}` : ''}` : '백그라운드로 압축 (다른 채팅 가능)', () => (bgRunningFor() ? toastr.info(`이 채팅을 압축하고 있어요. ${bgJob.progress || ''}`, APP_NAME) : startBackgroundCompress())],
         ['manager', 'book', '기억장', () => openManager()],
+        ['remember', 'pin', '꼭 기억할 것 추가', () => promptMustRemember()],
         ['injected', 'search', '방금 넣은 기억 보기', () => openPeek()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
@@ -18209,6 +18635,7 @@ function syncBgMenus() {
 function onChatChanged() {
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
+    setTimeout(renderStatusPinNote, 300);
     setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
     if (!bgResumeAsked) {
         bgResumeAsked = true;

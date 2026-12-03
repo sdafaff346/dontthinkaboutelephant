@@ -79,6 +79,47 @@ function decorateAll() {
     document.querySelectorAll('#chat .mes[mesid]').forEach(el => decorateMessage(Number(el.getAttribute('mesid'))));
 }
 
+// v2.2.0: one way in for "꼭 기억할 것", from a message, a summary, a recalled note or typed in.
+// The same text twice is kept once.
+function addMustRemember(memory, text, { key = '', at = null } = {}) {
+    const value = String(text ?? '').trim().slice(0, 1500);
+    if (!value || !memory?.ledger) return null;
+    const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const dup = memory.ledger.entries.find(e => e.cat === 'note' && norm(e.value) === norm(value));
+    if (dup) return { entry: dup, dup: true };
+    const where = Number.isInteger(at) && at >= 0 ? at : Math.max(0, (ctx().chat?.length || 1) - 1);
+    const entry = { id: newId(), cat: 'note', key: String(key || `메모 #${where}`).slice(0, 80), value, importance: 5, pinned: true, status: 'open', updatedAt: where, knownBy: [], due: '' };
+    memory.ledger.entries.push(entry);
+    return { entry, dup: false };
+}
+
+async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억할 것 추가' } = {}) {
+    if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return false; }
+    if (busy) { toastr.warning('코끼리가 작업 중이에요. 끝난 뒤에 다시 넣어 주세요.', APP_NAME); return false; }
+    const memory = getMemory(true);
+    pushHistory(memory, label);
+    const out = addMustRemember(memory, text, { key, at });
+    if (!out || out.dup) {
+        memory.history.pop();
+        if (out?.dup) toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
+        return false;
+    }
+    await ctx().saveMetadata();
+    refreshInjection();
+    updateStatus();
+    logActivity('compress', `꼭 기억할 것에 넣었어요 · ${out.entry.value.slice(0, 40)}`);
+    toastr.success('"꼭 기억할 것"에 넣었어요. 답변마다 AI에게 늘 전달돼요.', APP_NAME);
+    return true;
+}
+
+// Typed in from the 🐘 menu, the settings panel or the memory book.
+async function promptMustRemember(prefill = '', opts = {}) {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const value = await lmInput('꼭 기억할 것 추가', '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌거나 지워지지 않고, 답변마다 AI에게 늘 전달돼요. 짧고 분명하게 적을수록 좋아요.', prefill, { rows: 5, okButton: '넣기', cancelButton: '취소' });
+    if (value == null || !String(value).trim()) return false;
+    return saveMustRemember(value, opts);
+}
+
 async function pinMessage(id) {
     if (!hasChat()) return;
     const c = ctx();
@@ -89,7 +130,8 @@ async function pinMessage(id) {
     if (!text) return;
     const memory = getMemory(true);
     pushHistory(memory, '기억에 새기기');
-    memory.ledger.entries.push({ id: newId(), cat: 'note', key: `${msg.name || '메시지'} #${id}`, value: text, importance: 5, pinned: true, status: 'open', updatedAt: id, knownBy: [], due: '' });
+    const added = addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
+    if (added?.dup) { memory.history.pop(); toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME); return; }
     memory.events.push({ id: newId(), from: id, to: id, episodeId: null, text, characters: msg.name ? [msg.name] : [], place: '', items: [], keywords: [], when: '', importance: 5 });
     await c.saveMetadata();
     refreshInjection();

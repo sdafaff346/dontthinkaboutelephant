@@ -210,10 +210,220 @@ function statusRegex() {
     }
 }
 
-// All status bars in a message text, in order.
-function findStatusBars(text) {
+// ---- 이 채팅에 고정한 상태창 모양 (v2.2.0)
+// "상태창 자동 인식" looks at this chat's replies, finds the shapes that come back in many of them
+// (a custom tag, a <details> box, a code block, a bracketed line, labelled lines, lines between
+// rules) and offers each as a pattern. The one the user picks is kept in this chat's metadata
+// and wins over the global setting. It is matched against the reply as written (before HTML is
+// stripped), because many status windows are tags that a regex script turns into a box.
+const STATUS_PIN_KEY = 'lm_status_pin';
+
+function statusPin() {
+    const p = ctx().chatMetadata?.[STATUS_PIN_KEY];
+    return p && typeof p.pattern === 'string' && p.pattern.trim() ? p : null;
+}
+
+function statusPinRegex() {
+    const p = statusPin();
+    if (!p) return null;
+    try { return new RegExp(p.pattern, 'gim'); } catch { return null; }
+}
+
+function rawForStatus(text) {
+    let t = String(text ?? '');
+    if (t.includes(';base64,')) t = t.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/gi, '');
+    return removeBlocks(removeBlocks(t, 'think'), 'thinking');
+}
+
+function statusBodyText(body) {
+    let t = String(body ?? '');
+    if (/<[a-z!/]/i.test(t)) t = htmlToLines(removeBlocks(removeBlocks(t.replace(/<!--[\s\S]*?-->/g, ''), 'style'), 'script'));
+    return t.replace(/^```[^\n]*\n?|```\s*$/g, '').replace(/\n{2,}/g, '\n').trim();
+}
+
+function barsFromRegex(text, re, { html = false } = {}) {
+    const out = [];
+    for (const m of String(text).matchAll(re)) {
+        if (!m[0].trim()) continue;
+        const body = html ? statusBodyText(m[1] ?? m[0]) : (m[1] ?? m[0]).trim();
+        if (!body) continue;
+        const lines = body.split('\n').map(l => l.trim()).filter(Boolean);
+        const labelled = lines.length > 1 ? statusFromLabels(lines, 0) : null;
+        const fields = labelled ? labelled.bar : statusFields(lines.length > 1 ? lines.flatMap(splitStatusLine) : splitStatusLine(body.replace(/^[[【〔「『〈(（]\s*|\s*[\]】〕」』〉)）]$/g, '')));
+        out.push({ ...fields, raw: html ? body : m[0].trim() });
+        if (out.length >= 6) break;
+        if (!re.global) break;
+    }
+    return out;
+}
+
+const STATUS_PLAIN_TAGS = new Set('p br span div b i em strong u s small big font center hr a img ul ol li table thead tbody tr td th blockquote q code pre h1 h2 h3 h4 h5 h6 sup sub ruby rt rp mark del ins abbr cite kbd style script think thinking details summary section article header footer nav main figure figcaption audio video source iframe svg path g circle rect line polyline polygon text label input button select option textarea'.split(' '));
+const reEsc = (t) => String(t).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const STATUS_BRACKETS = { '[': ']', '【': '】', '〔': '〕', '「': '」', '『': '』', '〈': '〉', '(': ')', '（': '）', '<': '>' };
+
+// Shapes that come back in this chat's replies, most common first.
+function detectStatusFormats({ limit = 60 } = {}) {
+    const { chat } = ctx();
+    const msgs = [];
+    for (let i = chat.length - 1; i >= 0 && msgs.length < limit; i--) {
+        const m = chat[i];
+        if (!m || m.is_user || isQrMessage(m) || !m.mes) continue;
+        msgs.push({ i, text: rawForStatus(m.mes) });
+    }
+    const cands = new Map();
+    const add = (key, kind, label, pattern, i, body) => {
+        let c = cands.get(key);
+        if (!c) cands.set(key, c = { key, kind, label, pattern, hits: new Set(), sample: '', sampleAt: -1 });
+        c.hits.add(i);
+        if (i > c.sampleAt) { c.sampleAt = i; c.sample = body; }
+    };
+    for (const { i, text } of msgs) {
+        // <status>…</status>, <상태창>…</상태창>
+        for (const m of text.matchAll(/<([A-Za-z][\w:-]{0,40}|[가-힣][가-힣\w-]{0,20})(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/g)) {
+            const tag = m[1];
+            if (STATUS_PLAIN_TAGS.has(tag.toLowerCase()) || !m[2].trim() || m[2].length > 6000) continue;
+            add(`tag:${tag}`, 'tag', `<${tag}> 태그`, `<${reEsc(tag)}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${reEsc(tag)}\\s*>`, i, m[2]);
+        }
+        // <details><summary>상태창</summary>…</details>
+        for (const m of text.matchAll(/<details[^>]*>\s*<summary[^>]*>([\s\S]{1,80}?)<\/summary>([\s\S]*?)<\/details>/gi)) {
+            const title = statusBodyText(m[1]).replace(/\s+/g, ' ').trim();
+            if (!title || !m[2].trim()) continue;
+            add(`details:${title}`, 'details', `"${title}" 접는 상자`, `<details[^>]*>\\s*<summary[^>]*>[\\s\\S]{0,40}?${reEsc(m[1].trim())}[\\s\\S]{0,40}?<\\/summary>([\\s\\S]*?)<\\/details>`, i, m[2]);
+        }
+        // ```status … ```
+        for (const m of text.matchAll(/```([\w가-힣-]*)[^\n]*\n([\s\S]*?)```/g)) {
+            if (!m[2].trim() || m[2].length > 4000) continue;
+            const lang = m[1];
+            add(`fence:${lang}`, 'fence', lang ? `\`\`\`${lang} 코드 상자` : '코드 상자 (```)', lang ? `\`\`\`${reEsc(lang)}[^\\n]*\\n([\\s\\S]*?)\`\`\`` : '```[^\\n]*\\n([\\s\\S]*?)```', i, m[2]);
+        }
+        // Lines between two rules: ─── … ───
+        for (const m of text.matchAll(/^[ \t]*([─━═=~*\-])\1{2,}[ \t]*\n([\s\S]{4,1500}?)\n[ \t]*\1{3,}[ \t]*$/gm)) {
+            const ch = m[1];
+            add(`rule:${ch}`, 'rule', `${ch.repeat(3)} 줄 사이`, `^[ \\t]*${reEsc(ch)}{3,}[ \\t]*\\n([\\s\\S]{4,1500}?)\\n[ \\t]*${reEsc(ch)}{3,}[ \\t]*$`, i, m[2]);
+        }
+        const lines = text.split('\n');
+        for (let k = 0; k < lines.length; k++) {
+            const line = lines[k].trim();
+            // [ 오후 8:15 · 호그와트 → 병동 ]
+            const open = line[0];
+            const close = STATUS_BRACKETS[open];
+            if (close && line.endsWith(close) && line.length >= 10 && line.length <= 320 && !/^<\/?[a-z]/i.test(line)) {
+                const inner = line.slice(1, -1);
+                if (splitStatusLine(inner).length >= 2 || SB_CLOCK.test(inner) || SB_DATE.test(inner)) {
+                    add(`line:${open}`, 'line', `${open} … ${close} 한 줄`, `^[ \\t>*_]*${reEsc(open)}([^\\n]+)${reEsc(close)}[ \\t*_]*$`, i, line);
+                }
+            }
+            // 📅 날짜: … / 📍 장소: … (two or more labelled lines in a row)
+            const lm = lines[k].match(SB_LABEL);
+            if (lm && k + 1 < lines.length && SB_LABEL.test(lines[k + 1])) {
+                const first = sbClean(lm[1]);
+                if (!first || first.length > 12) continue;
+                let e = k;
+                while (e + 1 < lines.length && SB_LABEL.test(lines[e + 1]) && e - k < 14) e++;
+                add(`labels:${first}`, 'labels', `"${first}:"로 시작하는 줄 묶음`, `^([^\\n]*?${reEsc(first)}[*_\\s]*[:：][^\\n]*(?:\\n[^\\n]*[:：][^\\n]*){1,14})`, i, lines.slice(k, e + 1).join('\n'));
+                k = e;
+            }
+        }
+    }
+    const out = [];
+    for (const c of cands.values()) {
+        let re;
+        try { re = new RegExp(c.pattern, 'gim'); } catch { continue; }
+        const sampleMsg = chat[c.sampleAt];
+        const bars = sampleMsg ? barsFromRegex(rawForStatus(sampleMsg.mes), re, { html: true }) : [];
+        if (!bars.length) continue;
+        const bar = bars[bars.length - 1];
+        const fields = [bar.when, bar.place, bar.weather].filter(Boolean).length;
+        // A shape seen once in a long chat is a one-off, not a status window.
+        if (c.hits.size < Math.min(2, msgs.length)) continue;
+        out.push({ ...c, count: c.hits.size, total: msgs.length, bar, fields, score: c.hits.size * 10 + fields * 6 + (c.kind === 'labels' || c.kind === 'line' ? 0 : 2) });
+    }
+    out.sort((a, b) => b.score - a.score);
+    // One per kind of box first, so the list is not five versions of the same thing.
+    return out.slice(0, 6).map(({ hits, ...c }) => c);
+}
+
+async function pinStatusFormat(cand) {
+    const c = ctx();
+    if (!c.chatMetadata) return;
+    if (cand) c.chatMetadata[STATUS_PIN_KEY] = { pattern: cand.pattern, label: cand.label, at: Date.now() };
+    else delete c.chatMetadata[STATUS_PIN_KEY];
+    await (c.saveMetadata?.() ?? c.saveMetadataDebounced?.());
+    const memory = getMemory(false);
+    if (memory) delete memory.statusBar;
+    latestStatus(memory);
+    refreshInjection();
+    updateStatus();
+    renderStatusPinNote();
+    logActivity('settings', cand ? `이 채팅의 상태창을 ${cand.label} 모양으로 고정했어요` : '이 채팅의 상태창 고정을 풀었어요');
+}
+
+function renderStatusPinNote() {
+    const el = document.getElementById('lm_status_pin_note');
+    if (!el) return;
+    const pin = hasChat() ? statusPin() : null;
+    el.innerHTML = pin ? `이 채팅은 상태창을 <b>${esc(pin.label || '직접 고른')}</b> 모양으로 고정했어요` : '이 채팅의 답변을 보고 상태창 모양을 찾아서, 고르면 그 모양으로 고정해요';
+}
+
+async function openStatusDetect() {
+    const c = ctx();
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    if (getSettings().statusMode === 'off') return toastr.info('설정 → 요약 → 상태창 기억이 꺼져 있어요. 켜고 다시 눌러 주세요.', APP_NAME);
+    const wrap = document.createElement('div');
+    let popup = null;
+    const render = () => {
+        const found = detectStatusFormats();
+        const pin = statusPin();
+        const autoCount = (() => {
+            const { chat } = ctx();
+            let n = 0, total = 0;
+            for (let i = chat.length - 1; i >= 0 && total < 60; i--) {
+                const m = chat[i];
+                if (!m || m.is_user || isQrMessage(m) || !m.mes) continue;
+                total++;
+                try { if (findStatusBars(stripMessage(m.mes), { noPin: true }).length) n++; } catch { /* skip */ }
+            }
+            return { n, total };
+        })();
+        const fieldText = (bar) => [bar.when && `시간 ${bar.when}`, bar.place && `장소 ${bar.place}`, bar.weather && `날씨 ${bar.weather}`].filter(Boolean).join(' / ');
+        const card = (f, k) => {
+            const on = pin?.pattern === f.pattern;
+            return `<div class="lm-sd-card${on ? ' lm-sd-on' : ''}">
+  <div class="lm-sd-head"><b>${esc(f.label)}</b><span class="lm-sd-count">최근 답변 ${f.total}개 중 <b>${f.count}개</b></span></div>
+  <pre class="lm-sd-sample">${esc(statusBodyText(f.sample).slice(0, 360))}</pre>
+  <div class="lm-sd-foot"><span class="lm-hint">${fieldText(f.bar) ? `읽은 값: ${esc(fieldText(f.bar))}` : '시간·장소는 못 읽었지만 내용은 그대로 AI에게 알려 줘요'}</span>
+  ${on ? `<span class="lm-chip lm-chip-on">${icon('check')}고정됨</span>` : `<button type="button" class="menu_button lm-btn lm-btn-primary lm-sd-pin" data-k="${k}">이걸로 고정</button>`}</div>
+</div>`;
+        };
+        wrap.innerHTML = `<div class="lm-root lm-manager lm-status-detect"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>상태창 자동 인식</h3></div>
+  <p class="lm-hint lm-pane-intro">이 채팅의 최근 답변에서 되풀이되는 상태창 모양을 찾았어요. 맞는 것을 고르면 <b>이 채팅에서는 그 모양으로만</b> 상태창을 읽어요. 다른 채팅에는 영향이 없어요.</p>
+  ${pin ? `<div class="lm-sd-pinned">${icon('check')}<span>지금 고정: <b>${esc(pin.label || '직접 고른 모양')}</b></span><button type="button" class="lm-link-btn" id="lm_sd_unpin">고정 풀고 자동으로</button></div>` : `<div class="lm-sd-pinned lm-sd-auto"><span>지금은 자동으로 찾는 중 · 최근 답변 ${autoCount.total}개 중 ${autoCount.n}개에서 찾았어요</span></div>`}
+  ${found.length ? `<div class="lm-sd-list">${found.map(card).join('')}</div>` : `<div class="lm-empty">되풀이되는 상태창 모양을 찾지 못했어요. 답변이 몇 개 더 쌓인 뒤 다시 눌러 보세요. 모양이 특이하면 설정의 '직접 정한 모양 (정규식)'에 적을 수 있어요.</div>`}
+</div>`;
+        applyThemeMode(wrap.firstElementChild);
+        wrap.querySelectorAll('.lm-sd-pin').forEach(btn => btn.addEventListener('click', async () => {
+            const f = found[Number(btn.dataset.k)];
+            await pinStatusFormat(f);
+            toastr.success(`이 채팅의 상태창을 ${f.label} 모양으로 고정했어요.`, APP_NAME);
+            render();
+        }));
+        wrap.querySelector('#lm_sd_unpin')?.addEventListener('click', async () => {
+            await pinStatusFormat(null);
+            toastr.info('고정을 풀었어요. 다시 자동으로 찾아요.', APP_NAME);
+            render();
+        });
+    };
+    render();
+    popup = new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true });
+    await popup.show();
+}
+
+// All status bars in a message text, in order. raw is the message as written, for a pinned shape.
+function findStatusBars(text, { raw = null, noPin = false } = {}) {
     const s = getSettings();
     if (s.statusMode === 'off' || !text) return [];
+    const pinRe = noPin ? null : statusPinRegex();
+    if (pinRe) return barsFromRegex(rawForStatus(raw ?? text), pinRe, { html: true });
     const re = statusRegex();
     if (re) {
         const out = [];
@@ -243,7 +453,7 @@ function findStatusBars(text) {
 
 function statusSettingsKey() {
     const s = getSettings();
-    return `${s.statusMode}|${s.statusMode === 'custom' ? s.statusPattern : ''}|${s.stripHtml}`;
+    return `${s.statusMode}|${s.statusMode === 'custom' ? s.statusPattern : ''}|${s.stripHtml}|${statusPin()?.pattern || ''}`;
 }
 
 // Status bars of one chat message, cached per message text.
@@ -253,7 +463,7 @@ function messageStatusBars(msg) {
     let hit = STATUS_CACHE.get(msg);
     if (!hit || hit.mes !== msg.mes || hit.key !== key) {
         let bars = [];
-        try { bars = findStatusBars(stripMessage(msg.mes)); } catch (err) { console.warn(LOG_PREFIX, 'status bar read failed', err); }
+        try { bars = findStatusBars(stripMessage(msg.mes), { raw: msg.mes }); } catch (err) { console.warn(LOG_PREFIX, 'status bar read failed', err); }
         hit = { mes: msg.mes, key, bars };
         STATUS_CACHE.set(msg, hit);
     }
@@ -612,7 +822,8 @@ async function openStatusHistory() {
     </button>`;
     wrap.innerHTML = `<div class="lm-root lm-manager lm-statuslog"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>상태창 기록</h3></div>
   <p class="lm-hint lm-pane-intro">답변에 붙은 상태창을 그대로 읽어서 모아 둔 거예요. 가장 최근 상태창은 AI에게 알려 줘서 시간·날짜·장소가 이어지게 하고, 요약할 때 에피소드의 작중 시간으로 써요. API는 쓰지 않아요.</p>
-  ${latest ? `<div class="lm-status-latest"><span class="lm-field-label">가장 최근 상태창 · #${latest.at}</span><pre>${esc(latest.raw)}</pre><span class="lm-hint">읽은 값: ${esc([latest.when && `시간 ${latest.when}`, latest.place && `장소 ${latest.place}`, latest.weather && `날씨 ${latest.weather}`].filter(Boolean).join(' / ') || '없음')}</span></div>` : `<div class="lm-empty">이 채팅에서 상태창을 찾지 못했어요. 상태창 모양이 특이하면 설정 → 요약 → 상태창 기억을 '직접 정한 모양으로 찾기'로 바꾸고 정규식을 적어 주세요.</div>`}
+  <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_status_detect">${icon('search')}<span>상태창 자동 인식</span></button><span class="lm-hint">${statusPin() ? `이 채팅은 상태창을 <b>${esc(statusPin().label || '직접 고른')}</b> 모양으로 고정했어요` : '잘못 읽거나 못 찾으면 눌러서 모양을 골라 고정해요'}</span></div>
+  ${latest ? `<div class="lm-status-latest"><span class="lm-field-label">가장 최근 상태창 · #${latest.at}</span><pre>${esc(latest.raw)}</pre><span class="lm-hint">읽은 값: ${esc([latest.when && `시간 ${latest.when}`, latest.place && `장소 ${latest.place}`, latest.weather && `날씨 ${latest.weather}`].filter(Boolean).join(' / ') || '없음')}</span></div>` : `<div class="lm-empty">이 채팅에서 상태창을 찾지 못했어요. 위의 <b>상태창 자동 인식</b>을 눌러 보세요.</div>`}
   ${nodes && rows.length ? `<div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_status_fill">${icon('rotate')}<span>지난 요약의 작중 시간 채우기</span></button><span class="lm-hint">이미 만든 에피소드·챕터의 작중 시간을 상태창 기준으로 다시 적어요. 연표가 정확해져요</span></div>` : ''}
   ${rows.length ? `<div class="lm-status-list">${rows.slice(-300).reverse().map(row).join('')}</div>` : ''}
 </div>`;
@@ -622,6 +833,10 @@ async function openStatusHistory() {
         await popup.completeCancelled();
         jumpToMessage(Number(btn.dataset.jump));
     }));
+    wrap.querySelector('#lm_status_detect')?.addEventListener('click', async () => {
+        await popup.completeCancelled();
+        openStatusDetect();
+    });
     wrap.querySelector('#lm_status_fill')?.addEventListener('click', async (e) => {
         const mem = getMemory(false);
         if (!mem) return;

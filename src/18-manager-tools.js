@@ -418,7 +418,8 @@ function managerHtml(memory) {
         .map(a => `
 <article class="lm-result lm-arch lm-item" data-archive-id="${esc(a.id)}">
   <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
-  <p><b>${esc(a.title)}</b><br>${esc(a.text)}</p>
+  <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span></p>
+  <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </article>`).join('');
     const frameModes = Object.entries(FRAME_MODES).map(([value, label]) => {
         const [name, desc] = label.split(' (');
@@ -565,9 +566,14 @@ function managerHtml(memory) {
   </section>
 
   <section class="lm-pane" data-lm-pane="ledger" role="tabpanel">
+    <div class="lm-remember-callout">
+      <div class="lm-remember-callout-text"><b>${icon('pin')}꼭 기억할 것 <span id="lm_note_count">${memory.ledger.entries.filter(e => e.cat === 'note').length}</span>개</b><span class="lm-hint">절대 잊으면 안 되는 것을 적어 두면 요약·정리를 해도 그대로 남고, 답변마다 AI에게 늘 전달돼요. 타임라인·사건·보관함 카드의 '꼭 기억할 것으로' 버튼으로도 넣을 수 있어요.</span></div>
+      <button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_note_add">${icon('plus')}<span>추가</span></button>
+    </div>
     <div class="lm-wiki-tools">
       ${tool('lm_relmap', 'graph', '관계도 보기', '', '관계 항목을 드라마 인물 관계도처럼 그려요')}
       ${getSettings().statusMode !== 'off' ? tool('lm_statuslog', 'calendar', '상태창 기록', '', '답변에서 읽은 상태창을 모아 봐요') : ''}
+      ${getSettings().statusMode !== 'off' ? tool('lm_statusdetect', 'search', '상태창 자동 인식', '', '이 채팅의 상태창 모양을 찾아 고정해요') : ''}
     </div>
     ${(() => {
         const bar = getSettings().statusMode !== 'off' ? latestStatus(memory) : null;
@@ -1131,6 +1137,49 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             }
             return;
         }
+        // v2.2.0: a summary, an event or an archived note goes into "꼭 기억할 것" (in this draft;
+        // it is kept when the memory book is saved).
+        const toNote = event.target.closest('.lm-to-note');
+        const noteAdd = event.target.closest('#lm_note_add');
+        if (toNote || noteAdd) {
+            let text = '';
+            let key = '';
+            const card = toNote?.closest('.lm-item');
+            if (card?.matches('.lm-node')) {
+                text = card.querySelector('.lm-text')?.value || '';
+                key = `요약 ${card.querySelector('.lm-range')?.textContent || ''}`.trim();
+            } else if (card?.matches('.lm-event')) {
+                text = card.querySelector('.lm-text')?.value || '';
+                key = `사건 ${card.querySelector('.lm-range')?.textContent || ''}`.trim();
+            } else if (card?.matches('.lm-arch')) {
+                text = card.querySelector('.lm-arch-text')?.textContent || '';
+                key = `보관 ${card.querySelector('.lm-range')?.textContent || ''}`.trim();
+            }
+            const value = await lmInput(toNote ? '꼭 기억할 것으로 넣기' : '꼭 기억할 것 추가',
+                toNote ? '필요한 부분만 남기고 다듬어 주세요. 짧고 분명할수록 좋아요. 요약·정리를 해도 바뀌지 않고 답변마다 AI에게 늘 전달돼요.' : '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌지 않고 답변마다 AI에게 늘 전달돼요.',
+                text.trim().slice(0, 1500), { rows: 6, okButton: '넣기', cancelButton: '취소' });
+            const v = String(value ?? '').trim();
+            if (!v) return;
+            const list = root.querySelector('.lm-group[data-cat="note"] .lm-group-list');
+            const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+            if (list && [...list.querySelectorAll('.lm-val')].some(t => norm(t.value) === norm(v))) {
+                toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
+                return;
+            }
+            const entry = { id: newId(), cat: 'note', key: key || `메모 #${Math.max(0, ctx().chat.length - 1)}`, value: v, importance: 5, pinned: true, status: 'open', knownBy: [], due: '' };
+            list?.insertAdjacentHTML('beforeend', entryRow(entry));
+            const n = list ? list.querySelectorAll('.lm-entry').length : 0;
+            const cnt = root.querySelector('.lm-group[data-cat="note"] .lm-group-head .lm-count');
+            if (cnt) cnt.textContent = String(n);
+            const top = root.querySelector('#lm_note_count');
+            if (top) top.textContent = String(n);
+            if (toNote) {
+                toNote.disabled = true;
+                toNote.innerHTML = `${icon('check')}꼭 기억할 것에 넣음`;
+            }
+            toastr.success('기록부 › 꼭 기억할 것에 넣었어요. 아래 저장을 누르면 반영돼요.', APP_NAME);
+            return;
+        }
         const add = event.target.closest('.lm-add-entry');
         if (add) {
             const cat = add.dataset.cat;
@@ -1264,6 +1313,12 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_canon_pick':
                 await saveThen(async () => {
                     await runCanonPick();
+                    openManager({ tab: 'ledger' });
+                });
+                break;
+            case 'lm_statusdetect':
+                await saveThen(async () => {
+                    await openStatusDetect();
                     openManager({ tab: 'ledger' });
                 });
                 break;
