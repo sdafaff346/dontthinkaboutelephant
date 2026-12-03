@@ -603,7 +603,7 @@ function managerHtml(memory) {
       ${wikiPages.length && needsTranslation(memory) ? `<button type="button" class="lm-toolbtn" data-ko-scope="wiki" title="위키만 한국어로 번역해서 읽어요">${icon('wiki')}<span>한국어로</span></button>` : ''}
       ${wikiPages.length ? tool('lm_wiki_reset', 'reset', '위키 초기화', 'lm-toolbtn-danger', '위키 문서를 모두 지워요. 기록부와 사건은 그대로예요') : ''}
     </div>
-    <p class="lm-hint lm-pane-intro">기록부와 사건을 바탕으로 인물, 장소, 물건을 문서로 정리해요.${memory.wiki?.updatedAt ? ` 마지막 정리: ${new Date(memory.wiki.updatedAt).toLocaleString()}` : ''}</p>
+    <p class="lm-hint lm-pane-intro">기록부와 사건을 바탕으로 인물, 장소, 물건을 문서로 정리해요.${memory.wiki?.updatedAt ? ` 마지막 정리: ${new Date(memory.wiki.updatedAt).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}` : ''}</p>
     ${wikiPages.length ? `<div class="lm-search">${icon('search')}<input class="text_pole lm-filter" id="lm_wiki_filter" placeholder="위키 찾기" aria-label="위키 찾기"></div>${bulkBar('wiki')}` : ''}
     <div id="lm_wiki" class="lm-list">${wikiPages.map(wikiPageHtml).join('') || '<div class="lm-empty">아직 위키가 없어요. 위키 만들기를 눌러 정리해 보세요.</div>'}</div>
   </section>

@@ -4,7 +4,7 @@
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.1.0';
+const EXT_VERSION = '2.1.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -590,7 +590,7 @@ function askPanelHtml(memory) {
     return `
 <div class="lm-ask">
   <form class="lm-ask-row" id="lm_ask_form">
-    <input class="text_pole" id="lm_ask_input" placeholder="예: 레온이랑 처음 만난 게 언제였지?" autocomplete="off" aria-label="질문">
+    <input class="text_pole" id="lm_ask_input" placeholder="예: 처음 만난 게 언제지?" autocomplete="off" aria-label="질문">
     <button type="submit" class="menu_button lm-btn lm-btn-primary" id="lm_ask_btn">${icon('ask')}<span>묻기</span></button>
   </form>
   <p class="lm-hint">기억과 로어북을 찾아서 언제, 무슨 일이 있었는지 알려줘요. #번호를 누르면 그 메시지로 이동해요.</p>
