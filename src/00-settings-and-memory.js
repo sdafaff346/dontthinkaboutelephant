@@ -209,6 +209,8 @@ const defaultSettings = Object.freeze({
     checkDoubleCheck: true,
     verifySummaries: 'off',
     hooksEnabled: true,
+    lockerEnabled: true,
+    lockerInject: true,
     autoIndex: true,
     loreEnabled: true,
     loreUseCharacter: true,

@@ -69,7 +69,7 @@ const { load, makeChat } = require('./harness');
     const svg = T.relationSvg(g);
     assert.ok(svg.includes('애증') && svg.includes('죄책감'), 'captions drawn on the lines');
     assert.ok(svg.includes('tone-love') && svg.includes('lm-rel-tag'), 'colored by kind');
-    assert.ok(T.relationCards(g).includes('lm-rel-wire-tag'), 'A ──caption──▶ B rows');
+    assert.ok(T.relationCards(g).includes('lm-rel-cap'), 'caption shown as a heading in each row');
     assert.strictEqual(T.edgeLabel({ label: '', tone: 'rival', value: 'x' }), '라이벌', 'kind as fallback caption');
     const html = T.managerHtml(m);
     assert.ok(html.includes('data-lm-tab="shifts"') && html.includes('data-lm-pane="shifts"'), '관계·변화 tab');

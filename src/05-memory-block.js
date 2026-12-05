@@ -361,6 +361,8 @@ function buildNowText(memory) {
     if (secrets) lines.push(secrets);
     const address = addressNowText(memory);
     if (address) lines.push(address);
+    const belongings = belongingsNowText(memory);
+    if (belongings) lines.push(belongings);
     const threads = memory.ledger.entries.filter(e => e.cat === 'thread' && e.status !== 'closed').sort((a, b) => b.importance - a.importance).slice(0, 6).map(e => e.key);
     if (threads.length) lines.push(`${stale ? `Open threads as of message #${at} (some may have been settled since; do not restart them)` : 'Open threads'}: ${threads.join('; ')}`);
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
@@ -409,6 +411,8 @@ function buildAnchorText(memory) {
         const voiced = (memory.cast || []).filter(m => m.speech && (present.has(normName(m.name)) || memory.cast.length <= 2)).slice(0, 3);
         if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
     }
+    const belongings = belongingsNowText(memory);
+    if (belongings) bits.push(belongings);
     if (!bits.length && !memory.timeline.length && !memory.saga.text) return '';
     return `[Continuity check: stay consistent with <story_memory>. ${bits.join(' / ')}]`;
 }

@@ -520,6 +520,8 @@ function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situ
             if (e.knownBy?.length) extra.push(`known only by: ${e.knownBy.join(', ')}`);
             if (e.due) extra.push(`due: ${e.due}`);
             if (e.status === 'closed') extra.push('resolved');
+            if (e.cat === 'item' && e.gone) extra.push(`gone${e.trail?.length && e.trail[e.trail.length - 1].how ? `: ${e.trail[e.trail.length - 1].how}` : ''}`);
+            else if (e.cat === 'item' && e.holder) extra.push(`held by ${e.holder}`);
             const tag = e.cat === 'relation' && e.label ? ` [${e.label}]` : '';
             return `- ${e.key}${tag}: ${e.value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
         }).join('\n')}`);

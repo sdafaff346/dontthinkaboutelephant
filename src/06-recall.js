@@ -60,6 +60,7 @@ function eventEmbedText(e) {
     if (asList(e.items).length) bits.push(`Items: ${asList(e.items).join(', ')}`);
     if (asList(e.keywords).length) bits.push(`Keywords: ${asList(e.keywords).join(', ')}`);
     if (asList(e.tags).length) bits.push(`Tags: ${asList(e.tags).join(', ')}`);
+    if (e.mail) bits.push(`Message ${[e.mail.from, e.mail.to].filter(Boolean).join(' -> ')}${e.mail.quote ? `: "${e.mail.quote}"` : ''}`);
     return bits.join(' | ');
 }
 
@@ -71,7 +72,7 @@ function buildCorpus(memory) {
         // would break the list sent to the AI.
         if (!e || typeof e.text !== 'string' || !e.text.trim()) continue;
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.mail?.quote ? `${e.text} (${e.mail.from || '?'} -> ${e.mail.to || '?'}: "${e.mail.quote}")` : e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
     }
     // Summaries in the timeline. With layered memory the older ones are not in the always-on
     // block, so recall brings them back when the scene is about them; the ones in the block are
