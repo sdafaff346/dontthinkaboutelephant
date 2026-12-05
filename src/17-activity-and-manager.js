@@ -303,7 +303,7 @@ function lastInjectionHtml() {
     const li = lastInjection;
     const chatId = ctx().getCurrentChatId?.() ?? null;
     if (!li || li.chatId !== chatId) {
-        return `<section class="lm-peek lm-last-inj"><header><b>지난 답변에 넣은 기억</b></header><p class="lm-hint">이 채팅에서 아직 답변을 받지 않았어요. 답변을 한 번 받으면 무엇을 넣었는지 여기에 보여줘요.</p></section>`;
+        return `<section class="lm-peek lm-last-inj"><header><b>지난 답변에 넣은 기억</b></header><p class="lm-hint">이 채팅에서 아직 답변을 받지 않았어요. 답변을 한 번 받으면 무엇을 넣었는지 여기에 보여줘요.</p>${cacheCheckHtml()}</section>`;
     }
     const time = new Date(li.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const row = (name, tokens, note = '') => `<div class="lm-inj-row"><span class="lm-inj-name">${name}</span><span class="lm-chip">${tokens ? `약 ${tokens.toLocaleString()}토큰` : '없음'}</span>${note ? `<span class="lm-hint">${note}</span>` : ''}</div>`;
@@ -316,6 +316,7 @@ function lastInjectionHtml() {
       </li>`).join('');
     return `<section class="lm-peek lm-last-inj">
       <header><b>지난 답변에 넣은 기억</b><span class="lm-chip">${time}</span>${li.mode === 'macro' ? '<span class="lm-chip">매크로 자리에</span>' : ''}</header>
+      ${cacheCheckHtml()}
       ${row('핵심 기억 (항상)', li.main.tokens, li.main.earlier ? `최근 요약 ${li.main.core}개는 전문, 옛 요약 ${li.main.earlier}개는 제목만` : '')}
       ${sections ? `<p class="lm-hint lm-inj-sections">${sections}</p>` : ''}
       ${row('현재 상태 리마인더', li.anchor.tokens)}
