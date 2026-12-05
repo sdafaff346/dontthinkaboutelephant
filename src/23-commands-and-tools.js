@@ -35,6 +35,7 @@ function registerCommands() {
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
     simple('lm-status-detect', '이 채팅의 상태창 모양을 자동으로 찾고, 고르면 이 채팅에 고정합니다.', () => { openStatusDetect(); return ''; });
     simple('lm-relations', '기록부의 관계 항목으로 인물 관계도를 그립니다.', () => { openRelationMap(); return ''; });
+    simple('lm-locker', '물건과 이야기 속 편지·문자를 사람별로 모아 둔 사물함을 엽니다.', () => { openLocker(); return ''; });
     simple('lm-merge', '다른 채팅이나 파일의 기억을 지금 기억에 합칩니다.', async () => { await openMerge(); return ''; });
     simple('lm-compare', '같은 대화를 두 지시문 방식으로 요약해 비교합니다.', async () => { await compareStyles(); return ''; });
     simple('lm-verify', '최근 요약을 원본과 대조해서 틀린 곳을 찾습니다. <code>/lm-verify 5</code> 처럼 개수를 줄 수 있어요.', async (v) => { await runVerify({ last: clampInt(v, 1, 50, 3) }); return ''; });

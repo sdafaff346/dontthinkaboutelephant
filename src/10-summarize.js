@@ -9,6 +9,15 @@ Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, in
 Extract as many events as actually happened (zero for pure small talk, several for eventful scenes). Make each event self-contained: name the characters instead of using pronouns, so it is understandable on its own months later.
 `;
 
+// v2.4.0 사물함: an event that is a written or recorded message inside the story carries it.
+function eventsMailNote() {
+    return `If an event is a message written, sent, received or read inside the story (a letter, text or chat message, note, card, e-mail, voicemail, call), add "message":{"kind":"letter|text|note|card|email|call|other","from":"<sender>","to":"<recipient>","quote":"<its most important line, copied exactly, character for character, in its original language, under 160 characters>"}. Use ${ctx().name1 || 'the user'} for the user's character. In a story told through a chat app or phone, give "message" only to messages with lasting weight (a promise, confession, address, plan or secret), not to everyday chatting.
+`;
+}
+
+// v2.4.0 사물함: who holds each item, and how it moved, so the items can be shown per person.
+const ITEM_FIELDS_NOTE = 'For cat "item" also give "holder" (who has it now: a character name exactly as written, the user\'s character by name, or a place such as "party stash" or "Kang\'s room") and "type" (one of weapon, gift, letter, key, money, clothing, food, tool, keepsake, other). When it changed hands give "prev" (who had it before) and "how" (one English word: gift, bought, found, stolen, lent, returned, made, traded, took, received). When it is used up, lost, eaten, broken or destroyed, keep the entry and give "gone":true with "how" (lost, used, eaten, broken, destroyed) instead of deleting it. One entry per object: reuse the key already in <current_ledger> for the same object, even if the story calls it something else.';
+
 function voicesFormat() {
     const { name1 } = ctx();
     return `
@@ -77,10 +86,11 @@ summary:
 Kang found Rin at the harbor warehouse and gave back the letter he had taken. Rin read it, burned it, and told him she would not forgive him yet. Kang promised to bring her the key by the next full moon.
 </episode>`, `<ledger>
 [{"op":"set","cat":"relation","key":"Kang -> Rin","value":"Wants her forgiveness; calls her by name, polite speech.",${s.changesEnabled ? '"label":"guilty ex-partner","tone":"complicated",' : ''}"importance":3},
-{"op":"set","cat":"thread","key":"Kang's promise","value":"Kang must bring Rin the key.","due":"next full moon","importance":4}]
+{"op":"set","cat":"thread","key":"Kang's promise","value":"Kang must bring Rin the key.","due":"next full moon","importance":4}${s.lockerEnabled ? `,
+{"op":"set","cat":"item","key":"stolen letter","value":"The letter Kang took from Rin; she burned it after reading.","holder":"Rin","prev":"Kang","how":"returned","type":"letter","gone":true,"importance":3}` : ''}]
 </ledger>`];
     if (s.eventsEnabled) parts.push(`<events>
-[{"text":"Kang returned the stolen letter to Rin at the harbor warehouse, and Rin burned it.","when":"Day 4, night","characters":["Kang","Rin"],"place":"harbor warehouse","items":["letter"],"keywords":["letter","burned"],"importance":3}]
+[{"text":"Kang returned the stolen letter to Rin at the harbor warehouse, and Rin burned it.","when":"Day 4, night","characters":["Kang","Rin"],"place":"harbor warehouse","items":["letter"],"keywords":["letter","burned"],"importance":3${s.lockerEnabled ? ',"message":{"kind":"letter","from":"Kang","to":"Rin","quote":"I took it because I was afraid of losing you."}' : ''}}]
 </events>`);
     if (s.changesEnabled) parts.push(`<changes>
 [{"kind":"emotion","who":"Rin","toward":"Kang","from":"cold anger","to":"wary, half-softened","why":"He returned the letter on his own."}]
@@ -125,12 +135,13 @@ Keep the labels title / when / importance / keywords / summary in English exactl
 <ledger>
 [JSON array of update operations]
 </ledger>
-${s.eventsEnabled ? EVENTS_FORMAT : ''}${s.changesEnabled ? CHANGES_FORMAT : ''}${s.voiceEnabled ? voicesFormat() : ''}${s.hooksEnabled ? hooksFormat() : ''}
+${s.eventsEnabled ? EVENTS_FORMAT + (s.lockerEnabled ? eventsMailNote() : '') : ''}${s.changesEnabled ? CHANGES_FORMAT : ''}${s.voiceEnabled ? voicesFormat() : ''}${s.hooksEnabled ? hooksFormat() : ''}
 The ledger is a structured fact sheet (shown as <current_ledger>). Operations:
 {"op":"set","cat":"<category>","key":"<entity or short label>","value":"<concise current fact>","importance":<1-5>}
   Creates or replaces the entry with this cat + key. Write the complete updated value, merging old and new information.
   Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline.${s.changesEnabled ? `
-  For cat "relation" also give "label" and "tone". ${relationLabelGuide()} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}
+  For cat "relation" also give "label" and "tone". ${relationLabelGuide()} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}${s.lockerEnabled ? `
+  ${ITEM_FIELDS_NOTE}` : ''}
 {"op":"close","cat":"thread","key":"<key>"}  Marks a thread or promise as resolved.
 {"op":"delete","cat":"<category>","key":"<key>"}  Removes an entry that is no longer true or relevant.
 {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}  The situation at the END of this transcript.
@@ -267,8 +278,9 @@ function applyLedgerOps(memory, ops, atIndex) {
     if (!Array.isArray(ops)) return 0;
     let applied = 0;
     const entries = memory.ledger.entries;
-    const same = (cat, a, b) => (cat === 'relation' ? relationKey(a) : String(a)).toLowerCase() === String(b).toLowerCase();
-    const find = (cat, key) => entries.find(e => e.cat === cat && same(cat, e.key, key));
+    const same = (cat, a, b) => (cat === 'relation' ? relationKey(a) : String(a)).toLowerCase() === String(b).toLowerCase()
+        || (cat === 'item' && itemKeyNorm(a) && itemKeyNorm(a) === itemKeyNorm(b));
+    const find = (cat, key) => entries.find(e => e.cat === cat && (same(cat, e.key, key) || (cat === 'item' && (e.aliases || []).some(a => same(cat, a, key)))));
     for (const op of ops) {
         if (!op || typeof op !== 'object') continue;
         const kind = ledgerOpKind(op);
@@ -301,6 +313,7 @@ function applyLedgerOps(memory, ops, atIndex) {
                 if (due !== null) existing.due = due;
                 if (rel.label) existing.label = rel.label;
                 if (rel.tone) existing.tone = rel.tone;
+                if (cat === 'item') applyItemFields(existing, op, atIndex);
             } else {
                 entries.push({
                     id: newId(),
@@ -316,6 +329,7 @@ function applyLedgerOps(memory, ops, atIndex) {
                     ...(rel.label ? { label: rel.label } : {}),
                     ...(rel.tone ? { tone: rel.tone } : {}),
                 });
+                if (cat === 'item') applyItemFields(entries[entries.length - 1], op, atIndex);
             }
             applied++;
         } else if (kind === 'close' && existing) {
@@ -469,16 +483,23 @@ function parseEvents(block) {
             tags: toList(e.tags).slice(0, 6),
             when: String(e.when || '').trim().slice(0, 80),
             importance: clampInt(e.importance, 1, 5, 3),
+            ...(getSettings().lockerEnabled && normMail(e.message ?? e.mail) ? { mail: normMail(e.message ?? e.mail) } : {}),
         }));
 }
 
 function addEvents(memory, events, batch, episodeId) {
-    for (const e of events) {
+    const source = Array.isArray(batch?.lines) ? batch.lines.join('\n') : '';
+    for (let e of events) {
+        // A message's line must really be in the transcript: a translated or made-up line is dropped
+        // and the card shows the event text instead.
+        if (e.mail?.quote && source && !quoteFound(e.mail.quote, source)) e = { ...e, mail: { ...e.mail, quote: '' } };
         memory.events.push({ id: newId(), from: batch.from, to: batch.to, episodeId, ...e });
     }
     const max = getSettings().eventMax;
     if (memory.events.length > max) {
-        const ranked = [...memory.events].sort((a, b) => (a.importance - b.importance) || (a.from - b.from));
+        // Messages in the 사물함 are kept longer than plain events of the same weight.
+        const weight = (e) => (e.importance || 3) + (e.mail ? 2 : 0);
+        const ranked = [...memory.events].sort((a, b) => (weight(a) - weight(b)) || (a.from - b.from));
         const drop = new Set(ranked.slice(0, memory.events.length - max).map(e => e.id));
         memory.events = memory.events.filter(e => !drop.has(e.id));
     }

@@ -471,6 +471,7 @@ function managerHtml(memory) {
     ${tab('events', 'events', '사건', memory.events.length)}
     ${tab('wiki', 'wiki', '위키', wikiPages.length)}
     ${tab('ask', 'ask', '질문')}
+    ${getSettings().lockerEnabled ? tab('locker', 'locker', '사물함', memory.ledger.entries.filter(e => e.cat === 'item' && !e.gone).length + memory.events.filter(e => e.mail).length || null) : ''}
     ${tab('archive', 'archive', '보관함', memory.archive.length)}
   </div>
 
@@ -617,6 +618,8 @@ function managerHtml(memory) {
   <section class="lm-pane" data-lm-pane="ask" role="tabpanel">
     ${askPanelHtml(memory)}
   </section>
+
+  ${getSettings().lockerEnabled ? `<section class="lm-pane" data-lm-pane="locker" role="tabpanel">${lockerTabHtml(memory)}</section>` : ''}
 
   <section class="lm-pane" data-lm-pane="archive" role="tabpanel">
     <p class="lm-hint lm-pane-intro">압축하면서 줄어든 옛 요약이에요. 회상 검색에 쓰이고, 최근 100개를 보여줘요.</p>
@@ -1278,7 +1281,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -1303,6 +1306,10 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_relmap':
             case 'lm_relmap_big':
                 await openRelationMap(collectManager(root, memory));
+                break;
+            case 'lm_open_locker':
+                // The locker saves on its own, so the manager's edits are saved first.
+                await saveThen(async () => openLocker());
                 break;
             case 'lm_find_shifts':
                 await saveThen(async () => {

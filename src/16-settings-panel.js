@@ -337,6 +337,8 @@ function settingsHtml() {
           ${checkRow('addressEnabled', '호칭 기억', '캐릭터가 자기를 부르는 말(보쿠·오레·와타시·저…)과 남을 부르는 말(오마에·키미·○○ 군·애칭·별명)을 대사에서 모아 지키게 해요. 캐해 보존이 켜져 있어야 해요')}
           ${checkRow('previewBeforeSave', '저장 전에 미리보기', '직접 압축할 때마다 결과를 보고 고치거나 다시 요약해요. 자동 압축은 대화가 끊기지 않게 바로 저장해요')}
           ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약을 원본과 한 번 더 대조해서 지어낸 내용이나 빠진 중요 장면을 찾아요. 구간마다 API를 한 번 더 써요')}
+          ${checkRow('lockerEnabled', '사물함 (물건·편지)', '요약할 때 중요 물건을 누가 가졌는지, 누구에게 넘어갔는지, 이야기 속 편지·문자를 같이 적어 사람별로 모아 봐요. 🐘 메뉴 → 사물함')}
+          ${checkRow('lockerInject', '지금 가진 물건을 AI에게 알려주기', '장면에 있는 인물이 지금 가진 중요 물건을 답변 바로 앞에 짧게 넣어요. 없는 물건을 꺼내거나 넘긴 물건을 다시 쓰는 실수를 줄여요. 사물함이 켜져 있어야 해요')}
           ${checkRow('hooksEnabled', '복선 추적', '나중에 회수될 암시·수수께끼·약속을 따로 모아 두고, 안 풀린 것은 AI가 잊지 않게 알려줘요. 기억장 → 복선 탭')}
           ${advanced(`
             ${numberRow('batchTokens', '한 구간 최대 토큰', 1000, 2000000, '요약 모델이 감당하는 만큼 크게 잡으면 호출이 줄어요')}

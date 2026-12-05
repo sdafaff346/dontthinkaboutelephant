@@ -564,27 +564,71 @@ function origName(shown, orig) {
     return orig && orig !== shown ? `<small class="lm-rel-orig" lang="">${esc(orig)}</small>` : '';
 }
 
-// In the manager each card can jump to its ledger entry; the popup has no ledger to jump to.
+// A description often starts with "[a caption]" the model wrote. The card shows the caption on
+// its own line, so the copy at the front is left out (it is kept when there is no caption).
+const REL_LEAD = /^\s*[\[［【「]([^\]］】」\n]{1,40})[\]］】」]\s*/;
+function relCardParts(e) {
+    const value = String(e.value || '');
+    const lead = value.match(REL_LEAD);
+    const kind = e.tone && e.tone !== 'other';
+    const caption = e.label || (lead ? lead[1].trim() : '') || (kind ? REL_TONES[e.tone] : '');
+    const text = lead && caption ? value.slice(lead[0].length) : value;
+    return { caption, text: text.trim() || value };
+}
+
+// "관계 한눈에": one card for each pair of people; each line between them (A → B, B → A) is a
+// row with its caption as a heading, the description cut at three lines, and the kind below.
+// In the manager each row can jump to its ledger entry; the popup has no ledger to jump to.
 function relationCards(graph, { editable = false } = {}) {
-    return graph.edges.map((e, i) => {
-        const tone = e.tone || 'other';
-        const text = edgeLabel(e);
+    const groups = new Map();
+    graph.edges.forEach((e, i) => {
+        const k = [e.ka, e.kb].sort().join('\u0000');
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push({ e, i });
+    });
+    return [...groups.values()].map(list => {
+        const f = list[0].e;
+        const two = list.length > 1;
+        const mark = (e) => e.both ? '⇄' : '→';
+        const rows = list.map(({ e, i }) => {
+            const tone = e.tone || 'other';
+            const { caption, text } = relCardParts(e);
+            // When the kind is already the heading, it is not repeated below.
+            const kindShown = caption !== REL_TONES[tone];
+            const chips = `${e.importance >= 4 ? '<span class="lm-chip lm-chip-imp">중요</span>' : ''}${e.closed ? '<span class="lm-chip">끝난 관계</span>' : ''}`;
+            const foot = kindShown || chips || editable;
+            return `
+  <section class="lm-rel-row tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}">
+    ${two ? `<div class="lm-rel-dir"><span>${esc(e.a)}</span> <i aria-label="${e.both ? '서로' : '에게'}">${mark(e)}</i> <span>${esc(e.b)}</span></div>` : ''}
+    ${caption ? `<div class="lm-rel-cap">${relIconSvg(tone, 14)}<span>${esc(caption)}</span></div>` : ''}
+    <p class="lm-rel-text">${esc(text)}</p>
+    <button type="button" class="lm-link-btn lm-rel-more-btn" aria-expanded="false" hidden>더 보기</button>
+    ${foot ? `<div class="lm-rel-foot">
+      ${kindShown ? `<span class="lm-rel-kind">${relIconSvg(tone, 12)}${esc(REL_TONES[tone])}</span>` : ''}
+      ${chips}
+      <span class="lm-spacer"></span>
+      ${editable ? `<button type="button" class="lm-link-btn lm-rel-edit-btn" data-edit-entry="${esc(e.id)}">${icon('feather')}<span>고치기</span></button>` : ''}
+    </div>` : ''}
+  </section>`;
+        }).join('');
+        const both = two || f.both;
         return `
-<article class="lm-rel-card tone-${tone}${e.closed ? ' closed' : ''}" data-edge="${i}" data-a="${esc(e.ka)}" data-b="${esc(e.kb)}">
-  <div class="lm-rel-pair">
-    <b>${esc(e.a)}${origName(e.a, e.origA)}</b>
-    <span class="lm-rel-wire" aria-hidden="true"><span class="lm-rel-wire-line"></span>${text ? `<span class="lm-rel-wire-tag">${relIconSvg(tone, 12)}<span>${esc(text)}</span></span>` : ''}<span class="lm-rel-wire-line"></span><span class="lm-rel-wire-head">${e.both ? '⇄' : '▶'}</span></span>
-    <b>${esc(e.b)}${origName(e.b, e.origB)}</b>
-  </div>
-  <p>${esc(e.value)}</p>
-  <div class="lm-rel-foot">
-    <span class="lm-rel-kind">${esc(REL_TONES[tone])}</span>
-    ${e.importance >= 4 ? '<span class="lm-chip lm-chip-imp">중요</span>' : ''}${e.closed ? '<span class="lm-chip">끝난 관계</span>' : ''}
-    <span class="lm-spacer"></span>
-    ${editable ? `<button type="button" class="lm-link-btn lm-rel-edit-btn" data-edit-entry="${esc(e.id)}">${icon('feather')}<span>고치기</span></button>` : ''}
-  </div>
+<article class="lm-rel-card" data-a="${esc(f.ka)}" data-b="${esc(f.kb)}" data-edges="${list.map(x => x.i).join(' ')}">
+  <div class="lm-rel-pair"><b>${esc(f.a)}${origName(f.a, f.origA)}</b><span class="lm-rel-pair-mark" aria-label="${both ? '서로' : '에게'}">${both ? '⇄' : '→'}</span><b>${esc(f.b)}${origName(f.b, f.origB)}</b>${two ? `<span class="lm-count" title="관계 ${list.length}개">${list.length}</span>` : ''}</div>${rows}
 </article>`;
     }).join('');
+}
+
+// "더 보기" only where the three lines actually cut the description. The tab may be hidden when
+// the cards are made, so this runs again once they can be measured.
+function fitRelMore(root) {
+    root.querySelectorAll('.lm-rel-row').forEach(row => {
+        const p = row.querySelector('.lm-rel-text');
+        const btn = row.querySelector('.lm-rel-more-btn');
+        if (!p || !btn || !p.clientHeight) return;
+        if (row.classList.contains('open')) { btn.hidden = false; return; }
+        btn.hidden = p.scrollHeight <= p.clientHeight + 2;
+    });
 }
 
 function relationPeople(graph) {
@@ -676,10 +720,11 @@ function bindRelationChart(root, graph) {
             el.classList.remove('lit');
             el.hidden = !!key && el.dataset.a !== key && el.dataset.b !== key;
         });
+        root.querySelectorAll('.lm-rel-row.lit').forEach(el => el.classList.remove('lit'));
         const bar = root.querySelector('.lm-rel-filter');
         if (bar) {
             bar.hidden = !key;
-            bar.querySelector('span').textContent = key ? `${name}의 관계 ${root.querySelectorAll('.lm-rel-card:not([hidden])').length}개` : '';
+            bar.querySelector('span').textContent = key ? `${name}의 관계 ${root.querySelectorAll('.lm-rel-card:not([hidden]) .lm-rel-row').length}개` : '';
         }
     };
     const st0 = stage();
@@ -747,6 +792,18 @@ function bindRelationChart(root, graph) {
             if (dragged) { dragged = false; event.stopPropagation(); event.preventDefault(); }
         }, true);
     }
+    const relList = root.querySelector('.lm-rel-list');
+    if (relList) {
+        fitRelMore(root);
+        if (typeof ResizeObserver !== 'undefined') {
+            let lastListW = relList.clientWidth;
+            new ResizeObserver(() => {
+                if (relList.clientWidth === lastListW) return;
+                lastListW = relList.clientWidth;
+                fitRelMore(root);
+            }).observe(relList);
+        }
+    }
     root.addEventListener('click', (event) => {
         if (event.target.closest('.lm-rel-zoom-in')) { userZoomed = true; setZoom(zoom * 1.25); return; }
         if (event.target.closest('.lm-rel-zoom-out')) { userZoomed = true; setZoom(zoom / 1.25); return; }
@@ -768,11 +825,20 @@ function bindRelationChart(root, graph) {
         if (edge) {
             const i = edge.dataset.edge;
             // Make sure the card is shown even when another person is picked.
-            root.querySelector(`.lm-rel-card[data-edge="${i}"]`)?.removeAttribute('hidden');
+            const row = root.querySelector(`.lm-rel-row[data-edge="${i}"]`);
+            row?.closest('.lm-rel-card')?.removeAttribute('hidden');
             root.querySelectorAll('.lm-rel-edge, .lm-rel-tag').forEach(g => g.classList.toggle('lit', g.dataset.edge === i));
-            const card = root.querySelector(`.lm-rel-card[data-edge="${i}"]`);
-            root.querySelectorAll('.lm-rel-card').forEach(el => el.classList.toggle('lit', el === card));
-            card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            root.querySelectorAll('.lm-rel-row').forEach(el => el.classList.toggle('lit', el === row));
+            fitRelMore(root);
+            row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            return;
+        }
+        const more = event.target.closest('.lm-rel-more-btn');
+        if (more) {
+            const row = more.closest('.lm-rel-row');
+            const open = row.classList.toggle('open');
+            more.textContent = open ? '접기' : '더 보기';
+            more.setAttribute('aria-expanded', open ? 'true' : 'false');
         }
     });
     root.addEventListener('keydown', (event) => {
@@ -794,6 +860,7 @@ function bindRelationChart(root, graph) {
         const list = root.querySelector('.lm-rel-list');
         if (list) list.innerHTML = relationCards(g, { editable: list.dataset.editable === '1' });
         focusNode(focused);
+        fitRelMore(root);
     };
     return { setGraph };
 }
@@ -930,6 +997,7 @@ function bindShiftsPane(root, memory) {
     if (!pane) return;
     const chart = bindRelationChart(pane, relationGraph(memory));
     bindRelationKorean(pane, memory, chart);
+    decorateRelationLocker(pane, memory);
     let kind = 'all';
     let person = '';
     const apply = () => {
@@ -1259,6 +1327,7 @@ async function openRelationMap(memory = getMemory(false)) {
 </div>`;
     applyThemeMode(root.firstElementChild);
     bindRelationKorean(root, memory, bindRelationChart(root, graph));
+    decorateRelationLocker(root, memory);
     await new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 

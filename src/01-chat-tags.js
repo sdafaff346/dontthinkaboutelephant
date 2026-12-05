@@ -194,6 +194,12 @@ function remapStoredNumbers(memory, map, before, byId) {
         if (r) [x.start, x.end] = r;
     }
     if (map.size) for (const h of memory.hooks || []) if (h.from >= 0) h.from = map.point(h.from);
+    // 사물함: where each item changed hands.
+    if (map.size) {
+        for (const e of memory.ledger?.entries || []) {
+            for (const t of e.trail || []) if (t.at >= 0) t.at = map.point(t.at);
+        }
+    }
 }
 
 // Older versions stretched every event inside a merged chapter to the whole chapter's range
