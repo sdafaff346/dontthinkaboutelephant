@@ -5682,7 +5682,7 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
 };
 
 
-// ---------------------------------------------------------------- cache check (v2.3.0)
+// ---------------------------------------------------------------- cache check (v2.3.0, read last since v2.3.1)
 // Providers reuse a cached prompt only up to the first token that differs from an earlier
 // request, and a broken prefix still answers 200 OK. So before each reply, compare the prompt
 // SillyTavern built with the previous one (message by message, hashes and lengths only, kept
@@ -5695,6 +5695,11 @@ const CACHE_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
 let cacheCheck = { chatId: null, model: '', msgs: null, mainHash: 0, lowStreak: 0, result: null, pending: null };
 const cacheWarned = new Set();
 let ownRawCalls = 0;
+// The CHAT_COMPLETION_PROMPT_READY listener, kept so it can be moved to the end before each
+// reply. Other extensions edit the prompt in that same event (move changing lines below the
+// chat, splice in their own block), and SillyTavern sends what the last listener leaves. Reading
+// it earlier would judge a prompt that is never sent.
+let cachePromptListener = null;
 
 const CACHE_WHERE = {
     system: '시스템 프롬프트 (프리셋·캐릭터 카드·로어북)',
@@ -5740,6 +5745,10 @@ function noteCacheGeneration(type) {
         return;
     }
     cacheCheck.pending = { type: t, at: Date.now() };
+    const { eventSource, event_types } = ctx();
+    if (cachePromptListener && typeof eventSource?.makeLast === 'function' && event_types?.CHAT_COMPLETION_PROMPT_READY) {
+        try { eventSource.makeLast(event_types.CHAT_COMPLETION_PROMPT_READY, cachePromptListener); } catch { /* keep the old order */ }
+    }
 }
 
 function onCachePromptReady(data) {
@@ -9715,7 +9724,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.3.0';
+const EXT_VERSION = '2.3.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -18963,7 +18972,10 @@ function guarded(label, fn) {
     document.addEventListener('click', onDocumentClick, true);
     eventSource.on(event_types.MESSAGE_SENT, guarded('메시지 보냄', () => { updateStatus(); runDeferredSync(); }));
     if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, guarded('답변 생성 시작', onGenerationStarted));
-    if (event_types.CHAT_COMPLETION_PROMPT_READY) eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, guarded('캐시 진단', onCachePromptReady));
+    if (event_types.CHAT_COMPLETION_PROMPT_READY) {
+        cachePromptListener = guarded('캐시 진단', onCachePromptReady);
+        eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, cachePromptListener);
+    }
     // Keeps the "n분 전" labels in the status panel fresh without touching anything else.
     setInterval(() => {
         if (document.getElementById('lm_fold')?.closest('.inline-drawer-content')?.offsetParent) renderLive();
