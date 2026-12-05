@@ -327,6 +327,7 @@ function guarded(label, fn) {
     document.addEventListener('click', onDocumentClick, true);
     eventSource.on(event_types.MESSAGE_SENT, guarded('메시지 보냄', () => { updateStatus(); runDeferredSync(); }));
     if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, guarded('답변 생성 시작', onGenerationStarted));
+    if (event_types.CHAT_COMPLETION_PROMPT_READY) eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, guarded('캐시 진단', onCachePromptReady));
     // Keeps the "n분 전" labels in the status panel fresh without touching anything else.
     setInterval(() => {
         if (document.getElementById('lm_fold')?.closest('.inline-drawer-content')?.offsetParent) renderLive();

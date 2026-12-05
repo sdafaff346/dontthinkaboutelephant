@@ -525,5 +525,118 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
     } catch (err) {
         console.error(LOG_PREFIX, 'interceptor failed', err);
     }
+    noteCacheGeneration(type);
 };
 
+
+// ---------------------------------------------------------------- cache check (v2.3.0)
+// Providers reuse a cached prompt only up to the first token that differs from an earlier
+// request, and a broken prefix still answers 200 OK. So before each reply, compare the prompt
+// SillyTavern built with the previous one (message by message, hashes and lengths only, kept
+// for this session) and say how much of the start stayed the same and where it first changed.
+// SillyTavern does not hand the provider's real cached-token count to extensions: an estimate.
+const CACHE_LOW_PCT = 50;
+const CACHE_MIN_TOKENS = 4096; // Gemini 4 implicit caching minimum
+const CACHE_STREAK = 3;
+const CACHE_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
+let cacheCheck = { chatId: null, model: '', msgs: null, mainHash: 0, lowStreak: 0, result: null, pending: null };
+const cacheWarned = new Set();
+let ownRawCalls = 0;
+
+const CACHE_WHERE = {
+    system: '시스템 프롬프트 (프리셋·캐릭터 카드·로어북)',
+    elephant: '코끼리 기억 블록 (요약 직후면 한 번뿐이라 괜찮아요)',
+    shifted: '채팅 기록 시작이 밀림',
+    middle: '채팅 중간 (옛 메시지 수정·로어북 등)',
+    tail: '마지막 메시지 몇 개 (정상이에요)',
+};
+
+function cacheMsgText(m) {
+    return typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '');
+}
+
+function cacheModelKey() {
+    const c = ctx();
+    return `${c.chatCompletionSettings?.chat_completion_source || ''}/${c.getChatCompletionModel?.() || ''}`;
+}
+
+// prev/next: [{ h, len, role }]. Returns how much of prev's start is reused and where it broke.
+function comparePrompts(prev, next, { mainChanged = false, mainAt = -1, tailSize = 5 } = {}) {
+    const total = prev.reduce((n, m) => n + m.len, 0);
+    let i = 0;
+    while (i < prev.length && i < next.length && prev[i].h === next[i].h && prev[i].len === next[i].len) i++;
+    const reused = prev.slice(0, i).reduce((n, m) => n + m.len, 0);
+    const pct = total ? Math.round(reused / total * 100) : 100;
+    if (i >= prev.length) return { pct: 100, where: null };
+    const firstChat = next.findIndex(m => m.role === 'user' || m.role === 'assistant');
+    let where;
+    if (mainChanged && mainAt >= 0 && i <= mainAt) where = 'elephant';
+    else if (firstChat >= 0 && i < firstChat) where = 'system';
+    else if (prev.length - i <= tailSize) where = 'tail';
+    else if (next[i] && prev.slice(i + 1).some(m => m.h === next[i].h && m.len === next[i].len)) where = 'shifted';
+    else where = 'middle';
+    return { pct, where };
+}
+
+function noteCacheGeneration(type) {
+    const t = type || 'normal';
+    if (!getSettings().enabled || !CACHE_TYPES.has(t)) { cacheCheck.pending = null; return; }
+    if (ctx().mainApi && ctx().mainApi !== 'openai') {
+        cacheCheck.pending = null;
+        cacheCheck.result = { chatId: ctx().getCurrentChatId?.() ?? null, at: Date.now(), kind: 'text' };
+        return;
+    }
+    cacheCheck.pending = { type: t, at: Date.now() };
+}
+
+function onCachePromptReady(data) {
+    const pending = cacheCheck.pending;
+    cacheCheck.pending = null;
+    if (!data || data.dryRun || !Array.isArray(data.chat) || ownRawCalls > 0) return;
+    if (!pending || Date.now() - pending.at > 120000) return;
+    const s = getSettings();
+    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const model = cacheModelKey();
+    const mainText = s.injectMode === 'macro' ? '' : macroTexts.main;
+    const mainHash = mainText ? fnv1a(mainText) : 0;
+    const mainHead = mainText.slice(0, 200);
+    let tokens = 0;
+    let mainAt = -1;
+    const msgs = data.chat.map((m, k) => {
+        const text = cacheMsgText(m);
+        tokens += estTokens(text);
+        if (mainAt < 0 && mainHead && text.includes(mainHead)) mainAt = k;
+        return { h: fnv1a(`${m?.role || ''}\u0001${text}`), len: text.length, role: m?.role || '' };
+    });
+    const sameChat = cacheCheck.chatId === chatId && cacheCheck.msgs;
+    let result;
+    if (!sameChat) result = { kind: 'first' };
+    else if (cacheCheck.model !== model) result = { kind: 'model' };
+    else {
+        const tailSize = Math.max(s.anchorDepth || 0, s.recallDepth || 0, 2) + 3;
+        result = { kind: 'compare', ...comparePrompts(cacheCheck.msgs, msgs, { mainChanged: mainHash !== cacheCheck.mainHash, mainAt, tailSize }) };
+    }
+    result = { ...result, chatId, at: Date.now(), tokens, short: tokens < CACHE_MIN_TOKENS };
+    const low = result.kind === 'compare' && !result.short && result.pct < CACHE_LOW_PCT;
+    const streak = sameChat ? (low ? cacheCheck.lowStreak + 1 : 0) : 0;
+    cacheCheck = { chatId, model, msgs, mainHash, lowStreak: streak, result, pending: null };
+    if (streak >= CACHE_STREAK && !cacheWarned.has(chatId)) {
+        cacheWarned.add(chatId);
+        logActivity('inject', `캐시 진단: 답변 ${CACHE_STREAK}번 연속 앞부분 재사용이 ${CACHE_LOW_PCT}% 아래예요 (원인: ${CACHE_WHERE[result.where] || '알 수 없음'}). '방금 넣은 기억 보기'에서 확인하세요`, 'warn');
+    }
+}
+
+function cacheCheckHtml() {
+    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const r = cacheCheck.result && cacheCheck.result.chatId === chatId ? cacheCheck.result : null;
+    const line = (text, level = '') => `<p class="lm-hint lm-cache-check${level ? ` lm-cache-${level}` : ''}"><b>캐시 진단(추정)</b> ${text}</p>`;
+    if (!r) return line('아직 비교할 지난 요청이 없어요');
+    if (r.kind === 'text') return line('Text Completion 연결에서는 캐시 진단을 하지 않아요');
+    if (r.kind === 'first') return line('아직 비교할 지난 요청이 없어요');
+    if (r.kind === 'model') return line('모델이 바뀌어서 이번엔 처음부터예요');
+    const short = r.short ? ` 프롬프트가 약 ${r.tokens.toLocaleString()}토큰이라 Gemini 4 캐시 최소 크기(${CACHE_MIN_TOKENS.toLocaleString()})보다 작아요.` : '';
+    if (!r.where) return line(`지난 요청 앞부분이 모두 그대로예요.${short}`);
+    const low = !r.short && r.pct < CACHE_LOW_PCT;
+    const tip = low && r.where === 'shifted' ? ' ST가 컨텍스트 크기를 넘어 오래된 메시지를 잘라서 매번 앞이 바뀌어요. 컨텍스트 크기를 늘리거나 압축을 돌려 주세요.' : '';
+    return line(`지난 요청 앞부분의 ${r.pct}%${low ? '만' : '가'} 그대로예요. 처음 달라진 곳: ${CACHE_WHERE[r.where]}.${tip}${short}`, low ? 'low' : '');
+}

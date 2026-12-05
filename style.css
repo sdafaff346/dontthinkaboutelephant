@@ -2975,6 +2975,10 @@
 .lm-inj-why { font-size: 12px; color: var(--lm-muted); overflow-wrap: anywhere; }
 .lm-inj-text { margin-top: 4px; font-size: 13px; line-height: 1.5; color: var(--lm-text); overflow-wrap: anywhere; }
 .lm-last-inj > p.lm-hint { margin: 10px 14px 12px; }
+.lm-last-inj > p.lm-cache-check { margin: 8px 14px 0; overflow-wrap: anywhere; }
+.lm-last-inj > p.lm-cache-check:last-child { margin-bottom: 12px; }
+.lm-last-inj > p.lm-cache-check b { color: var(--lm-text); font-weight: 600; }
+.lm-last-inj > p.lm-cache-low { color: var(--lm-warn-color); }
 
 .lm-macro-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 6px; margin-top: 8px; }
 .lm-root .lm-macro {

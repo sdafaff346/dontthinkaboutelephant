@@ -346,12 +346,16 @@ async function callModelOnce(systemText, userText, { retries = null, expectTag =
                 raw = typeof result === 'string' ? result : (result?.content ?? '');
             } else {
                 // generateRaw cannot be cancelled, but stop waiting for it once aborted.
-                raw = await untilAborted(c.generateRaw({
+                // The cache check must not take this request for the chat's own prompt.
+                ownRawCalls++;
+                const rawCall = c.generateRaw({
                     systemPrompt: s.systemAsUser ? '' : systemText,
                     prompt: s.systemAsUser ? `${systemText}\n\n${userText}` : userText,
                     responseLength: s.maxOutputTokens,
                     prefill: prefill.trim() ? prefill : '',
-                }), sig);
+                });
+                Promise.resolve(rawCall).finally(() => { ownRawCalls--; }).catch(() => {});
+                raw = await untilAborted(rawCall, sig);
             }
             // Providers return only the continuation; put an opening tag from the prefill back.
             if (prefill.includes('<') && !String(raw).trimStart().startsWith(prefill.trim())) raw = `${prefill}${raw}`;
