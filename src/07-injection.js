@@ -529,7 +529,7 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
 };
 
 
-// ---------------------------------------------------------------- cache check (v2.3.0)
+// ---------------------------------------------------------------- cache check (v2.3.0, read last since v2.3.1)
 // Providers reuse a cached prompt only up to the first token that differs from an earlier
 // request, and a broken prefix still answers 200 OK. So before each reply, compare the prompt
 // SillyTavern built with the previous one (message by message, hashes and lengths only, kept
@@ -542,6 +542,11 @@ const CACHE_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
 let cacheCheck = { chatId: null, model: '', msgs: null, mainHash: 0, lowStreak: 0, result: null, pending: null };
 const cacheWarned = new Set();
 let ownRawCalls = 0;
+// The CHAT_COMPLETION_PROMPT_READY listener, kept so it can be moved to the end before each
+// reply. Other extensions edit the prompt in that same event (move changing lines below the
+// chat, splice in their own block), and SillyTavern sends what the last listener leaves. Reading
+// it earlier would judge a prompt that is never sent.
+let cachePromptListener = null;
 
 const CACHE_WHERE = {
     system: '시스템 프롬프트 (프리셋·캐릭터 카드·로어북)',
@@ -587,6 +592,10 @@ function noteCacheGeneration(type) {
         return;
     }
     cacheCheck.pending = { type: t, at: Date.now() };
+    const { eventSource, event_types } = ctx();
+    if (cachePromptListener && typeof eventSource?.makeLast === 'function' && event_types?.CHAT_COMPLETION_PROMPT_READY) {
+        try { eventSource.makeLast(event_types.CHAT_COMPLETION_PROMPT_READY, cachePromptListener); } catch { /* keep the old order */ }
+    }
 }
 
 function onCachePromptReady(data) {
