@@ -9834,7 +9834,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.5.2';
+const EXT_VERSION = '2.5.3';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -15994,7 +15994,7 @@ async function verifyAfterSummary(memory, batch, summary, { mode: forced = null 
         }
         summary.node.review = issues.length ? issues : null;
         summary.node.verified = true;
-        if (issues.length) logActivity('compress', `${range} 요약에 검토할 곳 ${issues.length}개`, 'warn');
+        if (issues.length) logActivity('compress', `${range} 요약에 확인할 곳 ${issues.length}개`, 'warn');
     } catch (err) {
         if (String(err?.message) === 'aborted') throw err;
         console.warn(LOG_PREFIX, 'verify failed', err);
@@ -16075,8 +16075,8 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
         if (done && stillSameChat(chatId)) await ctx().saveMetadata();
         if (done) {
             const what = localOnly ? '빠른 점검을 했어요' : '검수했어요';
-            const msg = found ? `요약 ${done}개를 ${what}. ${flagged}개 요약에 검토할 곳 ${found}개를 표시해 뒀어요.` : `요약 ${done}개를 ${what}. 원본과 어긋난 곳이 없어요.`;
-            (found ? toastr.warning : toastr.success)(msg, APP_NAME, { timeOut: found ? 9000 : 5000 });
+            const msg = found ? `요약 ${done}개를 ${what}. ${flagged}개 요약에 확인할 곳이 ${found}개 있어요. 타임라인 카드의 ⚠ 확인할 곳을 눌러 고치거나 '괜찮아요'를 골라 주세요. 그 전에는 다시 검수해도 같은 지적이 남아요.` : `요약 ${done}개를 ${what}. 원본과 어긋난 곳이 없어요.`;
+            (found ? toastr.warning : toastr.success)(msg, APP_NAME, { timeOut: found ? 12000 : 5000 });
             logActivity('compress', msg, found ? 'warn' : 'ok');
         }
     } catch (err) {
@@ -16099,11 +16099,14 @@ function issueKey(x) {
 
 // ------------------------------------------------ screens
 
-function verifyCountsHtml(c) {
+function verifyCountsHtml(c, openId = '') {
     // Counts are summaries, not findings: "확인할 요약 1" next to a card that says "확인할 곳 6".
+    // In the timeline the count opens the first flagged summary's review (same as its card badge).
     return [
         c.ok ? `<span class="lm-verify-n lm-verify-ok">통과 ${c.ok}</span>` : '',
-        c.review ? `<span class="lm-verify-n lm-verify-bad">확인할 요약 ${c.review}</span>` : '',
+        c.review ? (openId
+            ? `<button type="button" class="lm-verify-n lm-verify-bad lm-verify-go" data-review="${esc(openId)}" title="눌러서 고치거나 괜찮아요를 골라요">확인할 요약 ${c.review}${icon('chevron')}</button>`
+            : `<span class="lm-verify-n lm-verify-bad">확인할 요약 ${c.review}</span>`) : '',
         c.local ? `<span class="lm-verify-n" title="API 없이 이름·숫자만 봤어요">빠른 점검만 ${c.local}</span>` : '',
         c.old ? `<span class="lm-verify-n" title="v2.5.0 전 검수예요. 요약 글만 봤고 사건·기록부는 안 봤어요">예전 검수 ${c.old}</span>` : '',
         c.none ? `<span class="lm-verify-n">아직 안 함 ${c.none}</span>` : '',
@@ -16114,7 +16117,8 @@ function verifyCountsHtml(c) {
 function verifyStatusLine(memory) {
     const c = verifyCounts(memory);
     if (!c.total) return '';
-    return `<div class="lm-verify-bar"><span class="lm-verify-label">${icon('shield')}요약 검수</span><span class="lm-verify-counts">${verifyCountsHtml(c)}</span><button type="button" class="menu_button lm-btn lm-btn-sm" id="lm_verify_pick">${icon('shield')}<span>검수하기</span></button></div>`;
+    const first = verifyPick(memory, 'flagged')[0];
+    return `<div class="lm-verify-bar"><span class="lm-verify-label">${icon('shield')}요약 검수</span><span class="lm-verify-counts">${verifyCountsHtml(c, first?.id || '')}</span><button type="button" class="menu_button lm-btn lm-btn-sm" id="lm_verify_pick">${icon('shield')}<span>검수하기</span></button></div>`;
 }
 
 // Asks what to check. Returns { scope, localOnly } or null.
@@ -16155,16 +16159,20 @@ async function openVerifyPicker(memory) {
   </div>
   <label class="lm-verify-opt"><input type="checkbox" id="lm_verify_local"><span><b>빠른 점검만 (API 안 씀)</b><br><span class="lm-hint">원문에 안 나오는 이름·숫자만 찾아요. 내용이 틀린 건 못 잡아요</span></span></label>
   <p class="lm-hint lm-verify-cost"></p>
+  <p class="lm-hint lm-verify-again" hidden>${icon('alert')}검수는 요약을 고치지 않아요. 고치거나 '괜찮아요'를 고르기 전에 다시 검수하면 같은 지적이 다시 나와요. 먼저 타임라인 카드의 ⚠ 확인할 곳을 눌러 주세요.</p>
 </div>`;
     applyThemeMode(root.firstElementChild);
     const pop = root.firstElementChild;
     const costEl = pop.querySelector('.lm-verify-cost');
+    const againEl = pop.querySelector('.lm-verify-again');
     const update = () => {
         const scope = pop.querySelector('input[name="lm_verify_scope"]:checked')?.value;
         const local = pop.querySelector('#lm_verify_local').checked;
         const k = scope ? count(scope) : 0;
         const where = getSettings().perTaskModels ? '작업별 모델의 "답변 점검" 모델' : '요약 모델';
         costEl.textContent = !k ? '' : local ? `요약 ${k}개 · API를 쓰지 않아요` : `요약 ${k}개 · API ${k}번, 보내는 양 약 ${fmtTok(tokensFor(scope))} 토큰 (${where}로)`;
+        // Checking again does not change the summary: without a fix the same findings come back.
+        againEl.hidden = scope !== 'flagged';
     };
     pop.addEventListener('change', update);
     update();

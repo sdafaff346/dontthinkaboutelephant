@@ -3321,3 +3321,13 @@
 .lm-review-edit > span { flex: none; white-space: nowrap; }
 .lm-review-edit input.text_pole { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 14px; }
 .lm-review-btns .lm-btn[disabled] { opacity: .45; cursor: default; }
+
+/* ---------------------------------------------------------------- v2.5.3 */
+/* "확인할 요약 N" opens the review: a chip that looks pressable */
+button.lm-verify-n.lm-verify-go { display: inline-flex; align-items: center; gap: 2px; margin: 0; border: 1px solid color-mix(in srgb, #D9A030 55%, transparent); font: inherit; font-size: 12px; font-weight: 600; line-height: inherit; cursor: pointer; min-height: 24px; padding: 1px 6px 1px 9px; }
+button.lm-verify-go:hover, button.lm-verify-go:focus-visible { background: color-mix(in srgb, #D9A030 30%, transparent); outline: none; }
+button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); flex: none; }
+.lm-verify-again { display: flex; gap: 6px; align-items: flex-start; margin: 6px 0 0; padding: 8px 10px; border-radius: 10px; background: color-mix(in srgb, #D9A030 12%, transparent); color: var(--lm-text); }
+.lm-verify-again[hidden] { display: none; }
+.lm-verify-again svg { width: 15px; height: 15px; flex: none; margin-top: 2px; color: #C08A1E; }
+@media (max-width: 600px) { button.lm-verify-n.lm-verify-go { min-height: 32px; padding: 2px 8px 2px 11px; font-size: 12.5px; } }
