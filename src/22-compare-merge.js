@@ -251,9 +251,8 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
     }
     if (want.has('wiki')) {
         target.wiki = target.wiki || { updatedAt: 0, pages: [] };
-        const titles = new Set(target.wiki.pages.map(p => normName(p.title)));
         for (const p of src.wiki.pages) {
-            if (!p?.title || titles.has(normName(p.title))) continue;
+            if (!p?.title || target.wiki.pages.some(x => wikiSamePage(target, x, p))) continue;
             target.wiki.pages.push({ ...p, id: newId() });
             stats.wiki++;
         }

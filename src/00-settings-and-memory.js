@@ -514,6 +514,10 @@ function getMemory(create = true) {
         try { dedupeCast(memory); } catch (err) { console.warn(LOG_PREFIX, 'cast dedupe failed', err); }
         memory.castDedupeAt = memory.cast.length;
     }
+    if (memory.wiki.pages.length > 1 && memory.wikiDedupeAt !== memory.wiki.pages.length) {
+        try { dedupeWiki(memory); } catch (err) { console.warn(LOG_PREFIX, 'wiki dedupe failed', err); }
+        memory.wikiDedupeAt = memory.wiki.pages.length;
+    }
     if (!Array.isArray(memory.hooks)) memory.hooks = [];
     return memory;
 }

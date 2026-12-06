@@ -5,7 +5,7 @@ const EVENTS_FORMAT = `
 [JSON array of the distinct meaningful events in this transcript; can be empty]
 </events>
 
-Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["..."],"place":"...","items":["..."],"keywords":["..."],"tags":["<2-4 short theme words for what kind of moment this is, in the language of the summary: e.g. first meeting, promise, quarrel, gift, confession, apology, betrayal, farewell>"],"importance":<1-5>}
+Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, including cause and result>","when":"<in-story time if known>","characters":["<each person's name exactly as the transcript or <cast> spells it>"],"place":"...","items":["..."],"keywords":["..."],"tags":["<2-4 short theme words for what kind of moment this is, in the language of the summary: e.g. first meeting, promise, quarrel, gift, confession, apology, betrayal, farewell>"],"importance":<1-5>}
 Extract as many events as actually happened (zero for pure small talk, several for eventful scenes). Make each event self-contained: name the characters instead of using pronouns, so it is understandable on its own months later.
 `;
 
@@ -108,9 +108,10 @@ Kang found Rin at the harbor warehouse and gave back the letter he had taken. Ri
 function exampleLanguageNote() {
     const lang = fixedSummaryLanguage();
     const what = `the summary, ledger values${getSettings().changesEnabled ? ', relation labels, changes' : ''} and events`;
+    const names = 'Kang and Rin are made-up names: write every name exactly as the transcript or <cast> spells it, in the same script, even when the rest is in another language; never romanize or translate a name.';
     return lang
-        ? `Write ${what} in ${lang}.`
-        : `Write ${what} in the language of the transcript, not in English (unless the transcript itself is in English).`;
+        ? `Write ${what} in ${lang}. ${names}`
+        : `Write ${what} in the language of the transcript, not in English (unless the transcript itself is in English). ${names}`;
 }
 
 function summarySystemPrompt() {

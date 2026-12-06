@@ -1,15 +1,56 @@
 // ---------------------------------------------------------------- wiki
 
+// 2.5.1: one person used to become two or three pages when the notes named them in different
+// scripts (하나 / Hana / ハナ), because pages were keyed by the exact lower-cased name. Names are
+// now gathered the way the cast is (same cast member, or the same name across scripts), the
+// remaining people are checked once by the model, and saved pages are matched by every name.
+
+// The cast member a name belongs to, without changing the cast (castFind adds aliases).
+function wikiCastMember(memory, name) {
+    const n = normName(name);
+    if (!n) return null;
+    const cast = memory.cast || [];
+    return cast.find(m => memberNames(m).some(x => normName(x) === n))
+        || cast.find(m => memberNames(m).some(x => sameCharacterName(x, name)))
+        || castFindByHonorific(memory, name)
+        || null;
+}
+
+// 린, 진, 花: one-syllable names are common in Korean, Japanese and Chinese.
+const WIKI_ONE_CHAR_NAME = /^[぀-ヿ㐀-鿿가-힣]$/;
+
+function wikiEntityName(memory, ent) {
+    const member = ent.castId ? (memory.cast || []).find(m => m.id === ent.castId) : null;
+    return member?.name || preferredName(ent.names);
+}
+
+function wikiFinishEntity(memory, ent) {
+    ent.name = wikiEntityName(memory, ent);
+    ent.aliases = ent.names.filter(x => normName(x) !== normName(ent.name));
+    return ent;
+}
+
 function collectEntities(memory) {
-    const map = new Map();
+    const list = [];
     const add = (name, type, weight) => {
         const clean = String(name || '').trim();
-        if (clean.length < 2 || clean.length > 40) return;
-        const key = clean.toLowerCase();
-        const cur = map.get(key) || { name: clean, type, score: 0 };
-        cur.score += weight;
-        if (cur.type === 'term' && type !== 'term') cur.type = type;
-        map.set(key, cur);
+        const person = type === 'character';
+        if (clean.length > 40 || !clean) return;
+        if (clean.length < 2 && !(person && WIKI_ONE_CHAR_NAME.test(clean))) return;
+        const n = normName(clean);
+        let ent = list.find(e => e.names.some(x => normName(x) === n));
+        const member = person ? wikiCastMember(memory, clean) : null;
+        if (!ent && member) ent = list.find(e => e.castId === member.id);
+        if (!ent && person) ent = list.find(e => (e.type === 'character' || e.type === 'term') && !e.castId && e.names.some(x => sameCharacterName(x, clean)));
+        if (!ent) {
+            ent = { name: clean, type, score: 0, names: [], castId: member?.id || '' };
+            if (member) ent.names.push(...memberNames(member).map(x => String(x || '').trim()).filter(Boolean));
+            list.push(ent);
+        }
+        if (member && !ent.castId) ent.castId = member.id;
+        if (!ent.names.some(x => normName(x) === n)) ent.names.push(clean);
+        ent.score += weight;
+        if (ent.type === 'term' && type !== 'term') ent.type = type;
     };
     for (const e of memory.ledger.entries) {
         if (e.cat === 'character') add(e.key, 'character', 6);
@@ -23,20 +64,133 @@ function collectEntities(memory) {
         (ev.items || []).forEach(n => add(n, 'item', 1));
     }
     if (memory.ledger.scene.place) add(memory.ledger.scene.place, 'place', 2);
-    return [...map.values()].filter(e => e.score >= 2).sort((a, b) => b.score - a.score).slice(0, getSettings().wikiMaxPages);
+    return list.filter(e => e.score >= 2).sort((a, b) => b.score - a.score).slice(0, getSettings().wikiMaxPages)
+        .map(e => wikiFinishEntity(memory, e));
 }
 
+// Notes for one page, found under every name the page has. Events that list their people are
+// matched by that list only, so the word 하나도 ("not even one") in an event about someone else
+// is not taken as 하나.
 function entityContext(memory, ent) {
-    const low = ent.name.toLowerCase();
-    const has = (text) => String(text || '').toLowerCase().includes(low);
-    const ledger = memory.ledger.entries.filter(e => has(e.key) || has(e.value)).slice(0, 12)
+    const names = (ent.names?.length ? ent.names : [ent.name]).map(x => String(x || '').trim()).filter(Boolean);
+    const textNames = names.filter(x => x.length >= 2).map(x => x.toLowerCase());
+    const has = (text) => {
+        const low = String(text || '').toLowerCase();
+        return textNames.some(x => low.includes(x));
+    };
+    const person = ent.type === 'character';
+    const isName = (x) => names.some(n => normName(n) === normName(x) || (person && sameCharacterName(n, x)));
+    const ledger = memory.ledger.entries.filter(e => {
+        if (person && String(e.key || '').split(/\s*(?:->|→|➡|<->|↔|\/|,)\s*/).some(isName)) return true;
+        return has(e.key) || has(e.value);
+    }).slice(0, 12)
         .map(e => `- [${CATEGORY_EN[e.cat] || e.cat}] ${e.key}: ${e.value}${e.knownBy?.length ? ` (known only by ${e.knownBy.join(', ')})` : ''}`);
-    const events = memory.events.filter(e => has([e.text, ...(e.characters || []), e.place, ...(e.items || [])].join(' ')));
+    const events = memory.events.filter(e => {
+        const people = e.characters || [];
+        if (person && people.length) return people.some(isName);
+        return has([e.text, ...people, e.place, ...(e.items || [])].join(' '));
+    });
     const important = [...events].sort((a, b) => b.importance - a.importance).slice(0, 14);
     const chosen = events.filter(e => important.includes(e)).map(e => `- (${rangeLabel(e.from ?? -2, e.to ?? -2)}${e.when ? `; in-story ${e.when}` : ''}) ${e.text}`);
     const nodes = memory.timeline.filter(n => has(n.title) || has(n.text)).slice(0, 4).map(n => `- ${n.title}: ${n.text.slice(0, 300)}`);
     return [ledger.length && `Ledger:\n${ledger.join('\n')}`, chosen.length && `Events (oldest first):\n${chosen.join('\n')}`, nodes.length && `Timeline mentions:\n${nodes.join('\n')}`]
         .filter(Boolean).join('\n');
+}
+
+// A one-line clue per person so the model judges identity from what they did, not the
+// spelling alone (names in different scripts are otherwise judged "different people").
+function wikiPersonClue(memory, ent) {
+    const isName = (x) => ent.names.some(n => normName(n) === normName(x) || sameCharacterName(n, x));
+    const led = memory.ledger.entries.find(e => (e.cat === 'character' || e.cat === 'relation') && String(e.key || '').split(/\s*(?:->|→|➡|<->|↔|\/|,)\s*/).some(isName));
+    const ev = [...memory.events].filter(e => (e.characters || []).some(isName)).sort((a, b) => (b.importance || 0) - (a.importance || 0))[0];
+    return [led && `${led.key}: ${led.value}`, ev?.text].filter(Boolean).map(t => String(t).slice(0, 140)).join(' / ') || '(no notes)';
+}
+
+const WIKI_GROUP_MAX = 60;
+
+// Asks once which of the listed people are the same person: a translated name (Snow / 유키),
+// a nickname or a title that no spelling rule can join. Only joins names copied from the list.
+async function groupWikiPeople(memory, entities) {
+    const people = entities.filter(e => e.type === 'character').slice(0, WIKI_GROUP_MAX);
+    if (people.length < 2) return 0;
+    const system = `You find which names in a list refer to the same person in one story. One person can appear under names in different scripts or languages (Korean, Japanese, English, Chinese), a translated name, a nickname or a title. Group names only when the notes clearly show they are the same person; people who only have similar names are different people. Reply with only a JSON array of groups, each group an array of two or more names copied exactly from the list, for example [["하나","Hana"]]. Reply [] when nobody is listed twice.`;
+    const user = `People:\n${people.map(e => `- ${e.name}${e.aliases.length ? ` (also written: ${e.aliases.join(', ')})` : ''}: ${wikiPersonClue(memory, e)}`).join('\n')}`;
+    const out = await callModel(system, user, { task: 'character' });
+    const groups = parseJsonLenient(out);
+    if (!Array.isArray(groups)) return 0;
+    let merged = 0;
+    for (const g of groups) {
+        if (!Array.isArray(g)) continue;
+        const found = [];
+        for (const raw of g) {
+            const n = normName(raw);
+            const e = n && entities.find(x => x.type === 'character' && x.names.some(y => normName(y) === n));
+            if (e && !found.includes(e)) found.push(e);
+        }
+        if (found.length < 2) continue;
+        found.sort((a, b) => (b.castId ? 1 : 0) - (a.castId ? 1 : 0) || b.score - a.score);
+        const [base, ...rest] = found;
+        for (const o of rest) {
+            for (const x of o.names) if (!base.names.some(y => normName(y) === normName(x))) base.names.push(x);
+            base.score += o.score;
+            entities.splice(entities.indexOf(o), 1);
+            merged++;
+        }
+        wikiFinishEntity(memory, base);
+    }
+    return merged;
+}
+
+function wikiPageNames(p) {
+    return [p.title, ...(Array.isArray(p.aliases) ? p.aliases : [])].map(x => String(x || '').trim()).filter(Boolean);
+}
+
+function wikiSamePage(memory, a, b) {
+    const an = wikiPageNames(a);
+    const bn = wikiPageNames(b);
+    if (an.some(x => bn.some(y => normName(x) === normName(y)))) return true;
+    if (a.type !== 'character' || b.type !== 'character') return false;
+    if (an.some(x => bn.some(y => sameCharacterName(x, y)))) return true;
+    const ma = an.map(x => wikiCastMember(memory, x)).find(Boolean);
+    return !!ma && bn.some(y => wikiCastMember(memory, y) === ma);
+}
+
+function wikiTitleFor(memory, names, fallback) {
+    const member = names.map(x => wikiCastMember(memory, x)).find(Boolean);
+    return member?.name || preferredName(names) || fallback;
+}
+
+// Folds pages already saved twice (하나 and Hana) into one, keeping the newer text.
+function dedupeWiki(memory) {
+    const pages = memory.wiki?.pages;
+    if (!Array.isArray(pages) || pages.length < 2) return 0;
+    let merged = 0;
+    for (let i = 0; i < pages.length; i++) {
+        for (let j = pages.length - 1; j > i; j--) {
+            const a = pages[i];
+            const b = pages[j];
+            if (!a || !b || !wikiSamePage(memory, a, b)) continue;
+            const newer = (b.updatedAt || 0) > (a.updatedAt || 0) || ((b.updatedAt || 0) === (a.updatedAt || 0) && `${b.summary}${b.details}`.length > `${a.summary}${a.details}`.length);
+            const keep = newer ? b : a;
+            const drop = newer ? a : b;
+            const names = [...new Set([...wikiPageNames(a), ...wikiPageNames(b)])];
+            const title = wikiTitleFor(memory, names, keep.title);
+            const merged1 = {
+                ...keep,
+                id: a.id,
+                title,
+                aliases: names.filter(x => normName(x) !== normName(title)),
+                relations: [...new Set([...(keep.relations || []), ...(drop.relations || [])])],
+                details: keep.details || drop.details || '',
+                status: keep.status || drop.status || '',
+                firstSeen: a.firstSeen || b.firstSeen || '',
+            };
+            pages[i] = merged1;
+            pages.splice(j, 1);
+            merged++;
+        }
+    }
+    return merged;
 }
 
 async function buildWiki() {
@@ -46,9 +200,10 @@ async function buildWiki() {
     const entities = collectEntities(memory);
     if (!entities.length) return toastr.info('정리할 인물이나 장소를 찾지 못했어요.');
     const s = getSettings();
-    const batches = [];
-    for (let i = 0; i < entities.length; i += s.wikiBatch) batches.push(entities.slice(i, i + s.wikiBatch));
-    const ok = await lmConfirm('위키 만들기', `인물·장소·물건 ${entities.length}개를 ${batches.length}번에 나눠 정리해요. 요약 모델을 ${batches.length}번 호출해요. 진행할까요?`);
+    const people = entities.filter(e => e.type === 'character').length;
+    const grouping = people >= 2 ? 1 : 0;
+    const planned = Math.ceil(entities.length / s.wikiBatch) + grouping;
+    const ok = await lmConfirm('위키 만들기', `인물·장소·물건 ${entities.length}개를 정리해요. 요약 모델을 최대 ${planned}번 호출해요${grouping ? ' (같은 인물이 다른 이름으로 적힌 것을 묶는 1번 포함)' : ''}. 진행할까요?`);
     if (!ok) return;
     const chatId = ctx().getCurrentChatId();
     busy = true;
@@ -56,31 +211,51 @@ async function buildWiki() {
     setBusyUI(true);
     let made = 0;
     try {
+        if (!memory.wiki) memory.wiki = { updatedAt: 0, pages: [] };
+        dedupeWiki(memory);
+        if (grouping) {
+            setProgress('위키: 같은 인물 찾는 중');
+            try { await groupWikiPeople(memory, entities); } catch (err) {
+                if (String(err?.message) === 'aborted') throw err;
+                console.warn(LOG_PREFIX, 'wiki grouping failed', err);
+            }
+        }
+        const batches = [];
+        for (let i = 0; i < entities.length; i += s.wikiBatch) batches.push(entities.slice(i, i + s.wikiBatch));
         const system = `${getPrompt('wiki')}
 Reply with only a JSON array, one object per requested entry:
-{"title":"<name>","type":"character|place|item|group|term","aliases":["..."],"summary":"<1-2 sentences>","details":"<short paragraphs or lines starting with '- ': profile, what happened with them, current state>","relations":["<other name>: <relation>"],"firstSeen":"<when first mentioned: message range or in-story time>","status":"<current status in one line>"}`;
+{"title":"<name>","type":"character|place|item|group|term","aliases":["..."],"summary":"<1-2 sentences>","details":"<short paragraphs or lines starting with '- ': profile, what happened with them, current state>","relations":["<other name>: <relation>"],"firstSeen":"<when first mentioned: message range or in-story time>","status":"<current status in one line>"}
+Each entry is one person or thing even when the notes write its name in several scripts or languages (listed in "aliases"). Use the entry's name exactly as given for "title".`;
         for (let b = 0; b < batches.length; b++) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
             setProgress(`위키 정리 중 ${b + 1}/${batches.length}`);
             const batch = batches[b];
-            const lore = await loreFor(batch.map(e => e.name).join('\n'), 1200);
+            const lore = await loreFor(batch.flatMap(e => e.names?.length ? e.names : [e.name]).join('\n'), 1200);
+            const q = (t) => String(t).replace(/"/g, "'");
             const user = [
                 frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
                 lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
-                ...batch.map(e => `<entry name="${e.name.replace(/"/g, "'")}" type="${e.type}">\n${entityContext(memory, e) || '(no notes)'}\n</entry>`),
+                ...batch.map(e => `<entry name="${q(e.name)}" type="${e.type}"${e.aliases?.length ? ` aliases="${q(e.aliases.join(', '))}"` : ''}>\n${entityContext(memory, e) || '(no notes)'}\n</entry>`),
                 `Write the wiki entries for: ${batch.map(e => e.name).join(', ')}.`,
             ].filter(Boolean).join('\n\n');
             const out = await callModel(system, user, { task: 'character', writesMemory: true });
             const pages = (parseJsonLenient(out) || []).filter(p => p && typeof p === 'object' && String(p.title || '').trim() && String(p.summary || p.details || '').trim());
             if (!stillSameChat(chatId)) break;
-            if (!memory.wiki) memory.wiki = { updatedAt: 0, pages: [] };
             for (const p of pages) {
-                const title = String(p.title).trim().slice(0, 80);
+                const said = String(p.title).trim().slice(0, 80);
+                const type = ['character', 'place', 'item', 'group', 'term'].includes(p.type) ? p.type : 'term';
+                // The page belongs to the entry it was asked for, even if the model titled it
+                // in another script ("Hana" for 하나).
+                const sn = normName(said);
+                const ent = batch.find(e => (e.names || [e.name]).some(x => normName(x) === sn))
+                    || batch.find(e => e.type === 'character' && (e.names || [e.name]).some(x => sameCharacterName(x, said)));
+                const title = ent ? ent.name : said;
+                const names = [...new Set([title, said, ...(ent?.aliases || []), ...toList(p.aliases)].map(x => String(x || '').trim()).filter(Boolean))];
                 const page = {
                     id: newId(),
                     title,
-                    type: ['character', 'place', 'item', 'group', 'term'].includes(p.type) ? p.type : 'term',
-                    aliases: toList(p.aliases),
+                    type: ent?.type === 'character' ? 'character' : type,
+                    aliases: names.filter(x => normName(x) !== normName(title)),
                     summary: String(p.summary || '').trim(),
                     details: String(p.details || '').trim(),
                     relations: toList(p.relations),
@@ -88,14 +263,18 @@ Reply with only a JSON array, one object per requested entry:
                     status: String(p.status || '').trim().slice(0, 200),
                     updatedAt: Date.now(),
                 };
-                const idx = memory.wiki.pages.findIndex(x => x.title.toLowerCase() === title.toLowerCase());
-                if (idx >= 0) memory.wiki.pages[idx] = { ...page, id: memory.wiki.pages[idx].id };
-                else memory.wiki.pages.push(page);
+                const idx = memory.wiki.pages.findIndex(x => wikiSamePage(memory, x, page));
+                if (idx >= 0) {
+                    const old = memory.wiki.pages[idx];
+                    const all = [...new Set([...wikiPageNames(old), ...wikiPageNames(page)])];
+                    memory.wiki.pages[idx] = { ...page, id: old.id, aliases: all.filter(x => normName(x) !== normName(title)) };
+                } else memory.wiki.pages.push(page);
                 made++;
             }
             memory.wiki.updatedAt = Date.now();
             await ctx().saveMetadata();
         }
+        if (dedupeWiki(memory)) await ctx().saveMetadata();
         toastr.success(`위키 문서 ${made}개를 정리했어요.`, APP_NAME);
     } catch (err) {
         if (String(err?.message) === 'aborted') toastr.info(`중지했어요. (${made}개 정리됨)`);
