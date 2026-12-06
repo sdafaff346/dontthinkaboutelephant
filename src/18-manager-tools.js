@@ -554,11 +554,12 @@ function managerHtml(memory) {
       ${tool('lm_chron', 'calendar', '연표로 보기', '', '작중 시간 순서로 묶어서 보여줘요')}
       ${tool('lm_tgraph', 'graph', '연표 그래프', '', '작중 시간을 가로축으로, 인물이나 장소를 줄로 나눠 사건을 점으로 찍어 보여줘요')}
       ${tool('lm_ttable', 'table', '표로 보기', '', '장면이나 사건을 시간·장소·인물·내용 칸으로 나눠 표로 보여줘요. 복사하거나 파일로 저장할 수 있어요')}
-      ${tool('lm_verify', 'shield', '최근 요약 검수', '', '최근 에피소드 3개를 원본과 대조해서 틀린 곳을 찾아요')}
+      ${tool('lm_verify', 'shield', '요약 검수', '', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾고 그 부분만 고쳐요')}
       ${tool('lm_memtest', 'target', '기억력 시험', '', '옛 대화에서 문제를 내고 기억만으로 맞혀 봐요. 설정이나 모델을 바꾼 뒤 점수를 비교할 수 있어요')}
     </div>
     ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
+    ${verifyStatusLine(memory)}
     <div id="lm_timeline" class="lm-timeline lm-list">${timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>'}</div>
   </section>
 
@@ -652,8 +653,10 @@ function collectManager(root, memory) {
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = byId.get(card.dataset.nodeId);
+            const text = card.querySelector('.lm-text').value.trim();
             return {
                 ...original,
+                review: text === original.text ? original.review : pruneReview(original.review, text),
                 title: card.querySelector('.lm-title').value.trim() || original.title,
                 when: card.querySelector('.lm-when')?.value.trim() ?? original.when ?? '',
                 importance: readImp(card),
@@ -1201,18 +1204,29 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
         if (review) {
             const node = memory.timeline.find(n => n.id === review.dataset.review);
             if (!node?.review?.length) return;
-            const action = await showReview(node);
-            if (action === 'ok') {
-                node.review = null;
-                await c.saveMetadata();
-                review.outerHTML = '<span class="lm-range lm-verified">검수 통과</span>';
-            } else if (action === 'resum') {
+            const picks = await showReview(node);
+            if (picks.action === 'apply') {
+                // Fixing changes the summary, events and ledger: save the manager's edits first.
+                await saveThen(async () => {
+                    const msg = await applyReviewPicks(node.id, picks);
+                    if (msg) toastr.success(msg, APP_NAME);
+                    openManager({ focusOwner: node.id });
+                });
+            } else if (picks.action === 'resum') {
                 const notes = reviewerNotes(node.review);
                 await saveThen(async () => {
                     await resummarizeNode(node.id, { notes });
                     openManager({ focusOwner: node.id });
                 });
             }
+            return;
+        }
+        if (event.target.closest('#lm_verify_pick')) {
+            await saveThen(async () => {
+                const pick = await openVerifyPicker(getMemory(false));
+                if (pick) await runVerify(pick);
+                openManager({ tab: 'timeline' });
+            });
             return;
         }
         if (event.target.closest('#lm_hook_add')) {
@@ -1338,7 +1352,8 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
                 break;
             case 'lm_verify':
                 await saveThen(async () => {
-                    await runVerify();
+                    const pick = await openVerifyPicker(getMemory(false));
+                    if (pick) await runVerify(pick);
                     openManager({ tab: 'timeline' });
                 });
                 break;

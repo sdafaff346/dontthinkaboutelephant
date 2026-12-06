@@ -5,8 +5,8 @@
 const COST_LEVELS = {
     save: { label: '아끼기', hint: '요약만 해요. 자동 메모·검수·점검·검색어 늘리기는 꺼요. 무료 키나 한도가 빠듯할 때',
         set: { detail: 'standard', verifySummaries: 'off', liveStateUpdate: false, liveEvery: 4, checkContradictions: false, queryExpansion: false } },
-    normal: { label: '기본 (추천)', hint: '자세한 요약, 답변 4개마다 가벼운 자동 메모(장면·인물·끝난 일). 대부분 이거면 돼요',
-        set: { detail: 'detailed', verifySummaries: 'off', liveStateUpdate: true, liveEvery: 4, checkContradictions: false, queryExpansion: false } },
+    normal: { label: '기본 (추천)', hint: '자세한 요약, 답변 4개마다 가벼운 자동 메모(장면·인물·끝난 일), API 안 쓰는 요약 빠른 점검. 대부분 이거면 돼요',
+        set: { detail: 'detailed', verifySummaries: 'local', liveStateUpdate: true, liveEvery: 4, checkContradictions: false, queryExpansion: false } },
     careful: { label: '꼼꼼하게', hint: '요약을 원본과 한 번 더 대조하고, 답변 모순 점검·장면 상태 갱신·검색어 늘리기까지 켜요. API를 2~3배 써요',
         set: { detail: 'detailed', verifySummaries: 'flag', liveStateUpdate: true, liveEvery: 2, checkContradictions: true, queryExpansion: true } },
 };

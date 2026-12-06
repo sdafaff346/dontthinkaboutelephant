@@ -501,7 +501,7 @@ function nodeCard(node) {
       <span class="lm-range">${node.from === -1 ? '이전 채팅' : node.from < 0 ? '원본 삭제됨' : `#${node.from}~#${node.to}`}</span>
       ${node.condensed ? `<span class="lm-range">${node.condensed}회 압축됨</span>` : ''}
       ${node.starred ? '<span class="lm-chip lm-chip-star" title="중요 장면이 들어 있어서 정리할 때 줄이지 않아요">★ 중요</span>' : ''}
-      ${node.review?.length ? `<button type="button" class="lm-review" data-review="${esc(node.id)}" title="원본과 다른 곳이 있어요. 눌러서 확인해요">${icon('alert')}검토 필요 ${node.review.length}</button>` : node.verified ? '<span class="lm-range lm-verified" title="원본과 대조했어요">검수 통과</span>' : ''}
+      ${node.review?.length ? `<button type="button" class="lm-review" data-review="${esc(node.id)}" title="원본과 다른 곳이 있어요. 눌러서 확인해요">${icon('alert')}검토 필요 ${node.review.length}</button>` : node.verified === 'local' ? '<span class="lm-range" title="원문에 없는 이름·숫자만 찾아봤어요. 내용까지 대조하려면 검수하기를 눌러요">빠른 점검</span>' : node.verified ? `<span class="lm-range lm-verified" title="원본과 대조했어요${node.fixedCount ? `. 틀린 곳 ${node.fixedCount}개를 고쳤어요` : ''}">검수 통과${node.fixedCount ? ` · ${node.fixedCount}곳 고침` : ''}</span>` : ''}
       ${node.stale ? `<button type="button" class="lm-stale" data-resum="${esc(node.id)}" title="원본이 바뀌었거나 숨긴 메시지가 있어요. 눌러서 이 구간만 다시 요약해요">${icon('rotate')}다시 요약</button>` : ''}
       <span class="lm-spacer"></span>
       <span class="lm-ctl">

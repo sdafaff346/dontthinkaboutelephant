@@ -828,7 +828,8 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                     stale: !!node.stale,
                     starred: !!node.starred,
                     review: node.review || null,
-                    verified: !!node.verified,
+                    verified: node.verified || false,
+                    ...(node.fixedCount ? { fixedCount: node.fixedCount } : {}),
                     shiftScan: !!s.changesEnabled,
                 });
                 if (node.stale) gaps++;

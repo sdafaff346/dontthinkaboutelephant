@@ -38,7 +38,14 @@ function registerCommands() {
     simple('lm-locker', '물건과 이야기 속 편지·문자를 사람별로 모아 둔 사물함을 엽니다.', () => { openLocker(); return ''; });
     simple('lm-merge', '다른 채팅이나 파일의 기억을 지금 기억에 합칩니다.', async () => { await openMerge(); return ''; });
     simple('lm-compare', '같은 대화를 두 지시문 방식으로 요약해 비교합니다.', async () => { await compareStyles(); return ''; });
-    simple('lm-verify', '최근 요약을 원본과 대조해서 틀린 곳을 찾습니다. <code>/lm-verify 5</code> 처럼 개수를 줄 수 있어요.', async (v) => { await runVerify({ last: clampInt(v, 1, 50, 3) }); return ''; });
+    simple('lm-verify', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾습니다. <code>/lm-verify 5</code>(최근 5개), <code>/lm-verify unchecked</code>(아직 안 한 것), <code>flagged</code>(검토 필요만), <code>chapters</code>, <code>all</code>, 끝에 <code>quick</code>을 붙이면 API 없이 이름·숫자만 봐요.', async (v) => {
+        const words = String(v || '').toLowerCase().split(/\s+/).filter(Boolean);
+        const localOnly = words.includes('quick') || words.includes('local');
+        const scope = ['unchecked', 'flagged', 'chapters', 'all'].find(w => words.includes(w)) || 'recent';
+        const num = words.find(w => /^\d+$/.test(w));
+        await runVerify({ scope, localOnly, last: clampInt(num, 1, 50, 3) });
+        return '';
+    });
     simple('lm-estimate', '남은 메시지를 전부 압축할 때 드는 API 호출 수와 토큰을 어림합니다.', () => {
         const est = estimateRemaining();
         if (!est) return '';

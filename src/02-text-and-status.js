@@ -741,7 +741,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
                 title: node.title, when: node.when || '', text: node.text,
                 importance: node.importance, keywords: node.keywords,
                 pinned: false, condensed: 0, includeHidden: false,
-                stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: !!node.verified,
+                stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: node.verified || false,
                 msgCount: group.length,
             };
             // In story order: before the first memory that starts after it.

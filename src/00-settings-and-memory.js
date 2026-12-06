@@ -207,7 +207,7 @@ const defaultSettings = Object.freeze({
     checkCharacter: true,
     checkContextTokens: 12000,
     checkDoubleCheck: true,
-    verifySummaries: 'off',
+    verifySummaries: 'local',
     hooksEnabled: true,
     lockerEnabled: true,
     lockerInject: true,

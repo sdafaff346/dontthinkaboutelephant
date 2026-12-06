@@ -3237,3 +3237,49 @@
 .lm-root .lm-locker-acts .lm-icon-btn .lm-ic { width: 16px; height: 16px; }
 .lm-root .lm-locker-acts .lm-locker-edit { margin-left: 4px; }
 .lm-root .lm-locker-foot > .lm-jump-msg { font-size: 13px; color: var(--lm-accent-ink); }
+
+/* v2.5.0 summary verification */
+.lm-root .lm-btn-sm { padding: 4px 10px; min-height: 30px; font-size: 13px; }
+.lm-verify-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--lm-line);
+    border-radius: var(--lm-r);
+    background: var(--lm-card);
+}
+.lm-verify-label { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; font-size: 13.5px; }
+.lm-verify-label .lm-ic { width: 15px; height: 15px; color: var(--lm-accent); }
+.lm-verify-counts { display: inline-flex; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.lm-verify-n { padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--lm-line) 55%, transparent); color: var(--lm-muted); font-size: 12px; white-space: nowrap; }
+.lm-verify-n.lm-verify-ok { color: var(--lm-sage); }
+.lm-verify-n.lm-verify-bad { background: color-mix(in srgb, #D9A030 18%, transparent); color: color-mix(in srgb, #9A6A0E 85%, var(--lm-text)); font-weight: 600; }
+.lm-root[data-lm-mode="night"] .lm-verify-n.lm-verify-bad { color: #E9C46A; }
+.lm-verify-bar .lm-btn { margin: 0; }
+.lm-verify-pop h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 17px; font-weight: 700; }
+.lm-verify-pop h3 .lm-ic { width: 19px; height: 19px; color: var(--lm-accent); }
+.lm-verify-pop > .lm-verify-counts { margin: 8px 0 4px; }
+.lm-verify-opts { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.lm-verify-opt { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--lm-line); border-radius: var(--lm-r); cursor: pointer; line-height: 1.45; }
+.lm-verify-opt input { margin-top: 3px; flex: none; }
+.lm-verify-opt .lm-hint { font-size: 12.5px; }
+.lm-verify-opt.lm-dim { opacity: .55; cursor: default; }
+.lm-verify-cost { margin: 8px 0 0; }
+.lm-review-list { padding-left: 0; list-style: none; }
+.lm-review-item { position: relative; padding: 10px 12px; border: 1px solid var(--lm-line); border-left: 3px solid #D9A030; border-radius: var(--lm-r); background: var(--lm-card); }
+.lm-review-item p + p { margin-top: 4px; }
+.lm-review-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.lm-review-type { background: color-mix(in srgb, #D9A030 18%, transparent); color: color-mix(in srgb, #9A6A0E 85%, var(--lm-text)); }
+.lm-root[data-lm-mode="night"] .lm-review-type { color: #E9C46A; }
+.lm-review-type.lm-review-local { background: color-mix(in srgb, var(--lm-line) 60%, transparent); color: var(--lm-muted); }
+.lm-review-quote { font-size: 13px; text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--lm-warn-color) 70%, transparent); }
+.lm-review-new { font-size: 13px; color: var(--lm-sage); font-weight: 600; }
+.lm-review-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.lm-review-btns .lm-btn { margin: 0; flex: 0 1 auto; }
+.lm-review-btns .lm-btn.lm-on { outline: 2px solid var(--lm-accent); outline-offset: 1px; }
+.lm-review-done { margin-top: 6px !important; font-size: 12.5px; font-weight: 600; color: var(--lm-accent); }
+.lm-review-item.lm-picked-fix { border-left-color: var(--lm-sage); }
+.lm-review-item.lm-picked-drop { opacity: .7; border-left-color: var(--lm-line-strong); }

@@ -86,7 +86,7 @@ async function runFillGaps({ asked = false } = {}) {
                 title: node.title, when: node.when || '', text: node.text,
                 importance: node.importance, keywords: node.keywords,
                 pinned: false, condensed: 0, includeHidden: false,
-                stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: !!node.verified,
+                stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: node.verified || false,
                 msgCount: batch.to - batch.from + 1,
             };
             const at = memory.timeline.findIndex(n => n.from > batch.from);
@@ -145,7 +145,13 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
     setBusyUI(true);
     setProgress(`다시 요약 중 (#${batch.from}~#${batch.to})`);
     try {
-        const { node: fresh, ops, events, hooks, changes } = await summarizeBatch(memory, batch);
+        let summary = await summarizeBatch(memory, batch);
+        // A summary written again because of a check is checked again, so the user sees whether it helped.
+        const vmode = verifyMode();
+        if (!summary.node.blocked && (notes || VERIFY_MODEL_MODES.has(vmode))) {
+            summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: vmode === 'patch' ? 'patch' : 'flag' });
+        }
+        const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;
         markStarredNode(fresh, batch);
         pushHistory(memory, `다시 요약 #${batch.from}-#${batch.to}`);
@@ -161,8 +167,10 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             to: batch.to,
             msgCount: indices.length,
             starred: !!fresh.starred || !!node.starred,
-            review: null,
-            verified: false,
+            review: fresh.review || null,
+            verified: fresh.verified || false,
+            fixedCount: fresh.fixedCount || 0,
+            waved: [],
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
