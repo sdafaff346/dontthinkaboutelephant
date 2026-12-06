@@ -435,7 +435,7 @@ function hooksPaneHtml(memory) {
       <button type="button" class="lm-toolbtn lm-toolbtn-accent" id="lm_hook_add">${icon('plus')}<span>복선 추가</span></button>
       <label class="lm-restore"><input type="checkbox" id="lm_hook_open_only"><span>안 풀린 것만</span></label>
     </div>
-    <p class="lm-hint lm-pane-intro">요약할 때 나중에 회수될 만한 암시·수수께끼·약속을 모아 둬요. 안 풀린 복선은 중요한 것부터 AI에게 “잊지 말 것”으로 전달하고, 이야기에서 풀리면 회수됨으로 바뀌어요.${getSettings().hooksEnabled ? '' : ' <b>지금은 설정 → 요약 탭의 "복선 추적"이 꺼져 있어요.</b>'}</p>
+    <p class="lm-hint lm-pane-intro">요약할 때 나중에 회수될 만한 암시·수수께끼·약속을 모아 둬요. 안 풀린 복선은 중요한 것부터 AI에게 “잊지 말 것”으로 전달하고, 이야기에서 풀리면 회수됨으로 바뀌어요.${getSettings().hooksEnabled ? '' : ' <b>지금은 설정 → 챙길 것 탭의 "복선 추적"이 꺼져 있어요.</b>'}</p>
     ${hooks.length ? bulkBar('hooks') : ''}
     <div id="lm_hooks" class="lm-list">${ordered.map(hookRow).join('') || '<div class="lm-empty lm-hook-empty">아직 모인 복선이 없어요. 압축하면 자동으로 찾아 두고, 직접 추가해도 돼요.</div>'}</div>`;
 }

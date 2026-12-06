@@ -33,7 +33,9 @@ function currentChatType(memory) {
 function setupWizardHtml() {
     const s = getSettings();
     const memory = hasChat() ? getMemory(false) : null;
-    const cost = currentCostLevel(s) || 'normal';
+    // Someone who already set things up by hand matches none of the levels: pick nothing, so
+    // pressing 적용 does not quietly change their summary, memo and check settings.
+    const cost = currentCostLevel(s) || (s.setupDone ? '' : 'normal');
     const type = currentChatType(memory);
     const radio = (name, map, picked) => Object.entries(map).map(([k, v]) => `
       <label class="lm-setup-opt"><input type="radio" name="${name}" value="${k}" ${k === picked ? 'checked' : ''}><span><b>${esc(v.label)}</b><small>${esc(v.hint)}</small></span></label>`).join('');
@@ -53,6 +55,7 @@ function setupWizardHtml() {
   </section>
   <section class="lm-setup-step">
     <h4><span class="lm-setup-num">3</span>API를 얼마나 쓸까요</h4>
+    ${cost ? '' : '<p class="lm-hint">지금 설정은 셋 중 어디에도 딱 맞지 않아요. 고르지 않으면 그대로 둬요.</p>'}
     <div class="lm-setup-opts">${radio('lm_setup_cost', COST_LEVELS, cost)}</div>
   </section>
   <section class="lm-setup-step">
@@ -87,7 +90,7 @@ async function applyRecommended({ ask = true } = {}) {
     const changed = recommendedChanges(s);
     if (ask) {
         const ok = await lmConfirm('추천 설정으로', `<p>요약·회상·압축처럼 확장이 움직이는 방식을 추천값으로 맞춰요. ${changed.length ? `지금과 다른 설정 <b>${changed.length}개</b>가 바뀌어요.` : '이미 추천 설정이에요.'}</p>
-<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 장면 메모는 답변 ${defaultSettings.liveEvery}개마다 가볍게 적어요. 답변 점검은 꺼요.</p>
+<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 장면 메모는 답변 ${defaultSettings.liveEvery}개마다 가볍게 적어요. 요약 검수는 '빠른 점검'(API 안 씀), 사물함은 켜요. 답변 점검은 꺼요.</p>
 <p class="lm-hint">요약 모델, 요약 언어, 프롬프트, 금지어, 설정 묶음, 로어북, 임베딩 설정은 그대로예요. 기억 내용은 건드리지 않아요.</p>`);
         if (!ok) return false;
     }

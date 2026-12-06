@@ -218,6 +218,24 @@ function buildStableMemoryText(memory) {
     return buildStableMemoryTextRaw(fitMemoryView(base, budget, buildStableMemoryTextRaw));
 }
 
+// True once something of the story itself is in the memory. A new chat with only the
+// character's saved frame and character notes has nothing summarized yet, and must not be told
+// that "earlier messages were compressed" (the model would invent a past).
+function storyRecorded(memory) {
+    return !!(memory && (memory.cursor >= 0 || memory.timeline?.length || memory.saga?.text || memory.earlier?.length
+        || memory.ledger?.entries?.some(e => e.cat !== 'note' || e.value) || memory.canon?.facts?.length));
+}
+
+function notesOnlyBlock(sections) {
+    return [
+        '<story_notes>',
+        'Notes about this story and its characters, kept for consistency. Nothing has been summarized yet: the story so far is the messages themselves. Use these notes silently; do not repeat them in replies.',
+        '',
+        sections.join('\n\n'),
+        '</story_notes>',
+    ].join('\n');
+}
+
 function buildStableMemoryTextRaw(memory) {
     memory = layeredView(memory);
     const sections = [];
@@ -237,6 +255,7 @@ function buildStableMemoryTextRaw(memory) {
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
     if (!sections.length) return '';
+    if (!storyRecorded(memory)) return notesOnlyBlock(sections);
     const covered = memory.cursor >= 0 ? `messages #0-#${memory.cursor}` : 'earlier messages';
     return [
         '<story_memory>',
@@ -368,7 +387,7 @@ function buildNowText(memory) {
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
     if (divergences.length) lines.push(`Story overrides canon on: ${divergences.join('; ')}`);
     if (!lines.length || (lines.length === 1 && fresh)) return '';
-    return `[Continuity: stay consistent with <story_memory>]\n${lines.join('\n')}`;
+    return `[Continuity: stay consistent with <${storyRecorded(memory) ? 'story_memory' : 'story_notes'}>]\n${lines.join('\n')}`;
 }
 
 // What goes into the prompt, in both layouts.
@@ -414,6 +433,6 @@ function buildAnchorText(memory) {
     const belongings = belongingsNowText(memory);
     if (belongings) bits.push(belongings);
     if (!bits.length && !memory.timeline.length && !memory.saga.text) return '';
-    return `[Continuity check: stay consistent with <story_memory>. ${bits.join(' / ')}]`;
+    return `[Continuity check: stay consistent with <${storyRecorded(memory) ? 'story_memory' : 'story_notes'}>. ${bits.join(' / ')}]`;
 }
 

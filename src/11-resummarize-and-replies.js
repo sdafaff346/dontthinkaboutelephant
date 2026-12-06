@@ -150,6 +150,10 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         const vmode = verifyMode();
         if (!summary.node.blocked && (notes || VERIFY_MODEL_MODES.has(vmode))) {
             summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: vmode === 'patch' ? 'patch' : 'flag' });
+        } else if (!summary.node.blocked && vmode === 'local') {
+            // The default quick check (no API) runs here too, so a summary written again does not
+            // fall back to "not checked" while every other one shows "quick check".
+            summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: 'local' });
         }
         const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;

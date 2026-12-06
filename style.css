@@ -3283,3 +3283,41 @@
 .lm-review-done { margin-top: 6px !important; font-size: 12.5px; font-weight: 600; color: var(--lm-accent); }
 .lm-review-item.lm-picked-fix { border-left-color: var(--lm-sage); }
 .lm-review-item.lm-picked-drop { opacity: .7; border-left-color: var(--lm-line-strong); }
+
+/* ---------------------------------------------------------------- v2.5.2 */
+/* 사물함 탭: "사물함 열기"가 좁게 눌려 한 글자씩 세로로 깨지던 것 */
+.lm-root .lm-locker-tabtools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 6px 0 12px; }
+.lm-root .lm-locker-tabtools .lm-btn { flex: none; width: auto; margin: 0; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.lm-root .lm-locker-tabtools .lm-hint { flex: 1 1 180px; min-width: 0; margin: 0; }
+/* 사물함 창 제목이 "사물/함"으로 끊기던 것: 제목은 한 줄, 버튼이 다음 줄로 */
+.lm-root.lm-locker > .lm-pop-head h3 { flex: 1 0 auto; white-space: nowrap; }
+.lm-root.lm-locker > .lm-pop-head .lm-locker-kobox { flex: 0 1 auto; justify-content: flex-end; }
+/* 사물함 종류 칩: 휴대폰에서 한 줄로 밀어 보기 (물건 카드가 첫 화면에 보이게) */
+@media (max-width: 600px) {
+    .lm-root .lm-locker-types { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; }
+    .lm-root .lm-locker-types > * { flex: none; }
+}
+
+/* 기억장 탭 11개: 3줄 → 2줄 (6칸 격자) */
+.lm-manager .lm-tabs-line { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; }
+.lm-manager .lm-tabs-line .lm-tab { justify-content: center; min-width: 0; padding: 9px 2px 8px; gap: 4px; white-space: nowrap; letter-spacing: -0.01em; }
+@media (max-width: 600px) {
+    .lm-manager .lm-tabs-line { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 4px; }
+    .lm-manager .lm-tabs-line .lm-tab { padding: 7px 2px 6px; gap: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* 요약 검수 줄: 타임라인 도구 바로 아래 */
+.lm-verify-bar { margin: 2px 0 12px; }
+.lm-verify-n.lm-verify-dim { opacity: .75; }
+/* 고르기 창: 라디오·체크 상자를 테마 색으로 */
+.lm-verify-opt input[type="radio"], .lm-verify-opt input[type="checkbox"] { accent-color: var(--lm-accent); width: 16px; height: 16px; }
+.lm-verify-opt:has(input:checked) { border-color: color-mix(in srgb, var(--lm-accent) 70%, var(--lm-line)); background: color-mix(in srgb, var(--lm-accent) 8%, transparent); }
+
+/* 검토 창 */
+.lm-review-quote.lm-review-unsure { text-decoration: none; color: var(--lm-muted); }
+.lm-review-actions-top { margin: 4px 0 10px; }
+.lm-review-legacy { padding: 6px 10px; border-radius: var(--lm-r-sm); background: var(--lm-sunken); }
+.lm-review-edit { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; font-size: 13px; color: var(--lm-muted); }
+.lm-review-edit > span { flex: none; white-space: nowrap; }
+.lm-review-edit input.text_pole { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 14px; }
+.lm-review-btns .lm-btn[disabled] { opacity: .45; cursor: default; }

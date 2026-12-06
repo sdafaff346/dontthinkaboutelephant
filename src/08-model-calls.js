@@ -54,6 +54,8 @@ const MODEL_TASKS = {
     helper: { label: '번역·도우미', hint: '한국어로 보기, 언어 맞추기, 상투 표현 골라 주기' },
 };
 const CURRENT_API = '@current';
+// Jobs counted on their own line in the usage table, though they use another job's model.
+const USAGE_ONLY = { verify: { label: '요약 검수' } };
 
 function taskProfile(task) {
     const s = getSettings();
@@ -65,7 +67,7 @@ function taskProfile(task) {
     return s.profileId;
 }
 
-async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '' } = {}) {
+async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '', usage = '' } = {}) {
     const s = getSettings();
     // Calls that write memory notes end with the summary-language reminder.
     const primary = profileId === undefined ? taskProfile(task) : profileId;
@@ -73,7 +75,7 @@ async function callModel(systemText, userText, { retries = null, expectTag = nul
     if (reminder) userText = `${userText}\n\n${reminder}`;
     try {
         const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
-        noteUsage(task, systemText.length + userText.length, String(out || '').length);
+        noteUsage(usage || task, systemText.length + userText.length, String(out || '').length);
         return out;
     } catch (err) {
         const fallback = s.fallbackProfileId;
@@ -90,7 +92,7 @@ function noteUsage(task, inChars, outChars) {
         const memory = getMemory(false);
         if (!memory) return;
         const u = memory.usage || (memory.usage = { since: Date.now(), calls: 0, inTok: 0, outTok: 0, byTask: {} });
-        const k = MODEL_TASKS[task] ? task : 'other';
+        const k = MODEL_TASKS[task] || USAGE_ONLY[task] ? task : 'other';
         u.calls++;
         u.inTok += Math.round(inChars / 3);
         u.outTok += Math.round(outChars / 3);
@@ -109,7 +111,7 @@ function usageHtml(memory) {
     const u = memory?.usage;
     if (!u?.calls) return '<p class="lm-hint">이 채팅에서 아직 기억 작업으로 모델을 부르지 않았어요.</p>';
     const rows = Object.entries(u.byTask).sort((a, b) => b[1].inTok - a[1].inTok).map(([k, t]) => `
-<tr><th>${esc(MODEL_TASKS[k]?.label || '기타')}</th><td>${t.calls.toLocaleString()}번</td><td>${fmtTok(t.inTok)}</td><td>${fmtTok(t.outTok)}</td></tr>`).join('');
+<tr><th>${esc(MODEL_TASKS[k]?.label || USAGE_ONLY[k]?.label || '기타')}</th><td>${t.calls.toLocaleString()}번</td><td>${fmtTok(t.inTok)}</td><td>${fmtTok(t.outTok)}</td></tr>`).join('');
     return `
 <div class="lm-usage">
   <p class="lm-usage-sum">${new Date(u.since).toLocaleDateString()}부터 이 채팅에서 기억 작업으로 모델을 <b>${u.calls.toLocaleString()}번</b> 불렀어요. 보낸 양 약 <b>${fmtTok(u.inTok)}</b> 토큰, 받은 양 약 <b>${fmtTok(u.outTok)}</b> 토큰이에요.</p>

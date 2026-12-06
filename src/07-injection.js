@@ -342,7 +342,7 @@ const SECTION_KO = [
 
 function memorySections(text) {
     const out = [];
-    const body = String(text || '').replace(/^<story_memory>[\s\S]*?\n\n/, '').replace(/<\/story_memory>\s*$/, '');
+    const body = String(text || '').replace(/^<story_(?:memory|notes)>[\s\S]*?\n\n/, '').replace(/<\/story_(?:memory|notes)>\s*$/, '');
     for (const chunk of body.split(/\n\n(?=\[)/)) {
         const head = (chunk.match(/^\[([^\]\n]+)\]/) || [])[1];
         if (!head) { if (out.length) out[out.length - 1].tokens += estTokens(chunk); continue; }

@@ -110,14 +110,28 @@ function scriptsOf(text) {
 }
 
 // True when a name (or any spelling the cast knows for that person) shows up in the source.
-function nameInSource(memory, name, srcNorm) {
+// A Korean name of one or two syllables ("진", "하나") is also an everyday word part ("진짜",
+// "하나도"), so it only counts where it stands as a word: nothing Korean right before it, and
+// after it nothing or a particle / title.
+const SHORT_NAME_AFTER = '은는이가을를의에와과도만께한야아랑씨님군양';
+function shortNameIn(name, srcRaw) {
+    return new RegExp(`(?<![가-힣])${escRe(name)}(?![가-힣]|$)|(?<![가-힣])${escRe(name)}(?=[${SHORT_NAME_AFTER}])`).test(srcRaw)
+        || new RegExp(`(?<![가-힣])${escRe(name)}$`, 'm').test(srcRaw);
+}
+
+function nameInSource(memory, name, srcNorm, srcRaw = '') {
     const variants = new Set([name]);
     const member = memory?.cast?.length ? castFind(memory, name) : null;
     if (member) for (const x of memberNames(member)) variants.add(x);
     for (const v of variants) {
         for (const part of [v, ...nameParts(v)]) {
             const n = normQuote(part);
-            if (n.length >= 1 && srcNorm.includes(n)) return true;
+            if (n.length < 1) continue;
+            if (srcRaw && /^[가-힣]{1,2}$/.test(n)) {
+                if (shortNameIn(n, srcRaw)) return true;
+                continue;
+            }
+            if (srcNorm.includes(n)) return true;
         }
     }
     return false;
@@ -137,7 +151,9 @@ function localSummaryCheck(memory, source, targets) {
     const srcText = source.lines.join('\n');
     const srcNorm = normQuote(srcText);
     const srcScripts = scriptsOf(srcText);
-    const srcDigits = srcText.normalize('NFKC').replace(/,(?=\d{3})/g, '');
+    // Message numbers ("[#125] ...") are not story numbers, and a number only counts when it stands
+    // on its own: "25" must not be found inside "#125" or "2025".
+    const srcDigits = srcText.replace(/^\[#\d+[^\]\n]*\]/gm, '').normalize('NFKC').replace(/(\d),(?=\d{3}(?!\d))/g, '$1');
     const { name1, name2 } = ctx();
     const skip = new Set([name1, name2, 'User', 'Character'].filter(Boolean).map(normName));
     const found = [];
@@ -152,7 +168,7 @@ function localSummaryCheck(memory, source, targets) {
         const name = String(raw || '').replace(/\s*\(.*?\)\s*/g, '').trim();
         if (!name || name.length > 40 || skip.has(normName(name))) return;
         if (!scriptsOf(name).some((on, i) => on && srcScripts[i])) return;
-        if (nameInSource(memory, name, srcNorm)) return;
+        if (nameInSource(memory, name, srcNorm, srcText.normalize('NFKC'))) return;
         flag({
             type: 'local_name', target: t.kind, ref: t.ref, key: t.key || '', quote: name, evidence: '', msg: null,
             problem: `"${name}"이라는 이름이 원문에 나오지 않아요. 다른 사람과 헷갈렸거나 지어낸 이름일 수 있어요.`,
@@ -165,7 +181,7 @@ function localSummaryCheck(memory, source, targets) {
         if (t.kind === 'ledger' && t.cat === 'character') checkName(t.key, t);
         for (const num of numbersIn(t.text)) {
             const bare = num.replace(/,/g, '');
-            if (srcDigits.includes(bare)) continue;
+            if (new RegExp(`(?<![\\d.])${escRe(bare)}(?![\\d]|\\.\\d)`).test(srcDigits)) continue;
             flag({
                 type: 'local_number', target: t.kind, ref: t.ref, key: t.key || '', quote: num, evidence: '', msg: null,
                 problem: `숫자 "${num}"이 원문에 나오지 않아요. 글자로 적힌 숫자(예: 사흘, 三日)였다면 괜찮아요.`,
@@ -213,7 +229,7 @@ Reply with exactly this block and nothing else:
         sus,
         'Check the notes against the source now.',
     ].filter(Boolean).join('\n\n');
-    const out = await callModel(system, user, { task: 'check', expectTag: 'issues', retries: 1 });
+    const out = await callModel(system, user, { task: 'check', usage: 'verify', expectTag: 'issues', retries: 1 });
     const list = parseJsonLenient(extractTag(out, 'issues') || '[]');
     if (!Array.isArray(list)) return [];
     return groundIssues(list, targets, source);
@@ -296,7 +312,52 @@ function appendSentence(text, sentence) {
 // Applies one finding to a set of writable notes:
 //   { node, events: [objects with .text], ledger: [objects with .value, .key] }.
 // Returns true if something changed.
+// A quick-check finding names one wrong name or number; the user types the right one.
+// Every place that one note uses it changes (an event's character list too).
+function applyLocalFix(item, notes) {
+    const from = String(item.quote || '').trim();
+    const to = String(item.replace || '').trim();
+    if (!from || !to || from === to) return false;
+    const swap = (t) => String(t ?? '').split(from).join(to);
+    if (item.target === 'summary') {
+        const next = swap(notes.node.text);
+        if (next === notes.node.text) return false;
+        notes.node.text = next;
+        return true;
+    }
+    if (item.target === 'event') {
+        const shown = (notes.events || []).filter(e => e && String(e.text || '').trim()).slice(0, VERIFY_MAX_EVENTS);
+        const at = Number(String(item.ref || '').replace(/\D/g, '')) - 1;
+        const pool = at >= 0 && shown[at] ? [shown[at]] : shown;
+        let changed = false;
+        for (const e of pool) {
+            const text = swap(e.text);
+            const chars = Array.isArray(e.characters) ? e.characters.map(n => (String(n).trim() === from ? to : n)) : e.characters;
+            if (text !== e.text || JSON.stringify(chars) !== JSON.stringify(e.characters)) {
+                e.text = text;
+                e.characters = chars;
+                changed = true;
+            }
+            if (changed) break;
+        }
+        return changed;
+    }
+    let changed = false;
+    for (const e of notes.ledger || []) {
+        if (item.key && String(e.key).toLowerCase() !== item.key.toLowerCase()) continue;
+        const key = swap(e.key);
+        const value = swap(e.value);
+        if (key !== e.key || value !== e.value) {
+            e.key = key;
+            e.value = value;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 function applyIssueTo(item, notes) {
+    if (item?.local) return applyLocalFix(item, notes);
     if (!item?.fixable || !item.replace) return false;
     if (item.target === 'summary') {
         const next = item.type === 'missing' ? appendSentence(notes.node.text, item.replace) : replaceLoose(notes.node.text, item.quote, item.replace);
@@ -306,9 +367,17 @@ function applyIssueTo(item, notes) {
     }
     const pool = item.target === 'event' ? notes.events || [] : notes.ledger || [];
     const field = item.target === 'event' ? 'text' : 'value';
-    const ordered = item.target === 'ledger' && item.key
-        ? [...pool.filter(e => String(e.key).toLowerCase() === item.key.toLowerCase()), ...pool.filter(e => String(e.key).toLowerCase() !== item.key.toLowerCase())]
-        : pool;
+    let ordered = pool;
+    if (item.target === 'ledger' && item.key) {
+        ordered = [...pool.filter(e => String(e.key).toLowerCase() === item.key.toLowerCase()), ...pool.filter(e => String(e.key).toLowerCase() !== item.key.toLowerCase())];
+    } else if (item.target === 'event') {
+        // [E2] is the second event the checker was shown (events with text, in order): try that
+        // one first, so the same words in another event of the episode are not changed instead.
+        const shown = pool.filter(e => e && String(e.text || '').trim()).slice(0, VERIFY_MAX_EVENTS);
+        const at = Number(String(item.ref || '').replace(/\D/g, '')) - 1;
+        const named = at >= 0 ? shown[at] : null;
+        if (named) ordered = [named, ...pool.filter(e => e !== named)];
+    }
     for (const e of ordered) {
         const next = replaceLoose(e[field], item.quote, item.replace);
         if (next !== null && next !== e[field]) {
@@ -375,7 +444,7 @@ async function verifyAfterSummary(memory, batch, summary, { mode: forced = null 
         if (mode === 'local') {
             summary.node.review = suspects.length ? suspects : null;
             summary.node.verified = 'local';
-            if (suspects.length) logActivity('compress', `${range} 빠른 점검: 원문에서 못 찾은 이름·숫자 ${suspects.length}개`, 'warn');
+            if (suspects.length) logActivity('compress', `${range} 빠른 점검: 원문에서 그대로 못 찾은 이름·숫자 ${suspects.length}개 (번역된 이름이면 괜찮아요)`);
             return summary;
         }
         setProgress(`요약 검수 중 (${range})`);
@@ -425,12 +494,14 @@ function verifyPool(memory) {
 
 function verifyCounts(memory) {
     const pool = verifyPool(memory);
-    const c = { total: pool.length, ok: 0, review: 0, local: 0, none: 0, chapters: 0 };
+    const c = { total: pool.length, ok: 0, review: 0, local: 0, old: 0, none: 0, chapters: 0, chaptersNone: 0 };
     for (const n of pool) {
         if (n.tier === 'chapter') c.chapters++;
         if (n.review?.length) c.review++;
         else if (n.verified === 'local') c.local++;
+        else if (n.verified === 'old') c.old++;
         else if (n.verified) c.ok++;
+        else if (n.tier === 'chapter') c.chaptersNone++;
         else c.none++;
     }
     return c;
@@ -439,7 +510,7 @@ function verifyCounts(memory) {
 function verifyPick(memory, scope = 'recent', last = 3) {
     const pool = verifyPool(memory);
     switch (scope) {
-        case 'unchecked': return pool.filter(n => !n.verified || n.verified === 'local');
+        case 'unchecked': return pool.filter(n => !n.verified || n.verified === 'local' || n.verified === 'old');
         case 'flagged': return pool.filter(n => n.review?.length);
         case 'chapters': return pool.filter(n => n.tier === 'chapter');
         case 'all': return pool;
@@ -453,7 +524,7 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
     const nodes = nodeIds ? verifyPool(memory).filter(n => nodeIds.includes(n.id)) : verifyPick(memory, scope, last);
     const work = nodes.map(n => ({ node: n, source: verifySource(memory, n) })).filter(x => x.source);
     if (!work.length) {
-        toastr.info(scope === 'flagged' ? '검토 필요 표시가 있는 요약이 없어요.' : scope === 'unchecked' ? '아직 검수하지 않은 요약이 없어요.' : '검수할 요약이 없어요. 원본 메시지가 남아 있는 에피소드와, 합친 에피소드가 보관된 챕터만 검수할 수 있어요.');
+        toastr.info(scope === 'flagged' ? '확인할 곳이 남은 요약이 없어요.' : scope === 'unchecked' ? '아직 검수하지 않은 요약이 없어요.' : '검수할 요약이 없어요. 원본 메시지가 남아 있는 에피소드와, 합친 에피소드가 보관된 챕터만 검수할 수 있어요.');
         return 0;
     }
     const chatId = ctx().getCurrentChatId();
@@ -476,10 +547,12 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
             const waved = new Set((node.waved || []).map(String));
             const fresh = issues.filter(x => !waved.has(issueKey(x)));
             node.review = fresh.length ? fresh : null;
-            node.verified = localOnly ? (node.verified === true ? true : 'local') : true;
+            node.verified = localOnly ? (node.verified === true || node.verified === 'old' ? node.verified : node.tier === 'chapter' ? node.verified || false : 'local') : true;
             found += fresh.length;
             if (fresh.length) flagged++;
             done++;
+            // Model checks cost API: keep what is done even if the tab is closed half way.
+            if (!localOnly && done % 3 === 0 && stillSameChat(chatId)) await ctx().saveMetadata();
             await sleep(0);
         }
         if (done && stillSameChat(chatId)) await ctx().saveMetadata();
@@ -510,11 +583,14 @@ function issueKey(x) {
 // ------------------------------------------------ screens
 
 function verifyCountsHtml(c) {
+    // Counts are summaries, not findings: "확인할 요약 1" next to a card that says "확인할 곳 6".
     return [
         c.ok ? `<span class="lm-verify-n lm-verify-ok">통과 ${c.ok}</span>` : '',
-        c.review ? `<span class="lm-verify-n lm-verify-bad">검토 필요 ${c.review}</span>` : '',
-        c.local ? `<span class="lm-verify-n">빠른 점검만 ${c.local}</span>` : '',
+        c.review ? `<span class="lm-verify-n lm-verify-bad">확인할 요약 ${c.review}</span>` : '',
+        c.local ? `<span class="lm-verify-n" title="API 없이 이름·숫자만 봤어요">빠른 점검만 ${c.local}</span>` : '',
+        c.old ? `<span class="lm-verify-n" title="v2.5.0 전 검수예요. 요약 글만 봤고 사건·기록부는 안 봤어요">예전 검수 ${c.old}</span>` : '',
         c.none ? `<span class="lm-verify-n">아직 안 함 ${c.none}</span>` : '',
+        c.chaptersNone ? `<span class="lm-verify-n lm-verify-dim" title="챕터는 합칠 때 자동으로 검수하지 않아요. 원하면 검수하기 → 챕터만">챕터 ${c.chaptersNone}</span>` : '',
     ].filter(Boolean).join('');
 }
 
@@ -533,6 +609,15 @@ async function openVerifyPicker(memory) {
         return null;
     }
     const count = (scope) => verifyPick(memory, scope, 3).length;
+    // Each check sends the whole stretch of the story again, so show roughly how much.
+    const sizeOf = new Map();
+    const tokensFor = (scope) => verifyPick(memory, scope, 3).reduce((sum, n) => {
+        if (!sizeOf.has(n.id)) {
+            const src = verifySource(memory, n);
+            sizeOf.set(n.id, src ? estTokens(src.lines.join('\n')) + 1500 : 0);
+        }
+        return sum + sizeOf.get(n.id);
+    }, 0);
     const opt = (scope, label, hint, on = false) => {
         const k = count(scope);
         return `<label class="lm-verify-opt${k ? '' : ' lm-dim'}"><input type="radio" name="lm_verify_scope" value="${scope}"${on && k ? ' checked' : ''}${k ? '' : ' disabled'}><span><b>${label}</b> <span class="lm-range">${k}개</span><br><span class="lm-hint">${hint}</span></span></label>`;
@@ -546,8 +631,8 @@ async function openVerifyPicker(memory) {
   <div class="lm-verify-counts">${verifyCountsHtml(n)}</div>
   <div class="lm-verify-opts">
     ${opt('unchecked', '아직 검수 안 한 것', '처음 쓰는 거라면 이걸로 시작해요', first === 'unchecked')}
-    ${opt('flagged', '검토 필요만 다시', '고친 뒤에 다시 확인할 때', first === 'flagged')}
-    ${opt('recent', '최근 에피소드 3개', '방금 압축한 것만 볼 때', first === 'recent')}
+    ${opt('flagged', '확인할 곳이 있는 것만 다시', '고친 뒤에 다시 확인할 때', first === 'flagged')}
+    ${opt('recent', '최근 에피소드 (최대 3개)', '방금 압축한 것만 볼 때', first === 'recent')}
     ${n.chapters ? opt('chapters', '챕터만', '에피소드를 합칠 때 틀어진 곳을 찾아요') : ''}
     ${opt('all', '전부 다시', '기억이 많으면 오래 걸리고 API를 많이 써요')}
   </div>
@@ -561,7 +646,8 @@ async function openVerifyPicker(memory) {
         const scope = pop.querySelector('input[name="lm_verify_scope"]:checked')?.value;
         const local = pop.querySelector('#lm_verify_local').checked;
         const k = scope ? count(scope) : 0;
-        costEl.textContent = !k ? '' : local ? `요약 ${k}개 · API를 쓰지 않아요` : `요약 ${k}개 · API 약 ${k}번 (작업별 모델의 "점검" 모델을 써요)`;
+        const where = getSettings().perTaskModels ? '작업별 모델의 "답변 점검" 모델' : '요약 모델';
+        costEl.textContent = !k ? '' : local ? `요약 ${k}개 · API를 쓰지 않아요` : `요약 ${k}개 · API ${k}번, 보내는 양 약 ${fmtTok(tokensFor(scope))} 토큰 (${where}로)`;
     };
     pop.addEventListener('change', update);
     update();
@@ -581,13 +667,14 @@ function reviewItemHtml(x, i) {
 <li class="lm-review-item" data-i="${i}">
   <div class="lm-review-tags">${type ? `<span class="lm-chip lm-review-type${x.local ? ' lm-review-local' : ''}">${esc(type)}</span>` : ''}${where ? `<span class="lm-range">${where}</span>` : ''}${x.msg !== null && x.msg !== undefined ? `<span class="lm-range">원본 #${x.msg}</span>` : ''}</div>
   <p>${esc(x.problem)}</p>
-  ${x.quote && !x.local ? `<p class="lm-review-quote">적힌 말: “${esc(x.quote)}”</p>` : ''}
+  ${x.quote && !x.local ? `<p class="lm-review-quote${x.unsure === 'quote' ? ' lm-review-unsure' : ''}">적힌 말: “${esc(x.quote)}”</p>` : ''}
   ${x.evidence ? `<p class="lm-review-fix">원본: “${esc(x.evidence)}”</p>` : legacy && x.fix ? `<p class="lm-review-fix">원본: ${esc(x.fix)}</p>` : ''}
   ${!legacy && x.fix && !x.evidence ? `<p class="lm-review-fix">${esc(x.fix)}</p>` : ''}
   ${x.fixable ? `<p class="lm-review-new">${x.type === 'missing' ? '덧붙일 말' : '고칠 말'}: “${esc(x.replace)}”</p>` : ''}
+  ${x.local && x.quote ? `<label class="lm-review-edit"><span>${x.type === 'local_number' ? '맞는 숫자' : '맞는 이름'}</span><input type="text" class="text_pole lm-review-input" value="${esc(x.replace || '')}" placeholder="“${esc(x.quote)}” 대신 쓸 말" aria-label="고칠 말"></label>` : ''}
   ${x.unsure ? `<p class="lm-hint">${x.unsure === 'quote' ? '요약에서 이 말을 그대로 찾지 못했어요. 이미 고쳤거나 검수 모델이 잘못 옮겼을 수 있어요.' : '근거 문장을 원본에서 그대로 찾지 못했어요. 한 번 더 확인해 주세요.'}</p>` : ''}
   <div class="lm-review-btns">
-    ${x.fixable ? `<button type="button" class="menu_button lm-btn lm-btn-sm lm-btn-primary" data-pick="fix">${icon('check')}<span>이대로 고치기</span></button>` : ''}
+    ${x.fixable || (x.local && x.quote) ? `<button type="button" class="menu_button lm-btn lm-btn-sm lm-btn-primary" data-pick="fix"${x.local && !x.replace ? ' disabled' : ''}>${icon('check')}<span>${x.local ? '이렇게 고치기' : '이대로 고치기'}</span></button>` : ''}
     <button type="button" class="menu_button lm-btn lm-btn-sm" data-pick="drop">${icon('close')}<span>괜찮아요</span></button>
   </div>
   <p class="lm-review-done" hidden></p>
@@ -604,8 +691,11 @@ async function showReview(node) {
     const sure = items.filter(x => x.fixable && !x.unsure).length;
     root.innerHTML = `
 <div class="lm-root lm-review-pop">
-  <h3>${icon('alert')}검토할 곳 ${items.length}개</h3>
-  <p class="lm-hint">“${esc(node.title)}” ${node.tier === 'chapter' ? '챕터를 합치기 전 에피소드 요약과' : `요약을 원본(#${node.from}~#${node.to})과`} 대조했어요. 하나씩 <b>이대로 고치기</b>나 <b>괜찮아요</b>를 고르고 <b>적용</b>을 눌러요. 고른 것만 바뀌고, 되돌리기로 되돌릴 수 있어요.</p>
+  <h3>${icon('alert')}확인할 곳 ${items.length}개</h3>
+  <p class="lm-hint">“${esc(node.title)}” ${node.tier === 'chapter' ? '챕터를 합치기 전 에피소드 요약과' : `요약을 원본(#${node.from}~#${node.to})과`} 대조했어요. 하나씩 <b>고치기</b>나 <b>괜찮아요</b>를 고르고 <b>적용</b>을 눌러요. 고른 것만 바뀌고, 되돌리기로 되돌릴 수 있어요.</p>
+  ${items.some(x => !x.type) ? '<p class="lm-hint lm-review-legacy">예전 검수에서 나온 지적은 고칠 말이 없어서 그 부분만 고칠 수 없어요. 검수하기로 다시 검수하면 고칠 말까지 나와요.</p>' : ''}
+  ${items.some(x => x.local) ? '<p class="lm-hint">“빠른 점검” 지적은 API 없이 글자만 맞춰 본 거예요. 번역된 이름이면 괜찮아요를, 진짜 틀렸으면 맞는 말을 적고 고치기를 눌러요.</p>' : ''}
+  ${sure > 1 && items.length > 3 ? `<div class="lm-review-actions lm-review-actions-top"><button type="button" class="menu_button lm-btn" data-act="fixall">${icon('check')}<span>근거가 확인된 것 모두 고르기 (${sure})</span></button></div>` : ''}
   <ol class="lm-review-list">${items.map(reviewItemHtml).join('')}</ol>
   <div class="lm-review-actions">
     ${sure > 1 ? `<button type="button" class="menu_button lm-btn" data-act="fixall">${icon('check')}<span>근거가 확인된 것 모두 고르기 (${sure})</span></button>` : ''}
@@ -631,6 +721,17 @@ async function showReview(node) {
         done.textContent = pick === 'fix' ? '고치기로 골랐어요' : pick === 'drop' ? '표시를 지울게요' : '';
     };
     const popup = new c.Popup(root, c.POPUP_TYPE.CONFIRM, '', { okButton: '적용', cancelButton: '닫기', wide: false, allowVerticalScrolling: true, leftAlign: true });
+    // Quick-check findings: typing the right name or number picks "fix" with it.
+    root.addEventListener('input', (event) => {
+        const input = event.target.closest('.lm-review-input');
+        if (!input) return;
+        const li = input.closest('.lm-review-item');
+        const item = items[Number(li.dataset.i)];
+        item.replace = input.value.trim();
+        const btn = li.querySelector('[data-pick="fix"]');
+        if (btn) btn.disabled = !item.replace;
+        mark(li, item.replace && item.replace !== item.quote ? 'fix' : (drop.has(item) ? 'drop' : null));
+    });
     root.addEventListener('click', (event) => {
         const pick = event.target.closest('[data-pick]');
         if (pick) {

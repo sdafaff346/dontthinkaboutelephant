@@ -263,6 +263,17 @@ function getSettings() {
         settings.softenSensitive = false;
         settings.softenMigrated = true;
     }
+    // v2.5.2: the summary check used to default to off, and the quick check (no API) did not
+    // exist. Settings saved before v2.5.0 kept 'off', and setting sets saved then put 'off' back
+    // every time their character opened. Move them to the quick check once; it costs nothing.
+    if (!settings.verifyMigrated252) {
+        if (Object.hasOwn(settings, 'verifySummaries') && (settings.verifySummaries === 'off' || !settings.verifySummaries)) settings.verifySummaries = 'local';
+        for (const b of Object.values(settings.bundles || {})) {
+            if (b?.values && typeof b.values === 'object' && b.values.verifySummaries === 'off') delete b.values.verifySummaries;
+        }
+        if (settings.bundleBase && typeof settings.bundleBase === 'object' && settings.bundleBase.verifySummaries === 'off') delete settings.bundleBase.verifySummaries;
+        settings.verifyMigrated252 = true;
+    }
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(settings, key)) {
             settings[key] = structuredClone(defaultSettings[key]);
@@ -519,6 +530,14 @@ function getMemory(create = true) {
         memory.wikiDedupeAt = memory.wiki.pages.length;
     }
     if (!Array.isArray(memory.hooks)) memory.hooks = [];
+    // v2.5.2: summaries "passed" by the check before v2.5.0 were only read as text (no events, no
+    // ledger, no word-for-word evidence). They show as an older check and count as not checked yet.
+    if (!memory.verifyV252) {
+        for (const n of memory.timeline || []) {
+            if (n?.verified === true && !n.fixedCount && !n.waved?.length && !(n.review || []).some(x => x?.type)) n.verified = 'old';
+        }
+        memory.verifyV252 = true;
+    }
     return memory;
 }
 
@@ -1474,7 +1493,7 @@ function renderStatusPinNote() {
 async function openStatusDetect() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    if (getSettings().statusMode === 'off') return toastr.info('설정 → 요약 → 상태창 기억이 꺼져 있어요. 켜고 다시 눌러 주세요.', APP_NAME);
+    if (getSettings().statusMode === 'off') return toastr.info('설정 → 챙길 것 → 상태창 기억이 꺼져 있어요. 켜고 다시 눌러 주세요.', APP_NAME);
     const wrap = document.createElement('div');
     let popup = null;
     const render = () => {
@@ -1816,7 +1835,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     if (ask) {
         const ok = await lmConfirm('이야기로 바꾼 메시지 넣기',
             `이미 요약한 구간 안에 이야기로 바꾼 메시지가 ${indices.length}개 있어요 (#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}). 압축이 지나간 자리라 그냥 두면 요약되지 않고 AI에게 원문 그대로 계속 보내져요.<br><br>지금 ${groups.length}번 요약해서 그 자리에 에피소드로 끼워 넣고, 원본은 AI에게서 숨길까요? 주변 기억은 그대로 둬요.`);
-        if (!ok) { toastr.info('나중에 설정 → 요약 → QR 메시지 분류에서 저장하면 다시 물어봐요.', APP_NAME); return; }
+        if (!ok) { toastr.info('나중에 설정 → 챙길 것 → QR 메시지 분류에서 저장하면 다시 물어봐요.', APP_NAME); return; }
     }
     const chatId = ctx().getCurrentChatId();
     const { chat } = ctx();
@@ -1910,7 +1929,7 @@ async function openStatusHistory() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const s = getSettings();
-    if (s.statusMode === 'off') return toastr.info('설정 → 요약 → 상태창 기억이 꺼져 있어요.', APP_NAME);
+    if (s.statusMode === 'off') return toastr.info('설정 → 챙길 것 → 상태창 기억이 꺼져 있어요.', APP_NAME);
     if (s.statusMode === 'custom' && String(s.statusPattern || '').trim() && !statusRegex()) {
         return toastr.warning('직접 정한 상태창 모양(정규식)이 올바르지 않아요. 설정에서 고쳐 주세요.', APP_NAME);
     }
@@ -3103,6 +3122,7 @@ function buildMemoryTextRaw(memory) {
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
     if (!sections.length) return '';
+    if (!storyRecorded(memory)) return notesOnlyBlock(sections);
     const covered = memory.cursor >= 0 ? `messages #0-#${memory.cursor}` : 'earlier messages';
     return [
         '<story_memory>',
@@ -3737,6 +3757,24 @@ function buildStableMemoryText(memory) {
     return buildStableMemoryTextRaw(fitMemoryView(base, budget, buildStableMemoryTextRaw));
 }
 
+// True once something of the story itself is in the memory. A new chat with only the
+// character's saved frame and character notes has nothing summarized yet, and must not be told
+// that "earlier messages were compressed" (the model would invent a past).
+function storyRecorded(memory) {
+    return !!(memory && (memory.cursor >= 0 || memory.timeline?.length || memory.saga?.text || memory.earlier?.length
+        || memory.ledger?.entries?.some(e => e.cat !== 'note' || e.value) || memory.canon?.facts?.length));
+}
+
+function notesOnlyBlock(sections) {
+    return [
+        '<story_notes>',
+        'Notes about this story and its characters, kept for consistency. Nothing has been summarized yet: the story so far is the messages themselves. Use these notes silently; do not repeat them in replies.',
+        '',
+        sections.join('\n\n'),
+        '</story_notes>',
+    ].join('\n');
+}
+
 function buildStableMemoryTextRaw(memory) {
     memory = layeredView(memory);
     const sections = [];
@@ -3756,6 +3794,7 @@ function buildStableMemoryTextRaw(memory) {
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
     if (!sections.length) return '';
+    if (!storyRecorded(memory)) return notesOnlyBlock(sections);
     const covered = memory.cursor >= 0 ? `messages #0-#${memory.cursor}` : 'earlier messages';
     return [
         '<story_memory>',
@@ -3887,7 +3926,7 @@ function buildNowText(memory) {
     const divergences = memory.ledger.entries.filter(e => e.cat === 'divergence').slice(0, 4).map(e => e.key);
     if (divergences.length) lines.push(`Story overrides canon on: ${divergences.join('; ')}`);
     if (!lines.length || (lines.length === 1 && fresh)) return '';
-    return `[Continuity: stay consistent with <story_memory>]\n${lines.join('\n')}`;
+    return `[Continuity: stay consistent with <${storyRecorded(memory) ? 'story_memory' : 'story_notes'}>]\n${lines.join('\n')}`;
 }
 
 // What goes into the prompt, in both layouts.
@@ -3933,7 +3972,7 @@ function buildAnchorText(memory) {
     const belongings = belongingsNowText(memory);
     if (belongings) bits.push(belongings);
     if (!bits.length && !memory.timeline.length && !memory.saga.text) return '';
-    return `[Continuity check: stay consistent with <story_memory>. ${bits.join(' / ')}]`;
+    return `[Continuity check: stay consistent with <${storyRecorded(memory) ? 'story_memory' : 'story_notes'}>. ${bits.join(' / ')}]`;
 }
 
 // ---------------------------------------------------------------- archive
@@ -5514,7 +5553,7 @@ const SECTION_KO = [
 
 function memorySections(text) {
     const out = [];
-    const body = String(text || '').replace(/^<story_memory>[\s\S]*?\n\n/, '').replace(/<\/story_memory>\s*$/, '');
+    const body = String(text || '').replace(/^<story_(?:memory|notes)>[\s\S]*?\n\n/, '').replace(/<\/story_(?:memory|notes)>\s*$/, '');
     for (const chunk of body.split(/\n\n(?=\[)/)) {
         const head = (chunk.match(/^\[([^\]\n]+)\]/) || [])[1];
         if (!head) { if (out.length) out[out.length - 1].tokens += estTokens(chunk); continue; }
@@ -5877,6 +5916,8 @@ const MODEL_TASKS = {
     helper: { label: '번역·도우미', hint: '한국어로 보기, 언어 맞추기, 상투 표현 골라 주기' },
 };
 const CURRENT_API = '@current';
+// Jobs counted on their own line in the usage table, though they use another job's model.
+const USAGE_ONLY = { verify: { label: '요약 검수' } };
 
 function taskProfile(task) {
     const s = getSettings();
@@ -5888,7 +5929,7 @@ function taskProfile(task) {
     return s.profileId;
 }
 
-async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '' } = {}) {
+async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '', usage = '' } = {}) {
     const s = getSettings();
     // Calls that write memory notes end with the summary-language reminder.
     const primary = profileId === undefined ? taskProfile(task) : profileId;
@@ -5896,7 +5937,7 @@ async function callModel(systemText, userText, { retries = null, expectTag = nul
     if (reminder) userText = `${userText}\n\n${reminder}`;
     try {
         const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
-        noteUsage(task, systemText.length + userText.length, String(out || '').length);
+        noteUsage(usage || task, systemText.length + userText.length, String(out || '').length);
         return out;
     } catch (err) {
         const fallback = s.fallbackProfileId;
@@ -5913,7 +5954,7 @@ function noteUsage(task, inChars, outChars) {
         const memory = getMemory(false);
         if (!memory) return;
         const u = memory.usage || (memory.usage = { since: Date.now(), calls: 0, inTok: 0, outTok: 0, byTask: {} });
-        const k = MODEL_TASKS[task] ? task : 'other';
+        const k = MODEL_TASKS[task] || USAGE_ONLY[task] ? task : 'other';
         u.calls++;
         u.inTok += Math.round(inChars / 3);
         u.outTok += Math.round(outChars / 3);
@@ -5932,7 +5973,7 @@ function usageHtml(memory) {
     const u = memory?.usage;
     if (!u?.calls) return '<p class="lm-hint">이 채팅에서 아직 기억 작업으로 모델을 부르지 않았어요.</p>';
     const rows = Object.entries(u.byTask).sort((a, b) => b[1].inTok - a[1].inTok).map(([k, t]) => `
-<tr><th>${esc(MODEL_TASKS[k]?.label || '기타')}</th><td>${t.calls.toLocaleString()}번</td><td>${fmtTok(t.inTok)}</td><td>${fmtTok(t.outTok)}</td></tr>`).join('');
+<tr><th>${esc(MODEL_TASKS[k]?.label || USAGE_ONLY[k]?.label || '기타')}</th><td>${t.calls.toLocaleString()}번</td><td>${fmtTok(t.inTok)}</td><td>${fmtTok(t.outTok)}</td></tr>`).join('');
     return `
 <div class="lm-usage">
   <p class="lm-usage-sum">${new Date(u.since).toLocaleDateString()}부터 이 채팅에서 기억 작업으로 모델을 <b>${u.calls.toLocaleString()}번</b> 불렀어요. 보낸 양 약 <b>${fmtTok(u.inTok)}</b> 토큰, 받은 양 약 <b>${fmtTok(u.outTok)}</b> 토큰이에요.</p>
@@ -6875,7 +6916,9 @@ function currentChatType(memory) {
 function setupWizardHtml() {
     const s = getSettings();
     const memory = hasChat() ? getMemory(false) : null;
-    const cost = currentCostLevel(s) || 'normal';
+    // Someone who already set things up by hand matches none of the levels: pick nothing, so
+    // pressing 적용 does not quietly change their summary, memo and check settings.
+    const cost = currentCostLevel(s) || (s.setupDone ? '' : 'normal');
     const type = currentChatType(memory);
     const radio = (name, map, picked) => Object.entries(map).map(([k, v]) => `
       <label class="lm-setup-opt"><input type="radio" name="${name}" value="${k}" ${k === picked ? 'checked' : ''}><span><b>${esc(v.label)}</b><small>${esc(v.hint)}</small></span></label>`).join('');
@@ -6895,6 +6938,7 @@ function setupWizardHtml() {
   </section>
   <section class="lm-setup-step">
     <h4><span class="lm-setup-num">3</span>API를 얼마나 쓸까요</h4>
+    ${cost ? '' : '<p class="lm-hint">지금 설정은 셋 중 어디에도 딱 맞지 않아요. 고르지 않으면 그대로 둬요.</p>'}
     <div class="lm-setup-opts">${radio('lm_setup_cost', COST_LEVELS, cost)}</div>
   </section>
   <section class="lm-setup-step">
@@ -6929,7 +6973,7 @@ async function applyRecommended({ ask = true } = {}) {
     const changed = recommendedChanges(s);
     if (ask) {
         const ok = await lmConfirm('추천 설정으로', `<p>요약·회상·압축처럼 확장이 움직이는 방식을 추천값으로 맞춰요. ${changed.length ? `지금과 다른 설정 <b>${changed.length}개</b>가 바뀌어요.` : '이미 추천 설정이에요.'}</p>
-<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 장면 메모는 답변 ${defaultSettings.liveEvery}개마다 가볍게 적어요. 답변 점검은 꺼요.</p>
+<p>자동 압축은 끄고, 최근 ${defaultSettings.keepRecent}개 메시지는 원문 그대로 남겨요. 요약은 '상세', 회상은 켜고, 장면 메모는 답변 ${defaultSettings.liveEvery}개마다 가볍게 적어요. 요약 검수는 '빠른 점검'(API 안 씀), 사물함은 켜요. 답변 점검은 꺼요.</p>
 <p class="lm-hint">요약 모델, 요약 언어, 프롬프트, 금지어, 설정 묶음, 로어북, 임베딩 설정은 그대로예요. 기억 내용은 건드리지 않아요.</p>`);
         if (!ok) return false;
     }
@@ -8277,6 +8321,13 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     }
     const { start, end, count } = unsummarizedRange();
     if (count <= 0) return auto ? undefined : toastr.info(`압축할 메시지가 없습니다. (최근 ${s.keepRecent}개는 원본 유지)`);
+    // Without a summary profile the chat's own (often bigger, pricier) model writes the summaries
+    // and the scene memos. Say so once, the first time someone presses 압축.
+    if (!auto && !s.profileId && !s.currentApiNoted) {
+        s.currentApiNoted = true;
+        ctx().saveSettingsDebounced();
+        toastr.info('요약 모델을 따로 고르지 않아서 지금 대화하는 모델로 요약해요. 더 싸고 빠른 모델(예: Gemini Flash)을 쓰려면 설정 → 요약 → 요약 모델에서 연결 프로필을 골라 주세요. 이 안내는 한 번만 나와요.', '요약 모델', { timeOut: 12000, extendedTimeOut: 6000 });
+    }
 
     let includeHidden = false;
     let batches = planBatches(start, end);
@@ -8315,6 +8366,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     let done = 0;
     let gaps = 0;
     let reviews = 0;
+    let hints = 0;
     let dirty = false;
     let lastSave = Date.now();
     const undoMark = beginUndoGroup(getMemory(true));
@@ -8405,7 +8457,10 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                     shiftScan: !!s.changesEnabled,
                 });
                 if (node.stale) gaps++;
-                if (node.review) reviews++;
+                // A quick check (no API) only finds names and numbers it could not spot word for
+                // word; that is a hint to look, not a finding that the summary is wrong.
+                if (node.review?.some(x => !x.local)) reviews++;
+                else if (node.review) hints++;
                 applyLedgerOps(memory, ops, batch.to);
                 if (s.hooksEnabled) applyHookOps(memory, hooks, batch, hooksShown);
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
@@ -8438,8 +8493,9 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         }
         if (done) {
             if (!auto) toastr.success(`${done}개 구간을 기억에 저장했습니다.`);
-            if (reviews && auto) logActivity('auto', `검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "검토 필요"를 표시했어요`, 'warn');
-            else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "검토 필요"를 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
+            if (reviews && auto) logActivity('auto', `검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "확인할 곳"을 표시했어요`, 'warn');
+            else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "확인할 곳"을 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
+            if (hints && !auto) toastr.info(`빠른 점검: 원문에서 그대로 못 찾은 이름·숫자가 있는 요약이 ${hints}개 있어요. 번역된 이름이면 괜찮아요. 기억장 → 타임라인에서 볼 수 있어요.`, APP_NAME, { timeOut: 7000 });
             if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
             const last = batches[done - 1];
             logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);
@@ -8697,6 +8753,10 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         const vmode = verifyMode();
         if (!summary.node.blocked && (notes || VERIFY_MODEL_MODES.has(vmode))) {
             summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: vmode === 'patch' ? 'patch' : 'flag' });
+        } else if (!summary.node.blocked && vmode === 'local') {
+            // The default quick check (no API) runs here too, so a summary written again does not
+            // fall back to "not checked" while every other one shows "quick check".
+            summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: 'local' });
         }
         const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;
@@ -9774,7 +9834,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.5.1';
+const EXT_VERSION = '2.5.2';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -11915,6 +11975,7 @@ function settingsHtml() {
         <summary class="lm-fold-head">${icon('sliders')}<span>설정</span><span class="lm-fold-chev">${icon('chevron')}</span></summary>
         <div class="lm-tabs lm-tabs-pill" role="tablist">
           <button type="button" class="lm-tab active" data-lm-tab="summary" role="tab">${icon('feather')}<span>요약</span></button>
+          <button type="button" class="lm-tab" data-lm-tab="extras" role="tab">${icon('shield')}<span>챙길 것</span></button>
           <button type="button" class="lm-tab" data-lm-tab="auto" role="tab">${icon('rotate')}<span>자동</span></button>
           <button type="button" class="lm-tab" data-lm-tab="recall" role="tab">${icon('bulb')}<span>회상</span></button>
           <button type="button" class="lm-tab" data-lm-tab="lore" role="tab">${icon('wiki')}<span>로어북</span></button>
@@ -11946,25 +12007,6 @@ function settingsHtml() {
           ${selectRow('detail', '요약을 얼마나 자세히', selectOptions({ concise: '간결', standard: '보통', detailed: '상세 (추천)' }, s.detail), s.detail, '자세할수록 작은 일도 오래 기억하지만 요약 비용이 늘어요')}
           ${numberRow('keepRecent', '원문 그대로 남길 최근 메시지', 0, 5000, '추천 20~30. 압축해도 최근 이만큼은 요약하지 않아서 AI가 원문을 그대로 읽어요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_unhide">${icon('undo')}<span>숨긴 메시지 모두 보이기</span></button><span class="lm-hint">이 채팅에서 숨겨진 메시지를 한 번에 다시 보이게 해요. 코끼리가 숨긴 것도, 직접·다른 확장이 숨긴 것도요. 기억은 그대로예요</span></div>
-          ${group('QR 메시지', '빠른 답장으로 넣은 메시지')}
-          ${selectRow('qrMessages', 'QR·슬래시 명령 메시지', selectOptions(QR_MODES, s.qrMessages === 'comment' ? 'aside' : s.qrMessages), s.qrMessages === 'comment' ? 'aside' : s.qrMessages, '빠른 답장(QR)으로 만든 분석(/comment)과 롤플을 멈추고 만든 번외편(퀴즈, 인터뷰, 만약에 시뮬레이션 같은 것)을 요약·회상·답변 점검에서 빼요. 장면을 넘기거나 이어 쓰게 하는 QR은 그대로 기억해요')}
-          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_qrsort">${icon('ledger')}<span>QR 메시지 분류</span></button><span class="lm-hint">이 버전 전에 들어온 QR 메시지를 번외편/이야기로 직접 골라요</span></div>
-          ${group('상태창', '답변에 붙는 시간·날짜·장소·날씨 줄')}
-          ${selectRow('statusMode', '상태창 기억', selectOptions(STATUS_MODES, s.statusMode), s.statusMode, '[ 🌙 오후 8:15 · 1943년 12월 9일 (목) · 호그와트 → 병동 · ❄️ 눈발, -1°C ] 같은 상태창이나 "📅 날짜: / 📍 장소:" 줄을 답변에서 그대로 읽어요. API는 쓰지 않아요')}
-          ${textRow('statusPattern', '직접 정한 모양 (정규식)', "'직접 정한 모양으로 찾기'일 때만 써요. 괄호 ( )로 묶은 부분을 상태창 내용으로 읽어요", '예: ^\\[(.+)\\]$')}
-          ${checkRow('statusInject', '마지막 상태창을 AI에게 알려주기', '요약으로 옛 답변이 숨겨져도 가장 최근 상태창을 리마인더에 넣어서 시간·날짜·장소가 끊기지 않게 해요')}
-          ${checkRow('statusWhen', '작중 시간은 상태창 기준으로', '요약할 때 그 구간 상태창의 첫 시간과 끝 시간을 에피소드의 작중 시간으로 써요. 연표가 정확해져요')}
-          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status_detect">${icon('search')}<span>상태창 자동 인식</span></button><span class="lm-hint" id="lm_status_pin_note">이 채팅의 답변을 보고 상태창 모양을 찾아서, 고르면 그 모양으로 고정해요</span></div>
-          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
-          ${group('함께 챙길 것', '캐해·검수·복선')}
-          ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
-          ${checkRow('cjkHint', '주어 생략 안내 (한·중·일)', '한국어·일본어·중국어는 주어를 자주 빼요. 요약할 때 누가 했는지 앞뒤로 따져 이름을 적으라고 알려줘요. 작은 모델(mini·lite·8B 등)에서는 연구상 오히려 헷갈릴 수 있어 저절로 빼요')}
-          ${checkRow('addressEnabled', '호칭 기억', '캐릭터가 자기를 부르는 말(보쿠·오레·와타시·저…)과 남을 부르는 말(오마에·키미·○○ 군·애칭·별명)을 대사에서 모아 지키게 해요. 캐해 보존이 켜져 있어야 해요')}
-          ${checkRow('previewBeforeSave', '저장 전에 미리보기', '직접 압축할 때마다 결과를 보고 고치거나 다시 요약해요. 자동 압축은 대화가 끊기지 않게 바로 저장해요')}
-          ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약·사건·기록부를 원본과 한 번 더 대조해서 지어낸 내용, 사람이 바뀐 곳, 틀린 이름·숫자, 빠진 중요 장면을 찾아요. "빠른 점검만"은 API를 안 쓰고, 나머지는 구간마다 API를 한 번 더 써요. "바로 고치기"는 원본에서 근거를 확인한 곳만 그 부분만 고쳐요')}
-          ${checkRow('lockerEnabled', '사물함 (물건·편지)', '요약할 때 중요 물건을 누가 가졌는지, 누구에게 넘어갔는지, 이야기 속 편지·문자를 같이 적어 사람별로 모아 봐요. 🐘 메뉴 → 사물함')}
-          ${checkRow('lockerInject', '지금 가진 물건을 AI에게 알려주기', '장면에 있는 인물이 지금 가진 중요 물건을 답변 바로 앞에 짧게 넣어요. 없는 물건을 꺼내거나 넘긴 물건을 다시 쓰는 실수를 줄여요. 사물함이 켜져 있어야 해요')}
-          ${checkRow('hooksEnabled', '복선 추적', '나중에 회수될 암시·수수께끼·약속을 따로 모아 두고, 안 풀린 것은 AI가 잊지 않게 알려줘요. 기억장 → 복선 탭')}
           ${advanced(`
             ${numberRow('batchTokens', '한 구간 최대 토큰', 1000, 2000000, '요약 모델이 감당하는 만큼 크게 잡으면 호출이 줄어요')}
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}
@@ -11985,6 +12027,28 @@ function settingsHtml() {
           ${resetFoot()}
         </section>
 
+        <section class="lm-pane" data-lm-pane="extras" role="tabpanel" data-lm-pane-title="챙길 것">
+          ${group('함께 기억할 것', '요약할 때 같이 모으고 지키는 것들')}
+          ${checkRow('voiceEnabled', '캐해 보존', '캐릭터 카드로 핵심 성격과 말투를 정리해 고정하고, 요약할 때 실제 대사 샘플을 모아 AI에게 함께 보여줘요. 기억장 → 캐릭터 탭에서 고칠 수 있어요')}
+          ${checkRow('cjkHint', '주어 생략 안내 (한·중·일)', '한국어·일본어·중국어는 주어를 자주 빼요. 요약할 때 누가 했는지 앞뒤로 따져 이름을 적으라고 알려줘요. 작은 모델(mini·lite·8B 등)에서는 연구상 오히려 헷갈릴 수 있어 저절로 빼요')}
+          ${checkRow('addressEnabled', '호칭 기억', '캐릭터가 자기를 부르는 말(보쿠·오레·와타시·저…)과 남을 부르는 말(오마에·키미·○○ 군·애칭·별명)을 대사에서 모아 지키게 해요. 캐해 보존이 켜져 있어야 해요')}
+          ${checkRow('previewBeforeSave', '저장 전에 미리보기', '직접 압축할 때마다 결과를 보고 고치거나 다시 요약해요. 자동 압축은 대화가 끊기지 않게 바로 저장해요')}
+          ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약·사건·기록부를 원본과 한 번 더 대조해서 지어낸 내용, 사람이 바뀐 곳, 틀린 이름·숫자, 빠진 중요 장면을 찾아요. "빠른 점검만"은 API를 안 쓰고, 나머지는 구간마다 API를 한 번 더 써요(원문을 다시 보내서 요약과 비슷한 양). "바로 고치기"는 원본에서 근거를 확인한 곳만 그 부분만 고쳐요')}
+          ${checkRow('lockerEnabled', '사물함 (물건·편지)', '요약할 때 중요 물건을 누가 가졌는지, 누구에게 넘어갔는지, 이야기 속 편지·문자를 같이 적어 사람별로 모아 봐요. 🐘 메뉴 → 사물함')}
+          ${checkRow('lockerInject', '지금 가진 물건을 AI에게 알려주기', '장면에 있는 인물이 지금 가진 중요 물건을 답변 바로 앞에 짧게 넣어요. 없는 물건을 꺼내거나 넘긴 물건을 다시 쓰는 실수를 줄여요. 사물함이 켜져 있어야 해요')}
+          ${checkRow('hooksEnabled', '복선 추적', '나중에 회수될 암시·수수께끼·약속을 따로 모아 두고, 안 풀린 것은 AI가 잊지 않게 알려줘요. 기억장 → 복선 탭')}
+          ${group('QR 메시지', '빠른 답장으로 넣은 메시지')}
+          ${selectRow('qrMessages', 'QR·슬래시 명령 메시지', selectOptions(QR_MODES, s.qrMessages === 'comment' ? 'aside' : s.qrMessages), s.qrMessages === 'comment' ? 'aside' : s.qrMessages, '빠른 답장(QR)으로 만든 분석(/comment)과 롤플을 멈추고 만든 번외편(퀴즈, 인터뷰, 만약에 시뮬레이션 같은 것)을 요약·회상·답변 점검에서 빼요. 장면을 넘기거나 이어 쓰게 하는 QR은 그대로 기억해요')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_qrsort">${icon('ledger')}<span>QR 메시지 분류</span></button><span class="lm-hint">이 버전 전에 들어온 QR 메시지를 번외편/이야기로 직접 골라요</span></div>
+          ${group('상태창', '답변에 붙는 시간·날짜·장소·날씨 줄')}
+          ${selectRow('statusMode', '상태창 기억', selectOptions(STATUS_MODES, s.statusMode), s.statusMode, '[ 🌙 오후 8:15 · 1943년 12월 9일 (목) · 호그와트 → 병동 · ❄️ 눈발, -1°C ] 같은 상태창이나 "📅 날짜: / 📍 장소:" 줄을 답변에서 그대로 읽어요. API는 쓰지 않아요')}
+          ${textRow('statusPattern', '직접 정한 모양 (정규식)', "'직접 정한 모양으로 찾기'일 때만 써요. 괄호 ( )로 묶은 부분을 상태창 내용으로 읽어요", '예: ^\\[(.+)\\]$')}
+          ${checkRow('statusInject', '마지막 상태창을 AI에게 알려주기', '요약으로 옛 답변이 숨겨져도 가장 최근 상태창을 리마인더에 넣어서 시간·날짜·장소가 끊기지 않게 해요')}
+          ${checkRow('statusWhen', '작중 시간은 상태창 기준으로', '요약할 때 그 구간 상태창의 첫 시간과 끝 시간을 에피소드의 작중 시간으로 써요. 연표가 정확해져요')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status_detect">${icon('search')}<span>상태창 자동 인식</span></button><span class="lm-hint" id="lm_status_pin_note">이 채팅의 답변을 보고 상태창 모양을 찾아서, 고르면 그 모양으로 고정해요</span></div>
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_status">${icon('calendar')}<span>상태창 기록</span></button><span class="lm-hint">찾은 상태창을 확인하고, 지난 요약의 작중 시간을 채워요</span></div>
+          ${resetFoot()}
+        </section>
         <section class="lm-pane" data-lm-pane="auto" role="tabpanel" data-lm-pane-title="자동">
           ${group('자동 압축', '대화가 쌓이면 알아서 요약')}
           ${checkRow('autoCompress', '자동 압축', '꺼 두면(추천) 압축 버튼을 누를 때만 요약해요. 켜면 메시지가 아래 개수만큼 쌓일 때마다 저절로 요약해요')}
@@ -12175,7 +12239,8 @@ function settingsHtml() {
 // Kept short on purpose: people who find the settings a burden should see one screen of plain
 // choices. The rest is one click away and the search box finds everything.
 const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
-    'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress']);
+    'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress',
+    'verifySummaries', 'lockerEnabled']);
 const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall', 'lm_btn_status_detect']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
@@ -13052,8 +13117,11 @@ function renderLive() {
         if (st.stale && st.newer > (Number(s.keepRecent) || 0) + 20) rows.push(liveRow('idle', '현재 상태', `기억은 #${st.at}까지 · 그 뒤 ${st.newer}개는 최근 대화를 따라가요<span class="lm-live-sub">AI가 옛 장면으로 돌아가지 않게 리마인더에서 장면·감정은 빼고 보내요. 압축하면 다시 들어가요</span>`));
     }
 
-    const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && `자동 메모(${Math.max(1, Number(s.liveEvery) || 1)}답변마다)`].filter(Boolean);
-    if (!checks.length) rows.push(liveRow('off', '답변 점검', '꺼짐'));
+    // The scene memo only starts once something has been summarized (it updates the memory).
+    const memoWaits = s.liveStateUpdate && !(liveMem && liveMem.cursor >= 0);
+    const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && !memoWaits && `자동 메모(${Math.max(1, Number(s.liveEvery) || 1)}답변마다)`].filter(Boolean);
+    if (!checks.length && memoWaits) rows.push(liveRow('idle', '답변 점검', `자동 메모는 첫 압축 뒤부터 답변 ${Math.max(1, Number(s.liveEvery) || 1)}개마다 적어요`));
+    else if (!checks.length) rows.push(liveRow('off', '답변 점검', '꺼짐'));
     else {
         const ck = activity.last.check;
         const state = turnBusy ? 'busy' : ck?.level === 'warn' ? 'warn' : ck?.level === 'err' ? 'err' : 'on';
@@ -13385,7 +13453,7 @@ function nodeCard(node) {
       <span class="lm-range">${node.from === -1 ? '이전 채팅' : node.from < 0 ? '원본 삭제됨' : `#${node.from}~#${node.to}`}</span>
       ${node.condensed ? `<span class="lm-range">${node.condensed}회 압축됨</span>` : ''}
       ${node.starred ? '<span class="lm-chip lm-chip-star" title="중요 장면이 들어 있어서 정리할 때 줄이지 않아요">★ 중요</span>' : ''}
-      ${node.review?.length ? `<button type="button" class="lm-review" data-review="${esc(node.id)}" title="원본과 다른 곳이 있어요. 눌러서 확인해요">${icon('alert')}검토 필요 ${node.review.length}</button>` : node.verified === 'local' ? '<span class="lm-range" title="원문에 없는 이름·숫자만 찾아봤어요. 내용까지 대조하려면 검수하기를 눌러요">빠른 점검</span>' : node.verified ? `<span class="lm-range lm-verified" title="원본과 대조했어요${node.fixedCount ? `. 틀린 곳 ${node.fixedCount}개를 고쳤어요` : ''}">검수 통과${node.fixedCount ? ` · ${node.fixedCount}곳 고침` : ''}</span>` : ''}
+      ${node.review?.length ? `<button type="button" class="lm-review" data-review="${esc(node.id)}" title="원본과 다른 곳이 있어요. 눌러서 확인해요">${icon('alert')}확인할 곳 ${node.review.length}</button>` : node.verified === 'old' ? '<span class="lm-range" title="v2.5.0 전 방식으로 요약 글만 검수했어요. 사건·기록부까지 보려면 검수하기를 눌러요">예전 검수</span>' : node.verified === 'local' ? '<span class="lm-range" title="원문에 없는 이름·숫자만 찾아봤어요. 내용까지 대조하려면 검수하기를 눌러요">빠른 점검</span>' : node.verified ? `<span class="lm-range lm-verified" title="원본과 대조했어요${node.fixedCount ? `. 틀린 곳 ${node.fixedCount}개를 고쳤어요` : ''}">검수 통과${node.fixedCount ? ` · ${node.fixedCount}곳 고침` : ''}</span>` : ''}
       ${node.stale ? `<button type="button" class="lm-stale" data-resum="${esc(node.id)}" title="원본이 바뀌었거나 숨긴 메시지가 있어요. 눌러서 이 구간만 다시 요약해요">${icon('rotate')}다시 요약</button>` : ''}
       <span class="lm-spacer"></span>
       <span class="lm-ctl">
@@ -14201,7 +14269,7 @@ function managerHtml(memory) {
       ${tool('lm_cast_add', 'plus', '인물 추가')}
     </div>
     <div class="lm-health" id="lm_cast_health">${castHealthHtml(memory)}</div>
-    <p class="lm-hint lm-pane-intro">요약은 사건만 기록하고, 성격과 말투는 여기 적힌 대로 지켜요. 장면에 있는 인물은 대사 샘플까지 함께 AI에게 보여줘요.${getSettings().voiceEnabled ? '' : ' <b>지금은 설정 → 요약 탭의 "캐해 보존"이 꺼져 있어요.</b>'}</p>
+    <p class="lm-hint lm-pane-intro">요약은 사건만 기록하고, 성격과 말투는 여기 적힌 대로 지켜요. 장면에 있는 인물은 대사 샘플까지 함께 AI에게 보여줘요.${getSettings().voiceEnabled ? '' : ' <b>지금은 설정 → 챙길 것 탭의 "캐해 보존"이 꺼져 있어요.</b>'}</p>
     ${memory.cast.length ? bulkBar('cast') : ''}
     <div id="lm_cast" class="lm-list">${memory.cast.map(castCard).join('') || '<div class="lm-empty lm-cast-empty">아직 정리된 캐릭터가 없어요. 위 버튼으로 캐릭터 카드에서 정리하거나, 첫 압축 때 자동으로 정리돼요.</div>'}</div>
   </section>
@@ -14211,12 +14279,12 @@ function managerHtml(memory) {
       ${tool('lm_chron', 'calendar', '연표로 보기', '', '작중 시간 순서로 묶어서 보여줘요')}
       ${tool('lm_tgraph', 'graph', '연표 그래프', '', '작중 시간을 가로축으로, 인물이나 장소를 줄로 나눠 사건을 점으로 찍어 보여줘요')}
       ${tool('lm_ttable', 'table', '표로 보기', '', '장면이나 사건을 시간·장소·인물·내용 칸으로 나눠 표로 보여줘요. 복사하거나 파일로 저장할 수 있어요')}
-      ${tool('lm_verify', 'shield', '요약 검수', '', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾고 그 부분만 고쳐요')}
+      ${verifyCounts(memory).total ? '' : tool('lm_verify', 'shield', '요약 검수', '', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾고 그 부분만 고쳐요')}
       ${tool('lm_memtest', 'target', '기억력 시험', '', '옛 대화에서 문제를 내고 기억만으로 맞혀 봐요. 설정이나 모델을 바꾼 뒤 점수를 비교할 수 있어요')}
     </div>
+    ${verifyStatusLine(memory)}
     ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
-    ${verifyStatusLine(memory)}
     <div id="lm_timeline" class="lm-timeline lm-list">${timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>'}</div>
   </section>
 
@@ -15559,14 +15627,28 @@ function scriptsOf(text) {
 }
 
 // True when a name (or any spelling the cast knows for that person) shows up in the source.
-function nameInSource(memory, name, srcNorm) {
+// A Korean name of one or two syllables ("진", "하나") is also an everyday word part ("진짜",
+// "하나도"), so it only counts where it stands as a word: nothing Korean right before it, and
+// after it nothing or a particle / title.
+const SHORT_NAME_AFTER = '은는이가을를의에와과도만께한야아랑씨님군양';
+function shortNameIn(name, srcRaw) {
+    return new RegExp(`(?<![가-힣])${escRe(name)}(?![가-힣]|$)|(?<![가-힣])${escRe(name)}(?=[${SHORT_NAME_AFTER}])`).test(srcRaw)
+        || new RegExp(`(?<![가-힣])${escRe(name)}$`, 'm').test(srcRaw);
+}
+
+function nameInSource(memory, name, srcNorm, srcRaw = '') {
     const variants = new Set([name]);
     const member = memory?.cast?.length ? castFind(memory, name) : null;
     if (member) for (const x of memberNames(member)) variants.add(x);
     for (const v of variants) {
         for (const part of [v, ...nameParts(v)]) {
             const n = normQuote(part);
-            if (n.length >= 1 && srcNorm.includes(n)) return true;
+            if (n.length < 1) continue;
+            if (srcRaw && /^[가-힣]{1,2}$/.test(n)) {
+                if (shortNameIn(n, srcRaw)) return true;
+                continue;
+            }
+            if (srcNorm.includes(n)) return true;
         }
     }
     return false;
@@ -15586,7 +15668,9 @@ function localSummaryCheck(memory, source, targets) {
     const srcText = source.lines.join('\n');
     const srcNorm = normQuote(srcText);
     const srcScripts = scriptsOf(srcText);
-    const srcDigits = srcText.normalize('NFKC').replace(/,(?=\d{3})/g, '');
+    // Message numbers ("[#125] ...") are not story numbers, and a number only counts when it stands
+    // on its own: "25" must not be found inside "#125" or "2025".
+    const srcDigits = srcText.replace(/^\[#\d+[^\]\n]*\]/gm, '').normalize('NFKC').replace(/(\d),(?=\d{3}(?!\d))/g, '$1');
     const { name1, name2 } = ctx();
     const skip = new Set([name1, name2, 'User', 'Character'].filter(Boolean).map(normName));
     const found = [];
@@ -15601,7 +15685,7 @@ function localSummaryCheck(memory, source, targets) {
         const name = String(raw || '').replace(/\s*\(.*?\)\s*/g, '').trim();
         if (!name || name.length > 40 || skip.has(normName(name))) return;
         if (!scriptsOf(name).some((on, i) => on && srcScripts[i])) return;
-        if (nameInSource(memory, name, srcNorm)) return;
+        if (nameInSource(memory, name, srcNorm, srcText.normalize('NFKC'))) return;
         flag({
             type: 'local_name', target: t.kind, ref: t.ref, key: t.key || '', quote: name, evidence: '', msg: null,
             problem: `"${name}"이라는 이름이 원문에 나오지 않아요. 다른 사람과 헷갈렸거나 지어낸 이름일 수 있어요.`,
@@ -15614,7 +15698,7 @@ function localSummaryCheck(memory, source, targets) {
         if (t.kind === 'ledger' && t.cat === 'character') checkName(t.key, t);
         for (const num of numbersIn(t.text)) {
             const bare = num.replace(/,/g, '');
-            if (srcDigits.includes(bare)) continue;
+            if (new RegExp(`(?<![\\d.])${escRe(bare)}(?![\\d]|\\.\\d)`).test(srcDigits)) continue;
             flag({
                 type: 'local_number', target: t.kind, ref: t.ref, key: t.key || '', quote: num, evidence: '', msg: null,
                 problem: `숫자 "${num}"이 원문에 나오지 않아요. 글자로 적힌 숫자(예: 사흘, 三日)였다면 괜찮아요.`,
@@ -15662,7 +15746,7 @@ Reply with exactly this block and nothing else:
         sus,
         'Check the notes against the source now.',
     ].filter(Boolean).join('\n\n');
-    const out = await callModel(system, user, { task: 'check', expectTag: 'issues', retries: 1 });
+    const out = await callModel(system, user, { task: 'check', usage: 'verify', expectTag: 'issues', retries: 1 });
     const list = parseJsonLenient(extractTag(out, 'issues') || '[]');
     if (!Array.isArray(list)) return [];
     return groundIssues(list, targets, source);
@@ -15745,7 +15829,52 @@ function appendSentence(text, sentence) {
 // Applies one finding to a set of writable notes:
 //   { node, events: [objects with .text], ledger: [objects with .value, .key] }.
 // Returns true if something changed.
+// A quick-check finding names one wrong name or number; the user types the right one.
+// Every place that one note uses it changes (an event's character list too).
+function applyLocalFix(item, notes) {
+    const from = String(item.quote || '').trim();
+    const to = String(item.replace || '').trim();
+    if (!from || !to || from === to) return false;
+    const swap = (t) => String(t ?? '').split(from).join(to);
+    if (item.target === 'summary') {
+        const next = swap(notes.node.text);
+        if (next === notes.node.text) return false;
+        notes.node.text = next;
+        return true;
+    }
+    if (item.target === 'event') {
+        const shown = (notes.events || []).filter(e => e && String(e.text || '').trim()).slice(0, VERIFY_MAX_EVENTS);
+        const at = Number(String(item.ref || '').replace(/\D/g, '')) - 1;
+        const pool = at >= 0 && shown[at] ? [shown[at]] : shown;
+        let changed = false;
+        for (const e of pool) {
+            const text = swap(e.text);
+            const chars = Array.isArray(e.characters) ? e.characters.map(n => (String(n).trim() === from ? to : n)) : e.characters;
+            if (text !== e.text || JSON.stringify(chars) !== JSON.stringify(e.characters)) {
+                e.text = text;
+                e.characters = chars;
+                changed = true;
+            }
+            if (changed) break;
+        }
+        return changed;
+    }
+    let changed = false;
+    for (const e of notes.ledger || []) {
+        if (item.key && String(e.key).toLowerCase() !== item.key.toLowerCase()) continue;
+        const key = swap(e.key);
+        const value = swap(e.value);
+        if (key !== e.key || value !== e.value) {
+            e.key = key;
+            e.value = value;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 function applyIssueTo(item, notes) {
+    if (item?.local) return applyLocalFix(item, notes);
     if (!item?.fixable || !item.replace) return false;
     if (item.target === 'summary') {
         const next = item.type === 'missing' ? appendSentence(notes.node.text, item.replace) : replaceLoose(notes.node.text, item.quote, item.replace);
@@ -15755,9 +15884,17 @@ function applyIssueTo(item, notes) {
     }
     const pool = item.target === 'event' ? notes.events || [] : notes.ledger || [];
     const field = item.target === 'event' ? 'text' : 'value';
-    const ordered = item.target === 'ledger' && item.key
-        ? [...pool.filter(e => String(e.key).toLowerCase() === item.key.toLowerCase()), ...pool.filter(e => String(e.key).toLowerCase() !== item.key.toLowerCase())]
-        : pool;
+    let ordered = pool;
+    if (item.target === 'ledger' && item.key) {
+        ordered = [...pool.filter(e => String(e.key).toLowerCase() === item.key.toLowerCase()), ...pool.filter(e => String(e.key).toLowerCase() !== item.key.toLowerCase())];
+    } else if (item.target === 'event') {
+        // [E2] is the second event the checker was shown (events with text, in order): try that
+        // one first, so the same words in another event of the episode are not changed instead.
+        const shown = pool.filter(e => e && String(e.text || '').trim()).slice(0, VERIFY_MAX_EVENTS);
+        const at = Number(String(item.ref || '').replace(/\D/g, '')) - 1;
+        const named = at >= 0 ? shown[at] : null;
+        if (named) ordered = [named, ...pool.filter(e => e !== named)];
+    }
     for (const e of ordered) {
         const next = replaceLoose(e[field], item.quote, item.replace);
         if (next !== null && next !== e[field]) {
@@ -15824,7 +15961,7 @@ async function verifyAfterSummary(memory, batch, summary, { mode: forced = null 
         if (mode === 'local') {
             summary.node.review = suspects.length ? suspects : null;
             summary.node.verified = 'local';
-            if (suspects.length) logActivity('compress', `${range} 빠른 점검: 원문에서 못 찾은 이름·숫자 ${suspects.length}개`, 'warn');
+            if (suspects.length) logActivity('compress', `${range} 빠른 점검: 원문에서 그대로 못 찾은 이름·숫자 ${suspects.length}개 (번역된 이름이면 괜찮아요)`);
             return summary;
         }
         setProgress(`요약 검수 중 (${range})`);
@@ -15874,12 +16011,14 @@ function verifyPool(memory) {
 
 function verifyCounts(memory) {
     const pool = verifyPool(memory);
-    const c = { total: pool.length, ok: 0, review: 0, local: 0, none: 0, chapters: 0 };
+    const c = { total: pool.length, ok: 0, review: 0, local: 0, old: 0, none: 0, chapters: 0, chaptersNone: 0 };
     for (const n of pool) {
         if (n.tier === 'chapter') c.chapters++;
         if (n.review?.length) c.review++;
         else if (n.verified === 'local') c.local++;
+        else if (n.verified === 'old') c.old++;
         else if (n.verified) c.ok++;
+        else if (n.tier === 'chapter') c.chaptersNone++;
         else c.none++;
     }
     return c;
@@ -15888,7 +16027,7 @@ function verifyCounts(memory) {
 function verifyPick(memory, scope = 'recent', last = 3) {
     const pool = verifyPool(memory);
     switch (scope) {
-        case 'unchecked': return pool.filter(n => !n.verified || n.verified === 'local');
+        case 'unchecked': return pool.filter(n => !n.verified || n.verified === 'local' || n.verified === 'old');
         case 'flagged': return pool.filter(n => n.review?.length);
         case 'chapters': return pool.filter(n => n.tier === 'chapter');
         case 'all': return pool;
@@ -15902,7 +16041,7 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
     const nodes = nodeIds ? verifyPool(memory).filter(n => nodeIds.includes(n.id)) : verifyPick(memory, scope, last);
     const work = nodes.map(n => ({ node: n, source: verifySource(memory, n) })).filter(x => x.source);
     if (!work.length) {
-        toastr.info(scope === 'flagged' ? '검토 필요 표시가 있는 요약이 없어요.' : scope === 'unchecked' ? '아직 검수하지 않은 요약이 없어요.' : '검수할 요약이 없어요. 원본 메시지가 남아 있는 에피소드와, 합친 에피소드가 보관된 챕터만 검수할 수 있어요.');
+        toastr.info(scope === 'flagged' ? '확인할 곳이 남은 요약이 없어요.' : scope === 'unchecked' ? '아직 검수하지 않은 요약이 없어요.' : '검수할 요약이 없어요. 원본 메시지가 남아 있는 에피소드와, 합친 에피소드가 보관된 챕터만 검수할 수 있어요.');
         return 0;
     }
     const chatId = ctx().getCurrentChatId();
@@ -15925,10 +16064,12 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
             const waved = new Set((node.waved || []).map(String));
             const fresh = issues.filter(x => !waved.has(issueKey(x)));
             node.review = fresh.length ? fresh : null;
-            node.verified = localOnly ? (node.verified === true ? true : 'local') : true;
+            node.verified = localOnly ? (node.verified === true || node.verified === 'old' ? node.verified : node.tier === 'chapter' ? node.verified || false : 'local') : true;
             found += fresh.length;
             if (fresh.length) flagged++;
             done++;
+            // Model checks cost API: keep what is done even if the tab is closed half way.
+            if (!localOnly && done % 3 === 0 && stillSameChat(chatId)) await ctx().saveMetadata();
             await sleep(0);
         }
         if (done && stillSameChat(chatId)) await ctx().saveMetadata();
@@ -15959,11 +16100,14 @@ function issueKey(x) {
 // ------------------------------------------------ screens
 
 function verifyCountsHtml(c) {
+    // Counts are summaries, not findings: "확인할 요약 1" next to a card that says "확인할 곳 6".
     return [
         c.ok ? `<span class="lm-verify-n lm-verify-ok">통과 ${c.ok}</span>` : '',
-        c.review ? `<span class="lm-verify-n lm-verify-bad">검토 필요 ${c.review}</span>` : '',
-        c.local ? `<span class="lm-verify-n">빠른 점검만 ${c.local}</span>` : '',
+        c.review ? `<span class="lm-verify-n lm-verify-bad">확인할 요약 ${c.review}</span>` : '',
+        c.local ? `<span class="lm-verify-n" title="API 없이 이름·숫자만 봤어요">빠른 점검만 ${c.local}</span>` : '',
+        c.old ? `<span class="lm-verify-n" title="v2.5.0 전 검수예요. 요약 글만 봤고 사건·기록부는 안 봤어요">예전 검수 ${c.old}</span>` : '',
         c.none ? `<span class="lm-verify-n">아직 안 함 ${c.none}</span>` : '',
+        c.chaptersNone ? `<span class="lm-verify-n lm-verify-dim" title="챕터는 합칠 때 자동으로 검수하지 않아요. 원하면 검수하기 → 챕터만">챕터 ${c.chaptersNone}</span>` : '',
     ].filter(Boolean).join('');
 }
 
@@ -15982,6 +16126,15 @@ async function openVerifyPicker(memory) {
         return null;
     }
     const count = (scope) => verifyPick(memory, scope, 3).length;
+    // Each check sends the whole stretch of the story again, so show roughly how much.
+    const sizeOf = new Map();
+    const tokensFor = (scope) => verifyPick(memory, scope, 3).reduce((sum, n) => {
+        if (!sizeOf.has(n.id)) {
+            const src = verifySource(memory, n);
+            sizeOf.set(n.id, src ? estTokens(src.lines.join('\n')) + 1500 : 0);
+        }
+        return sum + sizeOf.get(n.id);
+    }, 0);
     const opt = (scope, label, hint, on = false) => {
         const k = count(scope);
         return `<label class="lm-verify-opt${k ? '' : ' lm-dim'}"><input type="radio" name="lm_verify_scope" value="${scope}"${on && k ? ' checked' : ''}${k ? '' : ' disabled'}><span><b>${label}</b> <span class="lm-range">${k}개</span><br><span class="lm-hint">${hint}</span></span></label>`;
@@ -15995,8 +16148,8 @@ async function openVerifyPicker(memory) {
   <div class="lm-verify-counts">${verifyCountsHtml(n)}</div>
   <div class="lm-verify-opts">
     ${opt('unchecked', '아직 검수 안 한 것', '처음 쓰는 거라면 이걸로 시작해요', first === 'unchecked')}
-    ${opt('flagged', '검토 필요만 다시', '고친 뒤에 다시 확인할 때', first === 'flagged')}
-    ${opt('recent', '최근 에피소드 3개', '방금 압축한 것만 볼 때', first === 'recent')}
+    ${opt('flagged', '확인할 곳이 있는 것만 다시', '고친 뒤에 다시 확인할 때', first === 'flagged')}
+    ${opt('recent', '최근 에피소드 (최대 3개)', '방금 압축한 것만 볼 때', first === 'recent')}
     ${n.chapters ? opt('chapters', '챕터만', '에피소드를 합칠 때 틀어진 곳을 찾아요') : ''}
     ${opt('all', '전부 다시', '기억이 많으면 오래 걸리고 API를 많이 써요')}
   </div>
@@ -16010,7 +16163,8 @@ async function openVerifyPicker(memory) {
         const scope = pop.querySelector('input[name="lm_verify_scope"]:checked')?.value;
         const local = pop.querySelector('#lm_verify_local').checked;
         const k = scope ? count(scope) : 0;
-        costEl.textContent = !k ? '' : local ? `요약 ${k}개 · API를 쓰지 않아요` : `요약 ${k}개 · API 약 ${k}번 (작업별 모델의 "점검" 모델을 써요)`;
+        const where = getSettings().perTaskModels ? '작업별 모델의 "답변 점검" 모델' : '요약 모델';
+        costEl.textContent = !k ? '' : local ? `요약 ${k}개 · API를 쓰지 않아요` : `요약 ${k}개 · API ${k}번, 보내는 양 약 ${fmtTok(tokensFor(scope))} 토큰 (${where}로)`;
     };
     pop.addEventListener('change', update);
     update();
@@ -16030,13 +16184,14 @@ function reviewItemHtml(x, i) {
 <li class="lm-review-item" data-i="${i}">
   <div class="lm-review-tags">${type ? `<span class="lm-chip lm-review-type${x.local ? ' lm-review-local' : ''}">${esc(type)}</span>` : ''}${where ? `<span class="lm-range">${where}</span>` : ''}${x.msg !== null && x.msg !== undefined ? `<span class="lm-range">원본 #${x.msg}</span>` : ''}</div>
   <p>${esc(x.problem)}</p>
-  ${x.quote && !x.local ? `<p class="lm-review-quote">적힌 말: “${esc(x.quote)}”</p>` : ''}
+  ${x.quote && !x.local ? `<p class="lm-review-quote${x.unsure === 'quote' ? ' lm-review-unsure' : ''}">적힌 말: “${esc(x.quote)}”</p>` : ''}
   ${x.evidence ? `<p class="lm-review-fix">원본: “${esc(x.evidence)}”</p>` : legacy && x.fix ? `<p class="lm-review-fix">원본: ${esc(x.fix)}</p>` : ''}
   ${!legacy && x.fix && !x.evidence ? `<p class="lm-review-fix">${esc(x.fix)}</p>` : ''}
   ${x.fixable ? `<p class="lm-review-new">${x.type === 'missing' ? '덧붙일 말' : '고칠 말'}: “${esc(x.replace)}”</p>` : ''}
+  ${x.local && x.quote ? `<label class="lm-review-edit"><span>${x.type === 'local_number' ? '맞는 숫자' : '맞는 이름'}</span><input type="text" class="text_pole lm-review-input" value="${esc(x.replace || '')}" placeholder="“${esc(x.quote)}” 대신 쓸 말" aria-label="고칠 말"></label>` : ''}
   ${x.unsure ? `<p class="lm-hint">${x.unsure === 'quote' ? '요약에서 이 말을 그대로 찾지 못했어요. 이미 고쳤거나 검수 모델이 잘못 옮겼을 수 있어요.' : '근거 문장을 원본에서 그대로 찾지 못했어요. 한 번 더 확인해 주세요.'}</p>` : ''}
   <div class="lm-review-btns">
-    ${x.fixable ? `<button type="button" class="menu_button lm-btn lm-btn-sm lm-btn-primary" data-pick="fix">${icon('check')}<span>이대로 고치기</span></button>` : ''}
+    ${x.fixable || (x.local && x.quote) ? `<button type="button" class="menu_button lm-btn lm-btn-sm lm-btn-primary" data-pick="fix"${x.local && !x.replace ? ' disabled' : ''}>${icon('check')}<span>${x.local ? '이렇게 고치기' : '이대로 고치기'}</span></button>` : ''}
     <button type="button" class="menu_button lm-btn lm-btn-sm" data-pick="drop">${icon('close')}<span>괜찮아요</span></button>
   </div>
   <p class="lm-review-done" hidden></p>
@@ -16053,8 +16208,11 @@ async function showReview(node) {
     const sure = items.filter(x => x.fixable && !x.unsure).length;
     root.innerHTML = `
 <div class="lm-root lm-review-pop">
-  <h3>${icon('alert')}검토할 곳 ${items.length}개</h3>
-  <p class="lm-hint">“${esc(node.title)}” ${node.tier === 'chapter' ? '챕터를 합치기 전 에피소드 요약과' : `요약을 원본(#${node.from}~#${node.to})과`} 대조했어요. 하나씩 <b>이대로 고치기</b>나 <b>괜찮아요</b>를 고르고 <b>적용</b>을 눌러요. 고른 것만 바뀌고, 되돌리기로 되돌릴 수 있어요.</p>
+  <h3>${icon('alert')}확인할 곳 ${items.length}개</h3>
+  <p class="lm-hint">“${esc(node.title)}” ${node.tier === 'chapter' ? '챕터를 합치기 전 에피소드 요약과' : `요약을 원본(#${node.from}~#${node.to})과`} 대조했어요. 하나씩 <b>고치기</b>나 <b>괜찮아요</b>를 고르고 <b>적용</b>을 눌러요. 고른 것만 바뀌고, 되돌리기로 되돌릴 수 있어요.</p>
+  ${items.some(x => !x.type) ? '<p class="lm-hint lm-review-legacy">예전 검수에서 나온 지적은 고칠 말이 없어서 그 부분만 고칠 수 없어요. 검수하기로 다시 검수하면 고칠 말까지 나와요.</p>' : ''}
+  ${items.some(x => x.local) ? '<p class="lm-hint">“빠른 점검” 지적은 API 없이 글자만 맞춰 본 거예요. 번역된 이름이면 괜찮아요를, 진짜 틀렸으면 맞는 말을 적고 고치기를 눌러요.</p>' : ''}
+  ${sure > 1 && items.length > 3 ? `<div class="lm-review-actions lm-review-actions-top"><button type="button" class="menu_button lm-btn" data-act="fixall">${icon('check')}<span>근거가 확인된 것 모두 고르기 (${sure})</span></button></div>` : ''}
   <ol class="lm-review-list">${items.map(reviewItemHtml).join('')}</ol>
   <div class="lm-review-actions">
     ${sure > 1 ? `<button type="button" class="menu_button lm-btn" data-act="fixall">${icon('check')}<span>근거가 확인된 것 모두 고르기 (${sure})</span></button>` : ''}
@@ -16080,6 +16238,17 @@ async function showReview(node) {
         done.textContent = pick === 'fix' ? '고치기로 골랐어요' : pick === 'drop' ? '표시를 지울게요' : '';
     };
     const popup = new c.Popup(root, c.POPUP_TYPE.CONFIRM, '', { okButton: '적용', cancelButton: '닫기', wide: false, allowVerticalScrolling: true, leftAlign: true });
+    // Quick-check findings: typing the right name or number picks "fix" with it.
+    root.addEventListener('input', (event) => {
+        const input = event.target.closest('.lm-review-input');
+        if (!input) return;
+        const li = input.closest('.lm-review-item');
+        const item = items[Number(li.dataset.i)];
+        item.replace = input.value.trim();
+        const btn = li.querySelector('[data-pick="fix"]');
+        if (btn) btn.disabled = !item.replace;
+        mark(li, item.replace && item.replace !== item.quote ? 'fix' : (drop.has(item) ? 'drop' : null));
+    });
     root.addEventListener('click', (event) => {
         const pick = event.target.closest('[data-pick]');
         if (pick) {
@@ -18963,7 +19132,7 @@ function decorateRelationLocker(root, memory) {
 
 // ---------------------------------------------------------------- 기억장 tab
 function lockerTabHtml(memory) {
-    if (!getSettings().lockerEnabled) return '<div class="lm-empty">설정 → 요약 탭의 \'사물함\'이 꺼져 있어요.</div>';
+    if (!getSettings().lockerEnabled) return '<div class="lm-empty">설정 → 챙길 것 탭의 \'사물함\'이 꺼져 있어요.</div>';
     const data = lockerData(memory);
     const people = lockerPeople(data).filter(p => p.items + p.mails > 0);
     const tn = (n) => n;
@@ -18973,7 +19142,7 @@ function lockerTabHtml(memory) {
     }).join('');
     return `
 <p class="lm-hint lm-pane-intro">물건은 사람별로, 이야기 속 편지·문자는 보낸 사람과 받는 사람별로 모아 둔 곳이에요. 고치기·추가·합치기는 사물함 창에서 해요.</p>
-<div class="lm-locker-tabtools"><button type="button" class="menu_button" id="lm_open_locker">${icon('locker')}<span>사물함 열기</span></button><span class="lm-hint">물건 ${data.items.filter(i => !i.gone).length}개 · 메시지 ${data.mails.length}개 · 없어진 것 ${data.items.filter(i => i.gone).length}개</span></div>
+<div class="lm-locker-tabtools"><button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_open_locker">${icon('locker')}<span>사물함 열기</span></button><span class="lm-hint">물건 ${data.items.filter(i => !i.gone).length}개 · 메시지 ${data.mails.length}개 · 없어진 것 ${data.items.filter(i => i.gone).length}개</span></div>
 ${rows ? `<div class="lm-locker-minis">${rows}</div>` : '<div class="lm-empty">아직 모인 물건이나 메시지가 없어요. 압축하면 여기 모여요.</div>'}`;
 }
 // ---------------------------------------------------------------- style comparison ("방식 비교")
@@ -19413,7 +19582,7 @@ function hooksPaneHtml(memory) {
       <button type="button" class="lm-toolbtn lm-toolbtn-accent" id="lm_hook_add">${icon('plus')}<span>복선 추가</span></button>
       <label class="lm-restore"><input type="checkbox" id="lm_hook_open_only"><span>안 풀린 것만</span></label>
     </div>
-    <p class="lm-hint lm-pane-intro">요약할 때 나중에 회수될 만한 암시·수수께끼·약속을 모아 둬요. 안 풀린 복선은 중요한 것부터 AI에게 “잊지 말 것”으로 전달하고, 이야기에서 풀리면 회수됨으로 바뀌어요.${getSettings().hooksEnabled ? '' : ' <b>지금은 설정 → 요약 탭의 "복선 추적"이 꺼져 있어요.</b>'}</p>
+    <p class="lm-hint lm-pane-intro">요약할 때 나중에 회수될 만한 암시·수수께끼·약속을 모아 둬요. 안 풀린 복선은 중요한 것부터 AI에게 “잊지 말 것”으로 전달하고, 이야기에서 풀리면 회수됨으로 바뀌어요.${getSettings().hooksEnabled ? '' : ' <b>지금은 설정 → 챙길 것 탭의 "복선 추적"이 꺼져 있어요.</b>'}</p>
     ${hooks.length ? bulkBar('hooks') : ''}
     <div id="lm_hooks" class="lm-list">${ordered.map(hookRow).join('') || '<div class="lm-empty lm-hook-empty">아직 모인 복선이 없어요. 압축하면 자동으로 찾아 두고, 직접 추가해도 돼요.</div>'}</div>`;
 }
@@ -19480,7 +19649,7 @@ function registerCommands() {
     simple('lm-locker', '물건과 이야기 속 편지·문자를 사람별로 모아 둔 사물함을 엽니다.', () => { openLocker(); return ''; });
     simple('lm-merge', '다른 채팅이나 파일의 기억을 지금 기억에 합칩니다.', async () => { await openMerge(); return ''; });
     simple('lm-compare', '같은 대화를 두 지시문 방식으로 요약해 비교합니다.', async () => { await compareStyles(); return ''; });
-    simple('lm-verify', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾습니다. <code>/lm-verify 5</code>(최근 5개), <code>/lm-verify unchecked</code>(아직 안 한 것), <code>flagged</code>(검토 필요만), <code>chapters</code>, <code>all</code>, 끝에 <code>quick</code>을 붙이면 API 없이 이름·숫자만 봐요.', async (v) => {
+    simple('lm-verify', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾습니다. <code>/lm-verify 5</code>(최근 5개), <code>/lm-verify unchecked</code>(아직 안 한 것), <code>flagged</code>(확인할 곳이 있는 것만), <code>chapters</code>, <code>all</code>, 끝에 <code>quick</code>을 붙이면 API 없이 이름·숫자만 봐요.', async (v) => {
         const words = String(v || '').toLowerCase().split(/\s+/).filter(Boolean);
         const localOnly = words.includes('quick') || words.includes('local');
         const scope = ['unchecked', 'flagged', 'chapters', 'all'].find(w => words.includes(w)) || 'recent';

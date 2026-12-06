@@ -1017,7 +1017,7 @@ function decorateRelationLocker(root, memory) {
 
 // ---------------------------------------------------------------- 기억장 tab
 function lockerTabHtml(memory) {
-    if (!getSettings().lockerEnabled) return '<div class="lm-empty">설정 → 요약 탭의 \'사물함\'이 꺼져 있어요.</div>';
+    if (!getSettings().lockerEnabled) return '<div class="lm-empty">설정 → 챙길 것 탭의 \'사물함\'이 꺼져 있어요.</div>';
     const data = lockerData(memory);
     const people = lockerPeople(data).filter(p => p.items + p.mails > 0);
     const tn = (n) => n;
@@ -1027,6 +1027,6 @@ function lockerTabHtml(memory) {
     }).join('');
     return `
 <p class="lm-hint lm-pane-intro">물건은 사람별로, 이야기 속 편지·문자는 보낸 사람과 받는 사람별로 모아 둔 곳이에요. 고치기·추가·합치기는 사물함 창에서 해요.</p>
-<div class="lm-locker-tabtools"><button type="button" class="menu_button" id="lm_open_locker">${icon('locker')}<span>사물함 열기</span></button><span class="lm-hint">물건 ${data.items.filter(i => !i.gone).length}개 · 메시지 ${data.mails.length}개 · 없어진 것 ${data.items.filter(i => i.gone).length}개</span></div>
+<div class="lm-locker-tabtools"><button type="button" class="menu_button lm-btn lm-btn-primary" id="lm_open_locker">${icon('locker')}<span>사물함 열기</span></button><span class="lm-hint">물건 ${data.items.filter(i => !i.gone).length}개 · 메시지 ${data.mails.length}개 · 없어진 것 ${data.items.filter(i => i.gone).length}개</span></div>
 ${rows ? `<div class="lm-locker-minis">${rows}</div>` : '<div class="lm-empty">아직 모인 물건이나 메시지가 없어요. 압축하면 여기 모여요.</div>'}`;
 }

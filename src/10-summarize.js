@@ -706,6 +706,13 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     }
     const { start, end, count } = unsummarizedRange();
     if (count <= 0) return auto ? undefined : toastr.info(`압축할 메시지가 없습니다. (최근 ${s.keepRecent}개는 원본 유지)`);
+    // Without a summary profile the chat's own (often bigger, pricier) model writes the summaries
+    // and the scene memos. Say so once, the first time someone presses 압축.
+    if (!auto && !s.profileId && !s.currentApiNoted) {
+        s.currentApiNoted = true;
+        ctx().saveSettingsDebounced();
+        toastr.info('요약 모델을 따로 고르지 않아서 지금 대화하는 모델로 요약해요. 더 싸고 빠른 모델(예: Gemini Flash)을 쓰려면 설정 → 요약 → 요약 모델에서 연결 프로필을 골라 주세요. 이 안내는 한 번만 나와요.', '요약 모델', { timeOut: 12000, extendedTimeOut: 6000 });
+    }
 
     let includeHidden = false;
     let batches = planBatches(start, end);
@@ -744,6 +751,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     let done = 0;
     let gaps = 0;
     let reviews = 0;
+    let hints = 0;
     let dirty = false;
     let lastSave = Date.now();
     const undoMark = beginUndoGroup(getMemory(true));
@@ -834,7 +842,10 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                     shiftScan: !!s.changesEnabled,
                 });
                 if (node.stale) gaps++;
-                if (node.review) reviews++;
+                // A quick check (no API) only finds names and numbers it could not spot word for
+                // word; that is a hint to look, not a finding that the summary is wrong.
+                if (node.review?.some(x => !x.local)) reviews++;
+                else if (node.review) hints++;
                 applyLedgerOps(memory, ops, batch.to);
                 if (s.hooksEnabled) applyHookOps(memory, hooks, batch, hooksShown);
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
@@ -867,8 +878,9 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         }
         if (done) {
             if (!auto) toastr.success(`${done}개 구간을 기억에 저장했습니다.`);
-            if (reviews && auto) logActivity('auto', `검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "검토 필요"를 표시했어요`, 'warn');
-            else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "검토 필요"를 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
+            if (reviews && auto) logActivity('auto', `검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "확인할 곳"을 표시했어요`, 'warn');
+            else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "확인할 곳"을 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
+            if (hints && !auto) toastr.info(`빠른 점검: 원문에서 그대로 못 찾은 이름·숫자가 있는 요약이 ${hints}개 있어요. 번역된 이름이면 괜찮아요. 기억장 → 타임라인에서 볼 수 있어요.`, APP_NAME, { timeOut: 7000 });
             if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
             const last = batches[done - 1];
             logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);

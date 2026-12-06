@@ -69,7 +69,7 @@ function setup(mode, extra = {}) {
         assert.ok(quotes.includes('local_name:미루'), `unknown name flagged: ${quotes}`);
         assert.ok(quotes.includes('local_number:50'), `number not in the source flagged: ${quotes}`);
         assert.ok(!quotes.some(q => q.endsWith(':30') || q.endsWith(':린') || q.endsWith(':Me')), `known names and numbers pass: ${quotes}`);
-        assert.ok(T.verifyStatusLine(m).includes('빠른 점검만') || T.verifyStatusLine(m).includes('검토 필요'), 'status line shows the state');
+        assert.ok(T.verifyStatusLine(m).includes('빠른 점검만') || T.verifyStatusLine(m).includes('확인할 요약'), 'status line shows the state');
     }
 
     // --- names: other script skipped, cast spelling accepted
@@ -160,7 +160,7 @@ function setup(mode, extra = {}) {
         assert.strictEqual(node.review.length, 1, 'only the unsure one is left');
         assert.strictEqual(node.review[0].unsure, 'evidence');
         assert.ok(node.text.includes('미루가 창밖에서'), 'unsure finding not applied');
-        assert.ok(T.managerHtml(m).includes('5곳 고침') || T.managerHtml(m).includes('검토 필요 1'), 'card shows the result');
+        assert.ok(T.managerHtml(m).includes('5곳 고침') || T.managerHtml(m).includes('확인할 곳 1'), 'card shows the result');
     }
 
     // --- fix: written again with the findings as notes, then checked again

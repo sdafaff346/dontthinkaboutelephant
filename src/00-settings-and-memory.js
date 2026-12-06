@@ -263,6 +263,17 @@ function getSettings() {
         settings.softenSensitive = false;
         settings.softenMigrated = true;
     }
+    // v2.5.2: the summary check used to default to off, and the quick check (no API) did not
+    // exist. Settings saved before v2.5.0 kept 'off', and setting sets saved then put 'off' back
+    // every time their character opened. Move them to the quick check once; it costs nothing.
+    if (!settings.verifyMigrated252) {
+        if (Object.hasOwn(settings, 'verifySummaries') && (settings.verifySummaries === 'off' || !settings.verifySummaries)) settings.verifySummaries = 'local';
+        for (const b of Object.values(settings.bundles || {})) {
+            if (b?.values && typeof b.values === 'object' && b.values.verifySummaries === 'off') delete b.values.verifySummaries;
+        }
+        if (settings.bundleBase && typeof settings.bundleBase === 'object' && settings.bundleBase.verifySummaries === 'off') delete settings.bundleBase.verifySummaries;
+        settings.verifyMigrated252 = true;
+    }
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(settings, key)) {
             settings[key] = structuredClone(defaultSettings[key]);
@@ -519,6 +530,14 @@ function getMemory(create = true) {
         memory.wikiDedupeAt = memory.wiki.pages.length;
     }
     if (!Array.isArray(memory.hooks)) memory.hooks = [];
+    // v2.5.2: summaries "passed" by the check before v2.5.0 were only read as text (no events, no
+    // ledger, no word-for-word evidence). They show as an older check and count as not checked yet.
+    if (!memory.verifyV252) {
+        for (const n of memory.timeline || []) {
+            if (n?.verified === true && !n.fixedCount && !n.waved?.length && !(n.review || []).some(x => x?.type)) n.verified = 'old';
+        }
+        memory.verifyV252 = true;
+    }
     return memory;
 }
 

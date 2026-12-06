@@ -629,6 +629,7 @@ function buildMemoryTextRaw(memory) {
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
     if (!sections.length) return '';
+    if (!storyRecorded(memory)) return notesOnlyBlock(sections);
     const covered = memory.cursor >= 0 ? `messages #0-#${memory.cursor}` : 'earlier messages';
     return [
         '<story_memory>',

@@ -368,7 +368,7 @@ function renderStatusPinNote() {
 async function openStatusDetect() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    if (getSettings().statusMode === 'off') return toastr.info('설정 → 요약 → 상태창 기억이 꺼져 있어요. 켜고 다시 눌러 주세요.', APP_NAME);
+    if (getSettings().statusMode === 'off') return toastr.info('설정 → 챙길 것 → 상태창 기억이 꺼져 있어요. 켜고 다시 눌러 주세요.', APP_NAME);
     const wrap = document.createElement('div');
     let popup = null;
     const render = () => {
@@ -710,7 +710,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     if (ask) {
         const ok = await lmConfirm('이야기로 바꾼 메시지 넣기',
             `이미 요약한 구간 안에 이야기로 바꾼 메시지가 ${indices.length}개 있어요 (#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}). 압축이 지나간 자리라 그냥 두면 요약되지 않고 AI에게 원문 그대로 계속 보내져요.<br><br>지금 ${groups.length}번 요약해서 그 자리에 에피소드로 끼워 넣고, 원본은 AI에게서 숨길까요? 주변 기억은 그대로 둬요.`);
-        if (!ok) { toastr.info('나중에 설정 → 요약 → QR 메시지 분류에서 저장하면 다시 물어봐요.', APP_NAME); return; }
+        if (!ok) { toastr.info('나중에 설정 → 챙길 것 → QR 메시지 분류에서 저장하면 다시 물어봐요.', APP_NAME); return; }
     }
     const chatId = ctx().getCurrentChatId();
     const { chat } = ctx();
@@ -804,7 +804,7 @@ async function openStatusHistory() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const s = getSettings();
-    if (s.statusMode === 'off') return toastr.info('설정 → 요약 → 상태창 기억이 꺼져 있어요.', APP_NAME);
+    if (s.statusMode === 'off') return toastr.info('설정 → 챙길 것 → 상태창 기억이 꺼져 있어요.', APP_NAME);
     if (s.statusMode === 'custom' && String(s.statusPattern || '').trim() && !statusRegex()) {
         return toastr.warning('직접 정한 상태창 모양(정규식)이 올바르지 않아요. 설정에서 고쳐 주세요.', APP_NAME);
     }
