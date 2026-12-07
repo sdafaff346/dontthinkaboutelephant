@@ -12,6 +12,7 @@ function quickMenuItems() {
         getSettings().lockerEnabled && ['locker', 'locker', '사물함 (물건·편지)', () => openLocker()],
         ['remember', 'pin', '꼭 기억할 것 추가', () => promptMustRemember()],
         ['injected', 'search', '방금 넣은 기억 보기', () => openPeek()],
+        ['picks', 'bulb', `다음 답변에 회상 넣기${picksWaiting() ? ` · ${picksWaiting()}개 예약` : ''}`, () => openRecallPicker()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
         ['memtest', 'target', '기억력 시험', () => openMemTest()],
@@ -69,7 +70,7 @@ function addQuickButton() {
     btn.tabIndex = 0;
     btn.title = '코끼리: 압축 · 기억장 · 묻기';
     btn.setAttribute('role', 'button');
-    btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span>`;
+    btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span><span class="lm-quick-picks" hidden></span>`;
     btn.addEventListener('click', openQuickMenu);
     btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu(); } });
     host.appendChild(btn);
@@ -84,6 +85,15 @@ function updateQuickDot() {
     const pending = memory ? unsummarizedRange().count : 0;
     const s = getSettings();
     dot.hidden = !(pending >= Math.max(40, (Number(s.autoCompressAt) || 40)));
+    // v2.7.0: how many picked memories wait for the next reply.
+    const badge = document.querySelector('#lm_quick_btn .lm-quick-picks');
+    if (badge) {
+        const n = picksWaiting();
+        badge.hidden = !n;
+        badge.textContent = n ? String(n) : '';
+        badge.title = n ? `다음 답변에 넣을 기억 ${n}개` : '';
+        dot.classList.toggle('lm-quick-dot-shift', !!n);
+    }
 }
 
 function addWandMenu() {

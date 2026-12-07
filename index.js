@@ -6069,6 +6069,7 @@ function recordInjection(type, recalled) {
                 full: String(r.item.display || '').slice(0, 1500),
                 score: Math.round((r.score || 0) * 100),
                 why: r.why || '',
+                ...(r.picked ? { picked: true } : {}),
             })),
         },
     };
@@ -6135,10 +6136,15 @@ async function expandQueries(memory, recentChat) {
         .slice(0, cross ? 8 : 4);
 }
 
-async function refreshRecall(recentChat, { noInput = false } = {}) {
+async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
     lastRecallResults = [];
     lastRecallInfo = { reminisce: '', named: [] };
+    // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
+    let picks = [];
+    if (s.enabled) {
+        try { picks = picksForTurn(type); } catch (err) { console.warn(LOG_PREFIX, 'recall picks skipped', err); }
+    }
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
@@ -6170,7 +6176,8 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
-        const { results, dense, queries, reminisce = '', named = [] } = outcome;
+        const { dense, queries, reminisce = '', named = [] } = outcome;
+        const results = withoutPicked(outcome.results, picks);
         noteRecallTurn(results);
         lastRecallResults = results;
         lastRecallInfo = { reminisce, named };
@@ -6180,6 +6187,11 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
         logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
             : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+    }
+    if (picks.length) {
+        text = [picksText(picks), text].filter(Boolean).join('\n\n');
+        lastRecallResults = [...picks.map(item => ({ item, score: 0, why: '', picked: true })), ...lastRecallResults];
+        logActivity('recall', `직접 고른 기억 ${picks.length}개를 먼저 넣음`);
     }
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
@@ -6208,7 +6220,7 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         // A swipe rewrites the last reply, so its old status bar must not count as "latest".
         statusCutoff = type === 'swipe' ? ctx().chat.length - 1 : null;
         try { refreshInjection(); } finally { statusCutoff = null; }
-        const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type) });
+        const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type), type });
         maskBannedInPrompt(chat, type);
         recordInjection(type, recalled);
         if (lastInjection) {
@@ -6342,6 +6354,253 @@ function cacheCheckHtml() {
     const low = !r.short && r.pct < CACHE_LOW_PCT;
     const tip = low && r.where === 'shifted' ? ' ST가 컨텍스트 크기를 넘어 오래된 메시지를 잘라서 매번 앞이 바뀌어요. 컨텍스트 크기를 늘리거나 압축을 돌려 주세요.' : '';
     return line(`지난 요청 앞부분의 ${r.pct}%${low ? '만' : '가'} 그대로예요. 처음 달라진 곳: ${CACHE_WHERE[r.where]}.${tip}${short}`, low ? 'low' : '');
+}
+// ---------------------------------------------------------------- recall picks (v2.7.0)
+// "다음 답변에 회상 넣기": the user picks old memories from a search and they go into the next
+// reply ahead of the automatic recall, which keeps working as before. After the reply arrives the
+// picks are marked used: a swipe, regenerate or continue of that reply still gets them, and the
+// next new reply releases them. Stored in the chat file so a reload keeps them.
+const PICKS_KEY = 'lm_recall_picks';
+const PICKS_MAX = 5;
+const PICKS_BUDGET = 2000;
+// Generation types that redo or extend the reply the picks already went into.
+const PICKS_KEEP_TYPES = new Set(['swipe', 'regenerate', 'continue', 'impersonate']);
+// Set when picks went into a prompt, so only that reply marks them used.
+let picksSentFor = null;
+
+function recallPicks() {
+    if (!hasChat()) return null;
+    const meta = ctx().chatMetadata;
+    if (!meta) return null;
+    const p = meta[PICKS_KEY];
+    if (!p || typeof p !== 'object' || !Array.isArray(p.items)) return { items: [], usedAt: null };
+    return {
+        items: p.items.filter(x => x && typeof x.display === 'string' && x.display.trim()).slice(0, PICKS_MAX),
+        usedAt: Number.isInteger(p.usedAt) ? p.usedAt : null,
+    };
+}
+
+// During a reply the chat is saved right after it anyway, so those changes only queue a save.
+function savePicks(p, { now = true } = {}) {
+    const c = ctx();
+    const meta = c.chatMetadata;
+    if (!meta) return;
+    if (!p.items.length) delete meta[PICKS_KEY];
+    else meta[PICKS_KEY] = { items: p.items, usedAt: p.usedAt };
+    try {
+        if (now && c.saveMetadata) Promise.resolve(c.saveMetadata()).catch(err => console.warn(LOG_PREFIX, 'picks save failed', err));
+        else c.saveMetadataDebounced?.();
+    } catch (err) { console.warn(LOG_PREFIX, 'picks save failed', err); }
+    try { updateQuickDot(); } catch { /* cosmetic only */ }
+}
+
+function picksWaiting() {
+    const p = recallPicks();
+    return p && p.usedAt === null ? p.items.length : 0;
+}
+
+function pickKey(item) {
+    return `${item.kind}:${item.from ?? ''}:${item.to ?? ''}:${hashString(String(item.display || ''))}`;
+}
+
+function isPicked(item) {
+    const p = recallPicks();
+    if (!p || p.usedAt !== null) return false;
+    const key = pickKey(item);
+    return p.items.some(x => x.key === key);
+}
+
+// Adds or removes one search result. Returns 'added', 'removed', 'full' or ''.
+function togglePick(item) {
+    const p = recallPicks();
+    if (!p || !item || !String(item.display || '').trim()) return '';
+    // Picks a past reply already used are done; a new pick starts a new set.
+    if (p.usedAt !== null) { p.items = []; p.usedAt = null; }
+    const key = pickKey(item);
+    const at = p.items.findIndex(x => x.key === key);
+    if (at >= 0) {
+        p.items.splice(at, 1);
+        savePicks(p);
+        return 'removed';
+    }
+    if (p.items.length >= PICKS_MAX) return 'full';
+    p.items.push({
+        key,
+        kind: ['event', 'archive', 'raw', 'node'].includes(item.kind) ? item.kind : 'event',
+        from: Number.isInteger(item.from) ? item.from : -1,
+        to: Number.isInteger(item.to) ? item.to : Number.isInteger(item.from) ? item.from : -1,
+        when: String(item.when || '').slice(0, 80),
+        display: String(item.display).slice(0, 6000),
+    });
+    savePicks(p);
+    return 'added';
+}
+
+function clearPicks({ quiet = false } = {}) {
+    const p = recallPicks();
+    if (!p || !p.items.length) return;
+    savePicks({ items: [], usedAt: null });
+    if (!quiet) toastr.info('다음 답변에 넣을 기억 예약을 모두 풀었어요.', APP_NAME);
+}
+
+// Over the budget, the longest picks are shortened (at a sentence end where possible) so that
+// every pick still goes in.
+function fitPicks(items, budget = PICKS_BUDGET) {
+    const out = items.map(x => ({ ...x }));
+    for (let guard = 0; guard < out.length; guard++) {
+        const total = out.reduce((n, x) => n + estTokens(x.display), 0);
+        if (total <= budget) break;
+        const longest = out.reduce((a, b) => (estTokens(b.display) > estTokens(a.display) ? b : a));
+        const others = total - estTokens(longest.display);
+        const room = Math.max(Math.floor(budget / out.length), budget - others);
+        const cost = estTokens(longest.display);
+        if (cost <= room) break;
+        const keep = Math.max(120, Math.floor(longest.display.length * room / cost));
+        const cut = longest.display.slice(0, keep);
+        const end = cut.search(/[.!?。…][^.!?。…]*$/);
+        longest.display = `${cut.slice(0, end > keep * 0.5 ? end + 1 : keep)}…`;
+    }
+    return out;
+}
+
+// The picks for this generation. A new reply after the one that used them releases them.
+function picksForTurn(type) {
+    picksSentFor = null;
+    const p = recallPicks();
+    if (!p || !p.items.length) return [];
+    if (p.usedAt !== null && !PICKS_KEEP_TYPES.has(type)) {
+        savePicks({ items: [], usedAt: null }, { now: false });
+        logActivity('recall', `직접 고른 기억 ${p.items.length}개는 지난 답변에 넣었으니 예약을 풀었어요`);
+        return [];
+    }
+    if (type !== 'impersonate') picksSentFor = ctx().getCurrentChatId?.() ?? null;
+    return fitPicks(p.items);
+}
+
+// What the next new reply would get (for the preview): used picks will be released by then.
+function pendingPicks() {
+    const p = recallPicks();
+    return p && p.usedAt === null ? fitPicks(p.items) : [];
+}
+
+// A reply arrived: the picks it was given are now used.
+function notePicksUsed(id, type) {
+    if (!picksSentFor || picksSentFor !== (ctx().getCurrentChatId?.() ?? null)) return;
+    if (['quiet', 'impersonate', 'first_message'].includes(type)) return;
+    const msg = ctx().chat?.[id];
+    if (!msg || msg.is_user || !String(msg.mes ?? '').trim()) return;
+    picksSentFor = null;
+    const p = recallPicks();
+    if (!p || !p.items.length || p.usedAt !== null) return;
+    savePicks({ items: p.items, usedAt: id }, { now: false });
+    toastr.info(`직접 고른 기억 ${p.items.length}개를 이번 답변에 넣었어요. 이 답변을 스와이프·재생성하면 다시 넣고, 다음 메시지를 보내면 예약이 풀려요.`, APP_NAME, { timeOut: 7000 });
+}
+
+function recallLine(item) {
+    const label = { event: 'event', archive: 'earlier note', raw: 'original dialogue', node: 'earlier summary' };
+    const last = (ctx().chat?.length || 1) - 1;
+    const to = item.to ?? item.from;
+    const ago = to >= 0 && last - to >= 40 ? `, about ${Math.round((last - to) / 10) * 10} messages ago` : '';
+    const where = rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2);
+    return `- [${label[item.kind] || 'earlier note'}, ${where}${ago}${item.when ? `, in-story ${item.when}` : ''}] ${String(item.display).replace(/\n+/g, ' / ')}`;
+}
+
+function picksText(items) {
+    if (!items?.length) return '';
+    return [
+        '<chosen_memories>',
+        'The user picked these moments from earlier in the story for this reply: the scene is meant to touch on them. Bring them in where they fit naturally (remembering, referring back, a promise or a clue coming back), keep their facts exact, and compare their in-story time with the current one, since they already happened. Do not mention this list.',
+        ...items.map(recallLine),
+        '</chosen_memories>',
+    ].join('\n');
+}
+
+// Drops automatic results that are the same memory as a pick.
+function withoutPicked(results, items) {
+    if (!items?.length) return results;
+    const keys = new Set(items.map(x => x.key));
+    const spans = items.map(x => `${x.kind}:${x.from}:${x.to}`);
+    return results.filter(r => !keys.has(pickKey(r.item)) && !spans.includes(`${r.item.kind}:${r.item.from}:${r.item.to}`));
+}
+
+// ---------------------------------------------------------------- picker window
+
+async function openRecallPicker(query = '') {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const c = ctx();
+    let results = [];
+    let note = '';
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<div class="lm-root lm-manager lm-pick-root">
+      <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>다음 답변에 회상 넣기</h3></div>
+      <p class="lm-hint lm-pane-intro">떠올리게 하고 싶은 기억을 찾아서 고르면, 다음 답변에 자동 회상보다 먼저 넣어요. 답변을 받은 뒤 다음 메시지를 보내면 예약이 저절로 풀려요. 최대 ${PICKS_MAX}개.</p>
+      <form class="lm-pick-form"><div class="lm-search">${icon('search')}<input class="text_pole lm-filter lm-pick-q" placeholder="찾을 장면: 약속, 반지, 이름…" aria-label="기억 검색"></div><button type="submit" class="menu_button lm-pick-go">${icon('search')}<span>찾기</span></button></form>
+      <section class="lm-pick-chosen"></section>
+      <div class="lm-results lm-pick-results"></div>
+    </div>`;
+    const root = wrap.firstElementChild;
+    applyThemeMode(root);
+    const input = root.querySelector('.lm-pick-q');
+    input.value = query;
+    const head = (item) => `<span class="lm-chip lm-chip-${esc(item.kind)}">${RECALL_KIND_KO[item.kind] || '옛 기억'}</span><span class="lm-range">${item.from >= 0 ? `#${item.from}~#${item.to}` : '이전 채팅'}</span>`;
+    const render = () => {
+        const p = recallPicks() || { items: [], usedAt: null };
+        const used = p.usedAt !== null;
+        root.querySelector('.lm-pick-chosen').innerHTML = p.items.length
+            ? `<header><b>${used ? `#${p.usedAt} 답변에 넣은 기억` : `예약한 기억 ${p.items.length}/${PICKS_MAX}`}</b><button type="button" class="lm-link-btn lm-pick-clear">${icon('close')}모두 풀기</button></header>
+               ${used ? '<p class="lm-hint">이 답변을 스와이프·재생성하면 다시 넣어요. 새로 고르면 이 목록은 비워지고 새 예약이 시작돼요.</p>' : ''}
+               <ul class="lm-pick-list">${p.items.map((x, k) => `<li><div class="lm-pick-head">${head(x)}${used ? '' : `<button type="button" class="lm-link-btn lm-pick-del" data-k="${k}" aria-label="예약 빼기">${icon('close')}빼기</button>`}</div><div class="lm-pick-text">${esc(x.display.replace(/\s+/g, ' ').slice(0, 160))}</div></li>`).join('')}</ul>`
+            : '<p class="lm-hint">아직 고른 기억이 없어요.</p>';
+        root.querySelector('.lm-pick-results').innerHTML = note
+            ? `<div class="lm-empty">${esc(note)}</div>`
+            : results.map(({ item }, k) => {
+                const on = isPicked(item);
+                return `<article class="lm-result${on ? ' lm-picked' : ''}"><header>${head(item)}${item.when ? `<span class="lm-hint lm-pick-when">${esc(item.when)}</span>` : ''}</header><p>${esc(item.display)}</p><div class="lm-card-foot"><button type="button" class="menu_button lm-pick-toggle" data-k="${k}" aria-pressed="${on}">${icon(on ? 'check' : 'plus')}<span>${on ? '넣기로 함 (누르면 취소)' : '다음 답변에 넣기'}</span></button></div></article>`;
+            }).join('');
+    };
+    const search = async () => {
+        const q = input.value.trim();
+        if (!q) { results = []; note = ''; render(); return; }
+        const memory = getMemory(false);
+        if (!memory) { results = []; note = '아직 기억이 없어요. 압축을 먼저 해 주세요.'; render(); return; }
+        note = '찾는 중…';
+        render();
+        try {
+            const out = await hybridRecall(memory, q, { topK: 12, budget: 12000 });
+            results = out.results;
+            note = results.length ? '' : '떠올린 장면이 없어요. 다른 단어로 찾아보세요.';
+        } catch (err) {
+            results = [];
+            note = `검색하지 못했어요: ${errorDetail(err)}`;
+        }
+        render();
+    };
+    root.querySelector('.lm-pick-form').addEventListener('submit', (e) => { e.preventDefault(); search(); });
+    root.addEventListener('click', (e) => {
+        const t = e.target.closest('button');
+        if (!t) return;
+        if (t.classList.contains('lm-pick-toggle')) {
+            const r = results[Number(t.dataset.k)];
+            const out = r ? togglePick(r.item) : '';
+            if (out === 'full') toastr.warning(`한 번에 ${PICKS_MAX}개까지 고를 수 있어요. 위 목록에서 하나를 빼고 다시 골라 주세요.`, APP_NAME);
+            render();
+        } else if (t.classList.contains('lm-pick-del')) {
+            const p = recallPicks();
+            if (p && p.usedAt === null) { p.items.splice(Number(t.dataset.k), 1); savePicks(p); }
+            render();
+        } else if (t.classList.contains('lm-pick-clear')) {
+            clearPicks({ quiet: true });
+            render();
+        }
+    });
+    render();
+    if (query) search();
+    const popup = new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, large: true, allowVerticalScrolling: true, leftAlign: true });
+    const shown = popup.show();
+    setTimeout(() => input.focus(), 50);
+    await shown;
+    const p = recallPicks();
+    if (p?.items.length && p.usedAt === null) toastr.success(`다음 답변에 기억 ${p.items.length}개를 넣어요.`, APP_NAME, { timeOut: 4000 });
 }
 // ---------------------------------------------------------------- LLM access
 
@@ -8527,13 +8786,14 @@ function undoRemovedLiveTurns() {
     return restored;
 }
 
-function planBatches(start, end, { includeHidden = false } = {}) {
+function planBatches(start, end, { includeHidden = false, noMessageCap = false } = {}) {
     const s = getSettings();
     const { chat } = ctx();
     // Chat-app and call messages are short, so allow more of them per request (the token
     // limit still applies).
     const medium = storyMedium(getMemory(false)?.frame);
-    const maxMessages = ['messenger', 'phone'].includes(medium) ? Math.min(150, s.batchMessages * 3) : s.batchMessages;
+    // v2.7.0 "여기까지 요약": the user chose the scene's end, so only the token limit splits it.
+    const maxMessages = noMessageCap ? Infinity : ['messenger', 'phone'].includes(medium) ? Math.min(150, s.batchMessages * 3) : s.batchMessages;
     const batches = [];
     let current = null;
     for (let i = start; i <= end; i++) {
@@ -8783,7 +9043,27 @@ function stillSameChat(chatId) {
     return ctx().getCurrentChatId() === chatId;
 }
 
-async function runCompress({ all = false, auto = false, skipGaps = false } = {}) {
+// v2.7.0: the range for "여기까지 요약" (#cursor+1 ~ #upTo), whatever the keep-recent setting says.
+function rangeUpTo(upTo) {
+    const { chat } = ctx();
+    const memory = getMemory(false);
+    const start = (memory ? memory.cursor : -1) + 1;
+    const last = chat.length - 1;
+    const end = Number.isInteger(upTo) ? upTo : NaN;
+    if (!(end >= 0) || end > last) return { start, end, count: 0, error: 'range' };
+    if (end < start) return { start, end, count: 0, error: 'done' };
+    return { start, end, count: end - start + 1, error: '' };
+}
+
+async function runCompressUpTo(upTo) {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const n = Number(upTo);
+    const last = ctx().chat.length - 1;
+    if (!Number.isInteger(n) || n < 0 || n > last) return toastr.warning(`메시지 번호를 다시 확인해 주세요. 지금 채팅은 #0~#${last}까지 있어요.`, APP_NAME);
+    return runCompress({ upTo: n });
+}
+
+async function runCompress({ all = false, auto = false, skipGaps = false, upTo = null } = {}) {
     if (busy) return auto ? undefined : toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return auto ? undefined : toastr.warning('채팅을 먼저 열어주세요.');
     if (bgRunningFor()) return auto ? undefined : toastr.info('이 채팅은 지금 백그라운드에서 압축하고 있어요. 끝나면 기억에 넣어요.', APP_NAME);
@@ -8799,10 +9079,14 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                 await runFillGaps({ asked: true });
                 if (summaryGaps(getMemory(false)).length) return;
             }
-            return runCompress({ all, auto, skipGaps: true });
+            return runCompress({ all, auto, skipGaps: true, upTo });
         }
     }
-    const { start, end, count } = unsummarizedRange();
+    const picked = upTo !== null && !auto;
+    const range = picked ? rangeUpTo(upTo) : unsummarizedRange();
+    const { start, end, count } = range;
+    if (picked && range.error === 'done') return toastr.info(`#${end}까지는 이미 요약돼 있어요. (지금 기억은 #${start - 1}까지)`, APP_NAME);
+    if (picked && range.error) return toastr.warning('메시지 번호를 다시 확인해 주세요.', APP_NAME);
     if (count <= 0) return auto ? undefined : toastr.info(`압축할 메시지가 없습니다. (최근 ${s.keepRecent}개는 원본 유지)`);
     // Without a summary profile the chat's own (often bigger, pricier) model writes the summaries
     // and the scene memos. Say so once, the first time someone presses 압축.
@@ -8813,7 +9097,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     }
 
     let includeHidden = false;
-    let batches = planBatches(start, end);
+    let batches = planBatches(start, end, { noMessageCap: picked });
     if (!batches.length) {
         if (auto) return;
         const hiddenCount = ctx().chat.slice(start, end + 1).filter(m => m?.is_system && String(m.mes ?? '').trim()).length;
@@ -8824,11 +9108,20 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         );
         if (!ok) return;
         includeHidden = true;
-        batches = planBatches(start, end, { includeHidden: true });
+        batches = planBatches(start, end, { includeHidden: true, noMessageCap: picked });
         if (!batches.length) return toastr.info('요약할 내용이 없습니다.');
     }
-    if (!all || auto) batches = batches.slice(0, 1);
-    if (batches.length > 1) {
+    if ((!all && !picked) || auto) batches = batches.slice(0, 1);
+    if (picked) {
+        const est = estimateCompress(batches);
+        const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 고급의 '한 번에 보내는 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
+        const ok = await lmConfirm(
+            '여기까지 요약',
+            `메시지 #${start}~#${end} (${count}개)를 ${batches.length > 1 ? '요약' : '에피소드 하나로 요약'}할까요?${split}<br><br>'원문 그대로 남길 최근 메시지'와 '한 구간 최대 메시지' 설정은 이번에만 건너뛰고, 설정값은 그대로 둬요.<br><br>예상: ${estimateText(est)}`,
+            { okButton: '요약하기', cancelButton: '취소' },
+        );
+        if (!ok) return;
+    } else if (batches.length > 1) {
         const est = estimateCompress(batches);
         const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && getSettings().bgCompress && !bgQueuedFor();
         const ok = await lmConfirm(
@@ -8989,6 +9282,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         }
         if (done) await maybeAutoBackup(done);
         if (done && stillSameChat(chatId)) syncAfter();
+        if (done && stillSameChat(chatId)) { try { decorateAll(); } catch { /* buttons only */ } }
     } catch (err) {
         if (String(err?.message) === 'aborted') {
             if (auto && compressYielded) {
@@ -9730,6 +10024,11 @@ function decorateMessage(id) {
         star.className = 'mes_button lm-mes-star fa-regular fa-star';
         star.title = '코끼리: 중요 장면으로 표시 (요약할 때 자세히 남기고 줄이지 않아요)';
         star.tabIndex = 0;
+        const upto = document.createElement('div');
+        upto.className = 'mes_button lm-mes-upto fa-solid fa-scissors';
+        upto.title = '코끼리: 여기까지 요약 (이 메시지까지를 에피소드 하나로)';
+        upto.tabIndex = 0;
+        extra.prepend(upto);
         extra.prepend(star);
         extra.prepend(pin);
         extra.prepend(view);
@@ -9751,6 +10050,9 @@ function decorateMessage(id) {
     } else if (!starred && starBadge) {
         starBadge.remove();
     }
+    // Already summarized: nothing left to summarize up to here.
+    const upto = el.querySelector('.lm-mes-upto');
+    if (upto) upto.style.display = id <= (getMemory(false)?.cursor ?? -1) ? 'none' : '';
     const view = el.querySelector('.lm-mes-view');
     if (view) view.style.display = msg.extra?.lm_owner && msg.extra.lm_owner !== SAGA_OWNER ? '' : 'none';
     const check = msg.extra?.lm_check;
@@ -9853,13 +10155,14 @@ async function pinMessage(id) {
 }
 
 function onDocumentClick(event) {
-    const target = event.target.closest?.('.lm-mes-pin, .lm-mes-view, .lm-check-badge, .lm-mes-star, .lm-star-badge');
+    const target = event.target.closest?.('.lm-mes-pin, .lm-mes-view, .lm-check-badge, .lm-mes-star, .lm-star-badge, .lm-mes-upto');
     if (!target) return;
     const id = Number(target.closest('.mes')?.getAttribute('mesid'));
     if (Number.isNaN(id)) return;
     event.stopPropagation();
     if (target.classList.contains('lm-mes-star') || target.classList.contains('lm-star-badge')) toggleStar(id);
     else if (target.classList.contains('lm-mes-pin')) pinMessage(id);
+    else if (target.classList.contains('lm-mes-upto')) runCompressUpTo(id);
     else if (target.classList.contains('lm-check-badge')) showCheckIssues(id);
     else openManager({ focusOwner: ctx().chat[id]?.extra?.lm_owner });
 }
@@ -9886,6 +10189,7 @@ function onMessageReceived(id, type) {
     // still "receives" the partial text, marked extra.bg_reply. The full reply arrives later with
     // its own MESSAGE_RECEIVED, so checking, live updates and auto-compress wait for that one.
     if (isPendingBackgroundReply(Number(id))) return;
+    try { notePicksUsed(Number(id), type); } catch (err) { console.warn(LOG_PREFIX, 'recall picks', err); }
     try { if (tagQrMessage(Number(id), type)) return; } catch (err) { console.warn(LOG_PREFIX, 'qr tag failed', err); }
     try { latestStatus(); } catch (err) { console.warn(LOG_PREFIX, 'status bar read failed', err); }
     maybeAutoCompress();
@@ -10318,7 +10622,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.6.5';
+const EXT_VERSION = '2.7.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -13764,7 +14068,7 @@ function lastInjectionHtml() {
     const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
     const items = li.recall.items.map((it, k) => `
       <li class="lm-inj-item">
-        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">${/^이름: /.test(it.why) ? esc(it.why) : `겹친 말: ${esc(it.why)}`}</span>` : ''}</div>
+        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span>${it.picked ? '<span class="lm-chip lm-chip-picked">직접 고름</span>' : `<span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>`}${it.why ? `<span class="lm-inj-why">${/^이름: /.test(it.why) ? esc(it.why) : `겹친 말: ${esc(it.why)}`}</span>` : ''}</div>
         <div class="lm-inj-text">${esc(it.text)}</div>
         <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-inj-remember" data-k="${k}" title="이 옛 기억을 '꼭 기억할 것'에 넣어서 앞으로 늘 AI에게 전달해요">${icon('pin')}꼭 기억할 것으로</button></div>
       </li>`).join('');
@@ -13789,14 +14093,19 @@ async function openPeek() {
     const { main, anchor } = s.enabled && memory ? composeInjection(memory) : { main: '', anchor: '' };
     let recall = '';
     let recallNote = '';
+    const picks = s.enabled ? pendingPicks() : [];
     if (s.enabled && s.recallEnabled && memory) {
         try {
             const { results, dense } = await hybridRecall(memory, recallQuery(c.chat), { noRaw: !s.recallRawDialogue, forTurn: true, focus: turnFocus(c.chat), recentChat: c.chat });
-            recall = recallText(results);
+            recall = recallText(withoutPicked(results, picks));
             recallNote = `지금 장면 기준 ${results.length}개 · ${dense ? '의미+키워드' : '키워드'} 검색${s.queryExpansion ? ' · 실제 답변 때는 검색어 확장도 더해져요' : ''}`;
         } catch (err) {
             recallNote = `미리보기 실패: ${errorDetail(err)}`;
         }
+    }
+    if (picks.length) {
+        recall = [picksText(picks), recall].filter(Boolean).join('\n\n');
+        recallNote = `직접 고른 기억 ${picks.length}개를 먼저 넣어요${recallNote ? ` · ${recallNote}` : ''}`;
     }
     const block = (title, where, text, note = '') => `
       <section class="lm-peek">
@@ -20210,10 +20519,17 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-compress',
         callback: async (args) => {
-            await runCompress({ all: String(args.all) === 'true' });
+            const to = String(args.to ?? '').trim();
+            if (to) await runCompressUpTo(/^\d+$/.test(to) ? Number(to) : NaN);
+            else await runCompress({ all: String(args.all) === 'true' });
             return '';
         },
         namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({
+                name: 'to',
+                description: 'summarize up to this message number as one episode (ignores the keep-recent and batch-size settings)',
+                typeList: [ARGUMENT_TYPE.NUMBER],
+            }),
             SlashCommandNamedArgument.fromProps({
                 name: 'all',
                 description: 'summarize every remaining message in several passes',
@@ -20222,7 +20538,7 @@ function registerCommands() {
                 enumList: ['true', 'false'],
             }),
         ],
-        helpString: '<div>코끼리를 생각하지마: 미요약 메시지를 요약해 기억에 저장합니다. <code>/lm-compress all=true</code> 로 남은 전부를 처리합니다.</div>',
+        helpString: '<div>코끼리를 생각하지마: 미요약 메시지를 요약해 기억에 저장합니다. <code>/lm-compress all=true</code> 로 남은 전부를 처리합니다. <code>/lm-compress to=120</code> 은 #120까지를 에피소드 하나로 요약해요(최근 메시지 남기기·구간 크기 설정은 이번만 건너뜀).</div>',
     }));
     const simple = (name, help, fn) => SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name,
@@ -20234,6 +20550,12 @@ function registerCommands() {
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
     simple('lm-compress-bg', '지금 채팅을 백그라운드에서 압축합니다. 시작한 뒤 다른 채팅으로 가도 계속돼요.', async () => { await startBackgroundCompress(); return ''; });
     simple('lm-injected', '지난 답변에 넣은 기억(핵심 기억, 현재 상태, 관련 옛 기억과 고른 이유)과 다음 답변 미리보기를 엽니다.', async () => { await openPeek(); return ''; });
+    simple('lm-recall', '다음 답변에 넣을 기억을 직접 골라요. 예: <code>/lm-recall 반지</code>(바로 검색), <code>/lm-recall clear</code>(예약 모두 풀기). 답변을 받고 다음 메시지를 보내면 예약이 저절로 풀려요.', async (v) => {
+        if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return ''; }
+        if (/^(clear|off|풀기|해제)$/i.test(v)) { clearPicks(); return ''; }
+        await openRecallPicker(v);
+        return '';
+    });
     simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
@@ -21494,6 +21816,7 @@ function quickMenuItems() {
         getSettings().lockerEnabled && ['locker', 'locker', '사물함 (물건·편지)', () => openLocker()],
         ['remember', 'pin', '꼭 기억할 것 추가', () => promptMustRemember()],
         ['injected', 'search', '방금 넣은 기억 보기', () => openPeek()],
+        ['picks', 'bulb', `다음 답변에 회상 넣기${picksWaiting() ? ` · ${picksWaiting()}개 예약` : ''}`, () => openRecallPicker()],
         ['ask', 'ask', '기억에 묻기', () => openAsk()],
         ['fix', 'userpen', '말로 기억 고치기', () => fixMemoryByWords()],
         ['memtest', 'target', '기억력 시험', () => openMemTest()],
@@ -21551,7 +21874,7 @@ function addQuickButton() {
     btn.tabIndex = 0;
     btn.title = '코끼리: 압축 · 기억장 · 묻기';
     btn.setAttribute('role', 'button');
-    btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span>`;
+    btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span><span class="lm-quick-picks" hidden></span>`;
     btn.addEventListener('click', openQuickMenu);
     btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu(); } });
     host.appendChild(btn);
@@ -21566,6 +21889,15 @@ function updateQuickDot() {
     const pending = memory ? unsummarizedRange().count : 0;
     const s = getSettings();
     dot.hidden = !(pending >= Math.max(40, (Number(s.autoCompressAt) || 40)));
+    // v2.7.0: how many picked memories wait for the next reply.
+    const badge = document.querySelector('#lm_quick_btn .lm-quick-picks');
+    if (badge) {
+        const n = picksWaiting();
+        badge.hidden = !n;
+        badge.textContent = n ? String(n) : '';
+        badge.title = n ? `다음 답변에 넣을 기억 ${n}개` : '';
+        dot.classList.toggle('lm-quick-dot-shift', !!n);
+    }
 }
 
 function addWandMenu() {

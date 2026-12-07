@@ -3340,3 +3340,36 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
 .lm-recap ul { margin: 0; padding-left: 1.2em; }
 .lm-recap li { margin: 4px 0; }
 .lm-diag-text { width: 100%; box-sizing: border-box; min-height: 14em; font-family: monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
+
+/* ---------- v2.7.0 recall picks ("다음 답변에 회상 넣기") ---------- */
+#lm_quick_btn .lm-quick-picks { position: absolute; top: -3px; right: -4px; min-width: 15px; height: 15px; padding: 0 4px; box-sizing: border-box; border-radius: 8px; background: var(--lm-accent, #5B7BD5); color: #fff; font-size: 10.5px; font-weight: 700; line-height: 15px; text-align: center; box-shadow: 0 0 0 2px var(--SmartThemeBlurTintColor, #222); pointer-events: none; }
+#lm_quick_btn .lm-quick-picks[hidden] { display: none; }
+#lm_quick_btn .lm-quick-dot.lm-quick-dot-shift { right: auto; left: 2px; }
+.lm-pick-form { display: flex; gap: 8px; align-items: stretch; margin: 0 0 12px; }
+.lm-pick-form .lm-search { flex: 1 1 auto; min-width: 0; margin: 0; }
+.lm-pick-form .lm-pick-go { display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; flex: 0 0 auto; }
+.lm-pick-form .lm-pick-go .lm-ic { width: 15px; height: 15px; }
+.lm-pick-chosen { margin: 0 0 12px; padding: 10px 12px; border: 1px dashed color-mix(in srgb, var(--lm-accent) 45%, transparent); border-radius: var(--lm-r); background: var(--lm-accent-soft); }
+.lm-pick-chosen > header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.lm-pick-chosen > header .lm-link-btn { margin-left: auto; }
+.lm-pick-chosen > .lm-hint { margin: 0 0 6px; }
+.lm-pick-chosen > .lm-hint:only-child { margin: 0; }
+.lm-pick-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lm-pick-list li { padding: 6px 0 0; border-top: 1px solid var(--lm-line); }
+.lm-pick-list li:first-child { border-top: 0; padding-top: 0; }
+.lm-pick-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lm-pick-head .lm-link-btn { margin-left: auto; font-size: 12.5px; }
+.lm-pick-head .lm-link-btn .lm-ic, .lm-pick-chosen > header .lm-link-btn .lm-ic { width: 14px; height: 14px; }
+.lm-pick-text { margin-top: 3px; font-size: 13px; line-height: 1.5; color: var(--lm-muted); overflow-wrap: anywhere; }
+.lm-pick-results .lm-result p { overflow-wrap: anywhere; }
+.lm-pick-when { font-size: 12px; overflow-wrap: anywhere; }
+.lm-pick-results .lm-card-foot { margin-top: 8px; }
+.lm-pick-results .lm-pick-toggle { display: inline-flex; align-items: center; gap: 6px; width: auto; margin: 0; min-height: 34px; white-space: nowrap; }
+.lm-pick-form .lm-pick-go { width: auto; }
+.lm-pick-results .lm-pick-toggle .lm-ic { width: 15px; height: 15px; }
+.lm-pick-results .lm-pick-toggle[aria-pressed="true"] { background: var(--lm-accent); color: #fff; }
+.lm-chip.lm-chip-picked { background: var(--lm-accent); color: #fff; }
+@media (max-width: 520px) {
+  .lm-pick-results .lm-card-foot { justify-content: stretch; }
+  .lm-pick-results .lm-pick-toggle { flex: 1 1 auto; justify-content: center; }
+}

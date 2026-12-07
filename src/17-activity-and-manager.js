@@ -313,7 +313,7 @@ function lastInjectionHtml() {
     const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
     const items = li.recall.items.map((it, k) => `
       <li class="lm-inj-item">
-        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">${/^이름: /.test(it.why) ? esc(it.why) : `겹친 말: ${esc(it.why)}`}</span>` : ''}</div>
+        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span>${it.picked ? '<span class="lm-chip lm-chip-picked">직접 고름</span>' : `<span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>`}${it.why ? `<span class="lm-inj-why">${/^이름: /.test(it.why) ? esc(it.why) : `겹친 말: ${esc(it.why)}`}</span>` : ''}</div>
         <div class="lm-inj-text">${esc(it.text)}</div>
         <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-inj-remember" data-k="${k}" title="이 옛 기억을 '꼭 기억할 것'에 넣어서 앞으로 늘 AI에게 전달해요">${icon('pin')}꼭 기억할 것으로</button></div>
       </li>`).join('');
@@ -338,14 +338,19 @@ async function openPeek() {
     const { main, anchor } = s.enabled && memory ? composeInjection(memory) : { main: '', anchor: '' };
     let recall = '';
     let recallNote = '';
+    const picks = s.enabled ? pendingPicks() : [];
     if (s.enabled && s.recallEnabled && memory) {
         try {
             const { results, dense } = await hybridRecall(memory, recallQuery(c.chat), { noRaw: !s.recallRawDialogue, forTurn: true, focus: turnFocus(c.chat), recentChat: c.chat });
-            recall = recallText(results);
+            recall = recallText(withoutPicked(results, picks));
             recallNote = `지금 장면 기준 ${results.length}개 · ${dense ? '의미+키워드' : '키워드'} 검색${s.queryExpansion ? ' · 실제 답변 때는 검색어 확장도 더해져요' : ''}`;
         } catch (err) {
             recallNote = `미리보기 실패: ${errorDetail(err)}`;
         }
+    }
+    if (picks.length) {
+        recall = [picksText(picks), recall].filter(Boolean).join('\n\n');
+        recallNote = `직접 고른 기억 ${picks.length}개를 먼저 넣어요${recallNote ? ` · ${recallNote}` : ''}`;
     }
     const block = (title, where, text, note = '') => `
       <section class="lm-peek">

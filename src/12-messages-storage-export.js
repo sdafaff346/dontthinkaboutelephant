@@ -18,6 +18,11 @@ function decorateMessage(id) {
         star.className = 'mes_button lm-mes-star fa-regular fa-star';
         star.title = '코끼리: 중요 장면으로 표시 (요약할 때 자세히 남기고 줄이지 않아요)';
         star.tabIndex = 0;
+        const upto = document.createElement('div');
+        upto.className = 'mes_button lm-mes-upto fa-solid fa-scissors';
+        upto.title = '코끼리: 여기까지 요약 (이 메시지까지를 에피소드 하나로)';
+        upto.tabIndex = 0;
+        extra.prepend(upto);
         extra.prepend(star);
         extra.prepend(pin);
         extra.prepend(view);
@@ -39,6 +44,9 @@ function decorateMessage(id) {
     } else if (!starred && starBadge) {
         starBadge.remove();
     }
+    // Already summarized: nothing left to summarize up to here.
+    const upto = el.querySelector('.lm-mes-upto');
+    if (upto) upto.style.display = id <= (getMemory(false)?.cursor ?? -1) ? 'none' : '';
     const view = el.querySelector('.lm-mes-view');
     if (view) view.style.display = msg.extra?.lm_owner && msg.extra.lm_owner !== SAGA_OWNER ? '' : 'none';
     const check = msg.extra?.lm_check;
@@ -141,13 +149,14 @@ async function pinMessage(id) {
 }
 
 function onDocumentClick(event) {
-    const target = event.target.closest?.('.lm-mes-pin, .lm-mes-view, .lm-check-badge, .lm-mes-star, .lm-star-badge');
+    const target = event.target.closest?.('.lm-mes-pin, .lm-mes-view, .lm-check-badge, .lm-mes-star, .lm-star-badge, .lm-mes-upto');
     if (!target) return;
     const id = Number(target.closest('.mes')?.getAttribute('mesid'));
     if (Number.isNaN(id)) return;
     event.stopPropagation();
     if (target.classList.contains('lm-mes-star') || target.classList.contains('lm-star-badge')) toggleStar(id);
     else if (target.classList.contains('lm-mes-pin')) pinMessage(id);
+    else if (target.classList.contains('lm-mes-upto')) runCompressUpTo(id);
     else if (target.classList.contains('lm-check-badge')) showCheckIssues(id);
     else openManager({ focusOwner: ctx().chat[id]?.extra?.lm_owner });
 }
@@ -174,6 +183,7 @@ function onMessageReceived(id, type) {
     // still "receives" the partial text, marked extra.bg_reply. The full reply arrives later with
     // its own MESSAGE_RECEIVED, so checking, live updates and auto-compress wait for that one.
     if (isPendingBackgroundReply(Number(id))) return;
+    try { notePicksUsed(Number(id), type); } catch (err) { console.warn(LOG_PREFIX, 'recall picks', err); }
     try { if (tagQrMessage(Number(id), type)) return; } catch (err) { console.warn(LOG_PREFIX, 'qr tag failed', err); }
     try { latestStatus(); } catch (err) { console.warn(LOG_PREFIX, 'status bar read failed', err); }
     maybeAutoCompress();

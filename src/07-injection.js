@@ -381,6 +381,7 @@ function recordInjection(type, recalled) {
                 full: String(r.item.display || '').slice(0, 1500),
                 score: Math.round((r.score || 0) * 100),
                 why: r.why || '',
+                ...(r.picked ? { picked: true } : {}),
             })),
         },
     };
@@ -447,10 +448,15 @@ async function expandQueries(memory, recentChat) {
         .slice(0, cross ? 8 : 4);
 }
 
-async function refreshRecall(recentChat, { noInput = false } = {}) {
+async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
     lastRecallResults = [];
     lastRecallInfo = { reminisce: '', named: [] };
+    // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
+    let picks = [];
+    if (s.enabled) {
+        try { picks = picksForTurn(type); } catch (err) { console.warn(LOG_PREFIX, 'recall picks skipped', err); }
+    }
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
@@ -482,7 +488,8 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
-        const { results, dense, queries, reminisce = '', named = [] } = outcome;
+        const { dense, queries, reminisce = '', named = [] } = outcome;
+        const results = withoutPicked(outcome.results, picks);
         noteRecallTurn(results);
         lastRecallResults = results;
         lastRecallInfo = { reminisce, named };
@@ -492,6 +499,11 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
         logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
             : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+    }
+    if (picks.length) {
+        text = [picksText(picks), text].filter(Boolean).join('\n\n');
+        lastRecallResults = [...picks.map(item => ({ item, score: 0, why: '', picked: true })), ...lastRecallResults];
+        logActivity('recall', `직접 고른 기억 ${picks.length}개를 먼저 넣음`);
     }
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
@@ -520,7 +532,7 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         // A swipe rewrites the last reply, so its old status bar must not count as "latest".
         statusCutoff = type === 'swipe' ? ctx().chat.length - 1 : null;
         try { refreshInjection(); } finally { statusCutoff = null; }
-        const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type) });
+        const recalled = await refreshRecall(chat, { noInput: isNoInputTurn(chat, type), type });
         maskBannedInPrompt(chat, type);
         recordInjection(type, recalled);
         if (lastInjection) {

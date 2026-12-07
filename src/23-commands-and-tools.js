@@ -6,10 +6,17 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-compress',
         callback: async (args) => {
-            await runCompress({ all: String(args.all) === 'true' });
+            const to = String(args.to ?? '').trim();
+            if (to) await runCompressUpTo(/^\d+$/.test(to) ? Number(to) : NaN);
+            else await runCompress({ all: String(args.all) === 'true' });
             return '';
         },
         namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({
+                name: 'to',
+                description: 'summarize up to this message number as one episode (ignores the keep-recent and batch-size settings)',
+                typeList: [ARGUMENT_TYPE.NUMBER],
+            }),
             SlashCommandNamedArgument.fromProps({
                 name: 'all',
                 description: 'summarize every remaining message in several passes',
@@ -18,7 +25,7 @@ function registerCommands() {
                 enumList: ['true', 'false'],
             }),
         ],
-        helpString: '<div>코끼리를 생각하지마: 미요약 메시지를 요약해 기억에 저장합니다. <code>/lm-compress all=true</code> 로 남은 전부를 처리합니다.</div>',
+        helpString: '<div>코끼리를 생각하지마: 미요약 메시지를 요약해 기억에 저장합니다. <code>/lm-compress all=true</code> 로 남은 전부를 처리합니다. <code>/lm-compress to=120</code> 은 #120까지를 에피소드 하나로 요약해요(최근 메시지 남기기·구간 크기 설정은 이번만 건너뜀).</div>',
     }));
     const simple = (name, help, fn) => SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name,
@@ -30,6 +37,12 @@ function registerCommands() {
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
     simple('lm-compress-bg', '지금 채팅을 백그라운드에서 압축합니다. 시작한 뒤 다른 채팅으로 가도 계속돼요.', async () => { await startBackgroundCompress(); return ''; });
     simple('lm-injected', '지난 답변에 넣은 기억(핵심 기억, 현재 상태, 관련 옛 기억과 고른 이유)과 다음 답변 미리보기를 엽니다.', async () => { await openPeek(); return ''; });
+    simple('lm-recall', '다음 답변에 넣을 기억을 직접 골라요. 예: <code>/lm-recall 반지</code>(바로 검색), <code>/lm-recall clear</code>(예약 모두 풀기). 답변을 받고 다음 메시지를 보내면 예약이 저절로 풀려요.', async (v) => {
+        if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return ''; }
+        if (/^(clear|off|풀기|해제)$/i.test(v)) { clearPicks(); return ''; }
+        await openRecallPicker(v);
+        return '';
+    });
     simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
     simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
     simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });

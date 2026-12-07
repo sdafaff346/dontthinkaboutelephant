@@ -429,13 +429,14 @@ function undoRemovedLiveTurns() {
     return restored;
 }
 
-function planBatches(start, end, { includeHidden = false } = {}) {
+function planBatches(start, end, { includeHidden = false, noMessageCap = false } = {}) {
     const s = getSettings();
     const { chat } = ctx();
     // Chat-app and call messages are short, so allow more of them per request (the token
     // limit still applies).
     const medium = storyMedium(getMemory(false)?.frame);
-    const maxMessages = ['messenger', 'phone'].includes(medium) ? Math.min(150, s.batchMessages * 3) : s.batchMessages;
+    // v2.7.0 "여기까지 요약": the user chose the scene's end, so only the token limit splits it.
+    const maxMessages = noMessageCap ? Infinity : ['messenger', 'phone'].includes(medium) ? Math.min(150, s.batchMessages * 3) : s.batchMessages;
     const batches = [];
     let current = null;
     for (let i = start; i <= end; i++) {
@@ -685,7 +686,27 @@ function stillSameChat(chatId) {
     return ctx().getCurrentChatId() === chatId;
 }
 
-async function runCompress({ all = false, auto = false, skipGaps = false } = {}) {
+// v2.7.0: the range for "여기까지 요약" (#cursor+1 ~ #upTo), whatever the keep-recent setting says.
+function rangeUpTo(upTo) {
+    const { chat } = ctx();
+    const memory = getMemory(false);
+    const start = (memory ? memory.cursor : -1) + 1;
+    const last = chat.length - 1;
+    const end = Number.isInteger(upTo) ? upTo : NaN;
+    if (!(end >= 0) || end > last) return { start, end, count: 0, error: 'range' };
+    if (end < start) return { start, end, count: 0, error: 'done' };
+    return { start, end, count: end - start + 1, error: '' };
+}
+
+async function runCompressUpTo(upTo) {
+    if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const n = Number(upTo);
+    const last = ctx().chat.length - 1;
+    if (!Number.isInteger(n) || n < 0 || n > last) return toastr.warning(`메시지 번호를 다시 확인해 주세요. 지금 채팅은 #0~#${last}까지 있어요.`, APP_NAME);
+    return runCompress({ upTo: n });
+}
+
+async function runCompress({ all = false, auto = false, skipGaps = false, upTo = null } = {}) {
     if (busy) return auto ? undefined : toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return auto ? undefined : toastr.warning('채팅을 먼저 열어주세요.');
     if (bgRunningFor()) return auto ? undefined : toastr.info('이 채팅은 지금 백그라운드에서 압축하고 있어요. 끝나면 기억에 넣어요.', APP_NAME);
@@ -701,10 +722,14 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
                 await runFillGaps({ asked: true });
                 if (summaryGaps(getMemory(false)).length) return;
             }
-            return runCompress({ all, auto, skipGaps: true });
+            return runCompress({ all, auto, skipGaps: true, upTo });
         }
     }
-    const { start, end, count } = unsummarizedRange();
+    const picked = upTo !== null && !auto;
+    const range = picked ? rangeUpTo(upTo) : unsummarizedRange();
+    const { start, end, count } = range;
+    if (picked && range.error === 'done') return toastr.info(`#${end}까지는 이미 요약돼 있어요. (지금 기억은 #${start - 1}까지)`, APP_NAME);
+    if (picked && range.error) return toastr.warning('메시지 번호를 다시 확인해 주세요.', APP_NAME);
     if (count <= 0) return auto ? undefined : toastr.info(`압축할 메시지가 없습니다. (최근 ${s.keepRecent}개는 원본 유지)`);
     // Without a summary profile the chat's own (often bigger, pricier) model writes the summaries
     // and the scene memos. Say so once, the first time someone presses 압축.
@@ -715,7 +740,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
     }
 
     let includeHidden = false;
-    let batches = planBatches(start, end);
+    let batches = planBatches(start, end, { noMessageCap: picked });
     if (!batches.length) {
         if (auto) return;
         const hiddenCount = ctx().chat.slice(start, end + 1).filter(m => m?.is_system && String(m.mes ?? '').trim()).length;
@@ -726,11 +751,20 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         );
         if (!ok) return;
         includeHidden = true;
-        batches = planBatches(start, end, { includeHidden: true });
+        batches = planBatches(start, end, { includeHidden: true, noMessageCap: picked });
         if (!batches.length) return toastr.info('요약할 내용이 없습니다.');
     }
-    if (!all || auto) batches = batches.slice(0, 1);
-    if (batches.length > 1) {
+    if ((!all && !picked) || auto) batches = batches.slice(0, 1);
+    if (picked) {
+        const est = estimateCompress(batches);
+        const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 고급의 '한 번에 보내는 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
+        const ok = await lmConfirm(
+            '여기까지 요약',
+            `메시지 #${start}~#${end} (${count}개)를 ${batches.length > 1 ? '요약' : '에피소드 하나로 요약'}할까요?${split}<br><br>'원문 그대로 남길 최근 메시지'와 '한 구간 최대 메시지' 설정은 이번에만 건너뛰고, 설정값은 그대로 둬요.<br><br>예상: ${estimateText(est)}`,
+            { okButton: '요약하기', cancelButton: '취소' },
+        );
+        if (!ok) return;
+    } else if (batches.length > 1) {
         const est = estimateCompress(batches);
         const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && getSettings().bgCompress && !bgQueuedFor();
         const ok = await lmConfirm(
@@ -891,6 +925,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false } = {})
         }
         if (done) await maybeAutoBackup(done);
         if (done && stillSameChat(chatId)) syncAfter();
+        if (done && stillSameChat(chatId)) { try { decorateAll(); } catch { /* buttons only */ } }
     } catch (err) {
         if (String(err?.message) === 'aborted') {
             if (auto && compressYielded) {
