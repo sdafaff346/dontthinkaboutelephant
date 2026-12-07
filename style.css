@@ -3340,4 +3340,3 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
 .lm-recap ul { margin: 0; padding-left: 1.2em; }
 .lm-recap li { margin: 4px 0; }
 .lm-diag-text { width: 100%; box-sizing: border-box; min-height: 14em; font-family: monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
-.lm-budget-cap { margin: 4px 0 0; }

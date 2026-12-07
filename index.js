@@ -3751,24 +3751,12 @@ function canonText(memory) {
     return facts.length ? `[Established facts the story rests on]\n${facts.map(f => `- ${f.text}`).join('\n')}` : '';
 }
 
-// ---------------------------------------------------------------- small context (v2.6.0)
-// The memory block is the same size whatever the model can read. With an 8k or 16k context the
-// default 8000 tokens took most of it, leaving the chat itself almost nothing. What is sent is
-// kept to a quarter of the model's context (never below 1,500); the saved memory and the limit
-// in the settings stay as they are, so a bigger model later gets everything back.
-const CONTEXT_MEMORY_SHARE = 0.25;
-const CONTEXT_MEMORY_FLOOR = 1500;
-
-function contextMemoryCap() {
-    const max = Number(ctx().maxContext);
-    if (!Number.isFinite(max) || max <= 0) return Infinity;
-    return Math.max(CONTEXT_MEMORY_FLOOR, Math.floor(max * CONTEXT_MEMORY_SHARE));
-}
-
+// ---------------------------------------------------------------- memory budget
+// How much memory goes with each reply: the limit in the settings, whatever the model's context
+// size. (v2.6.0 cut it to a quarter of a small context; users found that too little, and ST often
+// reports 8k for models that read far more, so v2.6.3 sends what the setting says.)
 function memoryBudgetNow() {
-    const set = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
-    const cap = contextMemoryCap();
-    return cap < set ? cap : set;
+    return Math.max(2000, Number(getSettings().memoryBudget) || 8000);
 }
 
 function buildStableMemoryText(memory) {
@@ -10329,7 +10317,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.6.2';
+const EXT_VERSION = '2.6.3';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -13858,7 +13846,6 @@ function updateStatus() {
     const chapters = memory?.timeline.filter(n => n.tier === 'chapter').length ?? 0;
     const recent = Math.min(total, s.keepRecent);
     const limit = memoryBudgetNow();
-    const capped = limit < Math.max(2000, Number(s.memoryBudget) || 8000);
     const over = tokens > limit;
     const pct = Math.min(100, Math.round((tokens / Math.max(1, limit)) * 100));
     const segments = spineSegments(memory, total, s.keepRecent);
@@ -13895,7 +13882,6 @@ function updateStatus() {
         <div class="lm-meter ${over ? 'over' : ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
         <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${limit.toLocaleString()} <small>토큰</small></span>
       </div>
-      ${capped ? `<p class="lm-hint lm-budget-cap">지금 모델이 한 번에 읽는 양(${Number(ctx().maxContext).toLocaleString()}토큰)이 작아서, 기억은 그 4분의 1인 ${limit.toLocaleString()}토큰까지만 보내요. 저장된 기억은 그대로예요.</p>` : ''}
       ${memory && tokens ? (() => {
         const b = memoryBreakdown(memory);
         const parts = [['지금까지의 이야기', b.saga], ['타임라인', b.timeline], ['기록부', b.ledger], ['캐릭터', b.cast], ['복선', b.hooks]].filter(([, v]) => v > 0);

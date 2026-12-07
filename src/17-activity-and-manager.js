@@ -398,7 +398,6 @@ function updateStatus() {
     const chapters = memory?.timeline.filter(n => n.tier === 'chapter').length ?? 0;
     const recent = Math.min(total, s.keepRecent);
     const limit = memoryBudgetNow();
-    const capped = limit < Math.max(2000, Number(s.memoryBudget) || 8000);
     const over = tokens > limit;
     const pct = Math.min(100, Math.round((tokens / Math.max(1, limit)) * 100));
     const segments = spineSegments(memory, total, s.keepRecent);
@@ -435,7 +434,6 @@ function updateStatus() {
         <div class="lm-meter ${over ? 'over' : ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
         <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${limit.toLocaleString()} <small>토큰</small></span>
       </div>
-      ${capped ? `<p class="lm-hint lm-budget-cap">지금 모델이 한 번에 읽는 양(${Number(ctx().maxContext).toLocaleString()}토큰)이 작아서, 기억은 그 4분의 1인 ${limit.toLocaleString()}토큰까지만 보내요. 저장된 기억은 그대로예요.</p>` : ''}
       ${memory && tokens ? (() => {
         const b = memoryBreakdown(memory);
         const parts = [['지금까지의 이야기', b.saga], ['타임라인', b.timeline], ['기록부', b.ledger], ['캐릭터', b.cast], ['복선', b.hooks]].filter(([, v]) => v > 0);

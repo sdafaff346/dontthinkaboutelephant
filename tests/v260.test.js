@@ -84,42 +84,29 @@ const say = (h, T, text) => {
         assert.ok(/earlier|event/.test(T.recallText(r.results) || 'event'));
     }
 
-    // ---------------------------------------------------------------- small context
+    // ---------------------------------------------------------------- memory budget (v2.6.3)
+    // v2.6.0 cut the memory to a quarter of a small context; v2.6.3 always sends what the
+    // setting says, whatever the model's context size.
     {
         const h = load();
-        const T = h.get('({ getSettings, memoryBudgetNow, contextMemoryCap })');
+        const T = h.get('({ getSettings, getMemory, memoryBudgetNow, buildMemoryText, estTokens })');
         const s = T.getSettings();
         s.memoryBudget = 8000;
-        assert.strictEqual(T.memoryBudgetNow(), 8000, 'unknown context: the setting');
-        h.context.maxContext = 128000;
-        assert.strictEqual(T.memoryBudgetNow(), 8000, 'big model: the setting');
-        h.context.maxContext = 32768;
-        assert.strictEqual(T.memoryBudgetNow(), 8000, '32k: a quarter is 8192, the setting is smaller');
-        h.context.maxContext = 16384;
-        assert.strictEqual(T.memoryBudgetNow(), 4096);
-        h.context.maxContext = 4096;
-        assert.strictEqual(T.memoryBudgetNow(), 1500, 'never below 1,500');
-        h.context.maxContext = 'abc';
-        assert.strictEqual(T.contextMemoryCap(), Infinity, 'bad value: no cap');
-        assert.strictEqual(s.memoryBudget, 8000, 'the setting itself is untouched');
-    }
-    {
-        // the block sent to the model is fitted to the smaller limit
-        const h = load();
-        const T = h.get('({ getSettings, getMemory, buildMemoryText, estTokens })');
-        T.getSettings().memoryBudget = 8000;
+        for (const max of [undefined, 128000, 16384, 8192, 4096, 'abc']) {
+            h.context.maxContext = max;
+            assert.strictEqual(T.memoryBudgetNow(), 8000, `context ${max}: the setting`);
+        }
+        assert.strictEqual(h.get('typeof contextMemoryCap'), 'undefined', 'no automatic cap any more');
         const m = T.getMemory(true);
         m.cursor = 100;
         m.timeline = [];
         for (let i = 0; i < 12; i++) m.timeline.push({ id: `n${i}`, tier: 'episode', from: i * 8, to: i * 8 + 7, title: `T${i}`, text: `Episode ${i}. `.repeat(220), importance: 3, keywords: [] });
-        const big = T.estTokens(T.buildMemoryText(m));
-        h.context.maxContext = 8192;
-        const small = T.estTokens(T.buildMemoryText(m));
         delete h.context.maxContext;
-        T.getSettings().memoryBudget = 2048;
-        const same = T.estTokens(T.buildMemoryText(m));
-        assert.ok(big > small, `cut down (${big} -> ${small})`);
-        assert.strictEqual(small, same, 'same as a 2,048 limit in the settings');
+        const free = T.estTokens(T.buildMemoryText(m));
+        h.context.maxContext = 8192;
+        assert.strictEqual(T.estTokens(T.buildMemoryText(m)), free, 'an 8k model gets the same memory');
+        s.memoryBudget = 2048;
+        assert.ok(T.estTokens(T.buildMemoryText(m)) < free, 'a lower setting still sends less');
     }
 
     // ---------------------------------------------------------------- away recap
