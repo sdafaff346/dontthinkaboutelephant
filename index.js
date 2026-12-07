@@ -4656,24 +4656,141 @@ function relayCredential() {
 
 const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+// ---- RS256 without crypto.subtle (plain http). SHA-256 (FIPS 180-4), a PKCS#8 reader and
+// RSASSA-PKCS1-v1_5 with BigInt and the CRT. Signing is deterministic, so the result is the
+// same signature crypto.subtle would make (checked in tests/relay.test.js).
+const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+
+function sha256Plain(bytes) {
+    const len = bytes.length;
+    const total = Math.ceil((len + 9) / 64) * 64;
+    const m = new Uint8Array(total);
+    m.set(bytes);
+    m[len] = 0x80;
+    const view = new DataView(m.buffer);
+    view.setUint32(total - 8, Math.floor(len / 0x20000000));
+    view.setUint32(total - 4, (len << 3) >>> 0);
+    const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    const w = new Uint32Array(64);
+    const rot = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let off = 0; off < total; off += 64) {
+        for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4);
+        for (let i = 16; i < 64; i++) {
+            const s0 = rot(w[i - 15], 7) ^ rot(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+            const s1 = rot(w[i - 2], 17) ^ rot(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+        let [a, b, c, d, e, f, g, hh] = h;
+        for (let i = 0; i < 64; i++) {
+            const t1 = (hh + (rot(e, 6) ^ rot(e, 11) ^ rot(e, 25)) + ((e & f) ^ (~e & g)) + SHA256_K[i] + w[i]) >>> 0;
+            const t2 = ((rot(a, 2) ^ rot(a, 13) ^ rot(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+            hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    const out = new Uint8Array(32);
+    const ov = new DataView(out.buffer);
+    h.forEach((x, i) => ov.setUint32(i * 4, x));
+    return out;
+}
+
+// Reads one DER element at pos: { tag, start, end } (start..end is the content).
+function derAt(buf, pos) {
+    const tag = buf[pos];
+    let len = buf[pos + 1];
+    let start = pos + 2;
+    if (len & 0x80) {
+        const n = len & 0x7f;
+        len = 0;
+        for (let i = 0; i < n; i++) len = len * 256 + buf[start + i];
+        start += n;
+    }
+    if (start + len > buf.length) throw new Error('bad DER');
+    return { tag, start, end: start + len };
+}
+
+const bytesToBig = (b) => b.reduce((n, x) => (n << 8n) | BigInt(x), 0n);
+
+function modPow(base, exp, mod) {
+    let result = 1n;
+    base %= mod;
+    while (exp > 0n) {
+        if (exp & 1n) result = (result * base) % mod;
+        base = (base * base) % mod;
+        exp >>= 1n;
+    }
+    return result;
+}
+
+function rs256SignPlain(pkcs8, data) {
+    // PrivateKeyInfo ::= SEQUENCE { version, algorithm, OCTET STRING { RSAPrivateKey } }
+    const outer = derAt(pkcs8, 0);
+    let pos = outer.start;
+    for (let i = 0; i < 2; i++) pos = derAt(pkcs8, pos).end;
+    const oct = derAt(pkcs8, pos);
+    if (outer.tag !== 0x30 || oct.tag !== 0x04) throw new Error('not PKCS#8');
+    const rsa = pkcs8.subarray(oct.start, oct.end);
+    const seq = derAt(rsa, 0);
+    const ints = [];
+    for (let p = seq.start; p < seq.end && ints.length < 9;) {
+        const el = derAt(rsa, p);
+        if (el.tag !== 0x02) throw new Error('bad RSA key');
+        ints.push(rsa.subarray(el.start, el.end));
+        p = el.end;
+    }
+    const [, nB, , , pB, qB, dpB, dqB, qiB] = ints;
+    const n = bytesToBig(nB), p = bytesToBig(pB), q = bytesToBig(qB);
+    const k = Math.ceil(n.toString(16).length / 2);
+    // EMSA-PKCS1-v1_5 with the SHA-256 DigestInfo prefix
+    const prefix = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+    const t = [...prefix, ...sha256Plain(data)];
+    const em = new Uint8Array(k).fill(0xff);
+    em[0] = 0; em[1] = 1; em[k - t.length - 1] = 0;
+    em.set(t, k - t.length);
+    const m = bytesToBig(em);
+    const m1 = modPow(m, bytesToBig(dpB), p);
+    const m2 = modPow(m, bytesToBig(dqB), q);
+    const h = (bytesToBig(qiB) * (((m1 - m2) % p + p) % p)) % p;
+    const s = m2 + h * q;
+    const hex = s.toString(16).padStart(k * 2, '0');
+    return Uint8Array.from(hex.match(/../g), x => parseInt(x, 16));
+}
+
 // Service account -> access token, signed in the browser and kept until a minute before it expires.
 async function relayAccessToken(sa, signal) {
     const hit = relayState.token;
     if (hit && hit.email === sa.client_email && hit.exp - Date.now() > 60000) return hit.token;
-    if (!globalThis.crypto?.subtle) throw new RelayError('이 주소(http)에서는 브라우저가 서비스 계정 서명을 막아요. localhost나 https로 실리태번에 들어오거나, 구글 키 칸에 Vertex Express 키를 넣어 주세요.', 400, 'insecure');
     const enc = new TextEncoder();
     const now = Math.floor(Date.now() / 1000);
     const aud = sa.token_uri || 'https://oauth2.googleapis.com/token';
     const head = b64url(enc.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
     const claim = b64url(enc.encode(JSON.stringify({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform', aud, iat: now, exp: now + 3600 })));
-    let key;
+    let der;
     try {
         const pem = String(sa.private_key).replace(/\\n/g, '\n').replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
-        key = await crypto.subtle.importKey('pkcs8', Uint8Array.from(atob(pem), c => c.charCodeAt(0)), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+        der = Uint8Array.from(atob(pem), c => c.charCodeAt(0));
     } catch {
         throw new RelayError('서비스 계정 JSON의 private_key를 읽지 못했어요. 파일을 다시 통째로 붙여 넣어 주세요.', 400, 'badjson');
     }
-    const sig = b64url(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(`${head}.${claim}`)));
+    const data = enc.encode(`${head}.${claim}`);
+    let sigBytes;
+    try {
+        // Browsers turn crypto.subtle off on plain http (e.g. ST opened as http://192.168…),
+        // so there the same RS256 signature is made in plain JS.
+        if (globalThis.crypto?.subtle) {
+            const key = await crypto.subtle.importKey('pkcs8', der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+            sigBytes = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, data);
+        } else {
+            sigBytes = rs256SignPlain(der, data);
+        }
+    } catch {
+        throw new RelayError('서비스 계정 JSON의 private_key를 읽지 못했어요. 파일을 다시 통째로 붙여 넣어 주세요.', 400, 'badjson');
+    }
+    const sig = b64url(sigBytes);
     let response;
     try {
         response = await fetch(aud, {
@@ -10212,7 +10329,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.6.1';
+const EXT_VERSION = '2.6.2';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };

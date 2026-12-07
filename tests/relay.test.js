@@ -122,6 +122,28 @@ const { load } = require('./harness');
     assert.strictEqual(sa.headers.Authorization, 'Bearer ya29.tok');
     assert.strictEqual(tokenCalls, 1, 'token reused');
 
+    // plain http: no crypto.subtle -> plain-JS RS256 gives the same, valid signature
+    const P = h.get('({ sha256Plain, rs256SignPlain })');
+    for (const len of [0, 1, 55, 56, 63, 64, 65, 1000]) {
+        const msg = nodeCrypto.randomBytes(len);
+        assert.strictEqual(Buffer.from(P.sha256Plain(new Uint8Array(msg))).toString('hex'), nodeCrypto.createHash('sha256').update(msg).digest('hex'), `sha256 len ${len}`);
+    }
+    const der = new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }));
+    for (const text of ['', 'a.b', 'eyJhbGciOiJSUzI1NiJ9.' + 'x'.repeat(300)]) {
+        const plain = Buffer.from(P.rs256SignPlain(der, new TextEncoder().encode(text)));
+        assert.ok(plain.equals(nodeCrypto.sign('RSA-SHA256', Buffer.from(text), privateKey)), `same signature as WebCrypto/OpenSSL for ${text.length} chars`);
+    }
+    const key3072 = nodeCrypto.generateKeyPairSync('rsa', { modulusLength: 3072 }).privateKey;
+    assert.ok(Buffer.from(P.rs256SignPlain(new Uint8Array(key3072.export({ type: 'pkcs8', format: 'der' })), new TextEncoder().encode('k'))).equals(nodeCrypto.sign('RSA-SHA256', Buffer.from('k'), key3072)), '3072-bit key');
+    h.sandbox.crypto = {};
+    T.relayState.token = null;
+    const before = tokenCalls;
+    calls.length = 0;
+    await T.vectorRequest('query', { ...body, searchText: 'http' });
+    assert.strictEqual(tokenCalls, before + 1, 'token fetched without crypto.subtle');
+    assert.strictEqual(calls.find(c => c.url.includes(':predict')).headers.Authorization, 'Bearer ya29.tok');
+    h.sandbox.crypto = globalThis.crypto;
+
     // missing / broken inputs: clear messages, no network call
     for (const [patch, re] of [
         [{ relayGoogleKey: '{ "type": "service_account", ' }, /JSON이 깨졌어요/],
