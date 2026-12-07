@@ -88,6 +88,78 @@ function stripMessage(text) {
     return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// v2.7.1 "추론 태그 안 내용도 요약에 넣기" (off by default). Some presets plan each reply inside a
+// reasoning block (<thinking>…</thinking>) with the date, outfit, place and what a character feels
+// or wants. With the option on, summaries (and only summaries) get the text between the user's
+// own start and end tags as a separate note instead of losing it. The tags are matched as plain
+// text, case ignored, never as a regex. Recall, injection and status bars still drop reasoning.
+const THOUGHT_MARK = '(reasoning note, not shown in the story:';
+const THOUGHT_MAX_CHARS = 1500;
+const THOUGHT_LINE_CACHE = new WeakMap();
+
+function thoughtTags() {
+    const s = getSettings();
+    if (!s.summaryThoughts) return null;
+    const open = String(s.thoughtOpen ?? '').trim();
+    const close = String(s.thoughtClose ?? '').trim();
+    if (!open || !close || open.length > 40 || close.length > 40) return null;
+    return { open, close };
+}
+
+// Splits text into the part outside the tags and the parts inside. A closing tag with no opening
+// tag before it ends a block whose opening tag was in a prefill. A block that is never closed is
+// left as it is, so it is handled exactly as with the option off.
+function splitThoughts(text, open, close) {
+    const low = text.toLowerCase();
+    const o = open.toLowerCase();
+    const c = close.toLowerCase();
+    const inner = [];
+    let out = '';
+    let pos = 0;
+    const firstOpen = low.indexOf(o);
+    const firstClose = low.indexOf(c);
+    if (firstClose !== -1 && (firstOpen === -1 || firstClose < firstOpen)) {
+        inner.push(text.slice(0, firstClose));
+        pos = firstClose + c.length;
+    }
+    for (;;) {
+        const a = low.indexOf(o, pos);
+        if (a === -1) break;
+        const b = low.indexOf(c, a + o.length);
+        if (b === -1) break;
+        out += text.slice(pos, a);
+        inner.push(text.slice(a + o.length, b));
+        pos = b + c.length;
+    }
+    return { rest: out + text.slice(pos), inner };
+}
+
+// Reasoning SillyTavern's auto-parse moved out of the message, if its tags are the user's tags.
+// The model's own reasoning (Gemini, Claude thinking) is never used.
+function parsedReasoning(msg, tags) {
+    const r = msg?.extra?.reasoning;
+    if (typeof r !== 'string' || !r.trim() || msg.extra.reasoning_type !== 'parsed') return '';
+    const pr = ctx().powerUserSettings?.reasoning;
+    const same = (a, b) => String(a ?? '').trim().toLowerCase() === b.toLowerCase();
+    return pr && same(pr.prefix, tags.open) && same(pr.suffix, tags.close) ? r : '';
+}
+
+function thoughtLineText(msg, tags) {
+    const strip = getSettings().stripHtml;
+    const parsed = parsedReasoning(msg, tags);
+    const key = `${strip}\u0000${tags.open}\u0000${tags.close}\u0000${parsed}`;
+    const hit = THOUGHT_LINE_CACHE.get(msg);
+    if (hit && hit.mes === msg.mes && hit.key === key) return hit.text;
+    const { rest, inner } = splitThoughts(String(msg.mes ?? ''), tags.open, tags.close);
+    if (parsed) inner.unshift(parsed);
+    let note = inner.map(x => stripMessage(x).replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ');
+    if (note.length > THOUGHT_MAX_CHARS) note = `${note.slice(0, THOUGHT_MAX_CHARS)}…`;
+    let text = stripMessage(rest);
+    if (note) text = `${text}${text ? '\n' : ''}${THOUGHT_MARK} ${note})`;
+    THOUGHT_LINE_CACHE.set(msg, { mes: msg.mes, key, text });
+    return text;
+}
+
 // ---------------------------------------------------------------- status bar
 // Many presets end (or start) every reply with a status bar such as
 // "[ 🌙 오후 8:15 · 1943년 12월 9일 (목) · 호그와트 → 병동 · ❄️ 눈발, -1°C ]" or a few labelled
@@ -722,7 +794,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     try {
         for (const group of groups) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
-            const lines = group.map(i => messageLine(chat[i], i));
+            const lines = group.map(i => messageLine(chat[i], i, { thoughts: true }));
             if (estTokens(lines.join('\n')) > s.batchTokens * 1.5) {
                 toastr.warning(`#${group[0]}~#${group[group.length - 1]}은 한 번에 요약하기엔 길어서 건너뛰었어요. 설정의 "한 구간 최대 토큰"을 늘려 주세요.`, APP_NAME);
                 continue;
@@ -892,10 +964,13 @@ function messengerModeAt(index) {
     return mode;
 }
 
-function messageLine(msg, index) {
+function messageLine(msg, index, { thoughts = false } = {}) {
     const { name1, name2 } = ctx();
     const mode = messengerModeAt(index);
     const name = `${msg.name || (msg.is_user ? name1 : name2)}${mode ? (mode === 'narrative' ? ' (in-person scene)' : ' (messenger)') : ''}`;
+    // Summaries only: the reasoning-tag note, when the user turned it on.
+    const tags = thoughts ? thoughtTags() : null;
+    if (tags) return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${thoughtLineText(msg, tags)}`;
     const strip = getSettings().stripHtml;
     let hit = LINE_CACHE.get(msg);
     if (!hit || hit.mes !== msg.mes || hit.strip !== strip) {

@@ -40,7 +40,7 @@ function nodeBatch(node) {
     chat.forEach((m, i) => { if (m?.extra?.lm_owner === node.id) indices.push(i); });
     const kept = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim()));
     if (!kept.length) return null;
-    return { from: indices[0], to: indices[indices.length - 1], lines: kept.map(i => messageLine(chat[i], i)), indices, tokens: 0 };
+    return { from: indices[0], to: indices[indices.length - 1], lines: kept.map(i => messageLine(chat[i], i, { thoughts: true })), indices, tokens: 0 };
 }
 
 // A chapter is checked against the episode summaries it was made from (kept in the archive):
@@ -227,6 +227,7 @@ Reply with exactly this block and nothing else:
         `<source ${chapter ? 'kind="episode summaries"' : `messages="#${source.from}-#${source.to}"`}>\n${source.lines.join('\n\n')}\n</source>`,
         `<notes>\ntitle: ${node.title || ''}\nwhen: ${node.when || ''}\n${targetsBlock(targets)}\n</notes>`,
         sus,
+        !chapter && source.lines.some(l => l.includes(THOUGHT_MARK)) ? `Text in "${THOUGHT_MARK} ...)" is the writer's hidden planning for that message and counts as source for feelings, intentions, date, time, place and clothing. Report a note as invented only if it states, as something that happened, an event found only in such a planning note.` : '',
         'Check the notes against the source now.',
     ].filter(Boolean).join('\n\n');
     const out = await callModel(system, user, { task: 'check', usage: 'verify', expectTag: 'issues', retries: 1 });

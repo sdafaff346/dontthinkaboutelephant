@@ -107,6 +107,10 @@ const defaultSettings = Object.freeze({
     compressParallel: 2,
     callTimeoutSec: 180,
     stripHtml: true,
+    // v2.7.1: text inside these reasoning tags goes to summaries as a separate note (off by default).
+    summaryThoughts: false,
+    thoughtOpen: '<thinking>',
+    thoughtClose: '</thinking>',
     hideSummarized: true,
     memoryBudget: 8000,
     autoCompact: true,

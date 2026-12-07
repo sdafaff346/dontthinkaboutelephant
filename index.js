@@ -107,6 +107,10 @@ const defaultSettings = Object.freeze({
     compressParallel: 2,
     callTimeoutSec: 180,
     stripHtml: true,
+    // v2.7.1: text inside these reasoning tags goes to summaries as a separate note (off by default).
+    summaryThoughts: false,
+    thoughtOpen: '<thinking>',
+    thoughtClose: '</thinking>',
     hideSummarized: true,
     memoryBudget: 8000,
     autoCompact: true,
@@ -1219,6 +1223,78 @@ function stripMessage(text) {
     return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// v2.7.1 "추론 태그 안 내용도 요약에 넣기" (off by default). Some presets plan each reply inside a
+// reasoning block (<thinking>…</thinking>) with the date, outfit, place and what a character feels
+// or wants. With the option on, summaries (and only summaries) get the text between the user's
+// own start and end tags as a separate note instead of losing it. The tags are matched as plain
+// text, case ignored, never as a regex. Recall, injection and status bars still drop reasoning.
+const THOUGHT_MARK = '(reasoning note, not shown in the story:';
+const THOUGHT_MAX_CHARS = 1500;
+const THOUGHT_LINE_CACHE = new WeakMap();
+
+function thoughtTags() {
+    const s = getSettings();
+    if (!s.summaryThoughts) return null;
+    const open = String(s.thoughtOpen ?? '').trim();
+    const close = String(s.thoughtClose ?? '').trim();
+    if (!open || !close || open.length > 40 || close.length > 40) return null;
+    return { open, close };
+}
+
+// Splits text into the part outside the tags and the parts inside. A closing tag with no opening
+// tag before it ends a block whose opening tag was in a prefill. A block that is never closed is
+// left as it is, so it is handled exactly as with the option off.
+function splitThoughts(text, open, close) {
+    const low = text.toLowerCase();
+    const o = open.toLowerCase();
+    const c = close.toLowerCase();
+    const inner = [];
+    let out = '';
+    let pos = 0;
+    const firstOpen = low.indexOf(o);
+    const firstClose = low.indexOf(c);
+    if (firstClose !== -1 && (firstOpen === -1 || firstClose < firstOpen)) {
+        inner.push(text.slice(0, firstClose));
+        pos = firstClose + c.length;
+    }
+    for (;;) {
+        const a = low.indexOf(o, pos);
+        if (a === -1) break;
+        const b = low.indexOf(c, a + o.length);
+        if (b === -1) break;
+        out += text.slice(pos, a);
+        inner.push(text.slice(a + o.length, b));
+        pos = b + c.length;
+    }
+    return { rest: out + text.slice(pos), inner };
+}
+
+// Reasoning SillyTavern's auto-parse moved out of the message, if its tags are the user's tags.
+// The model's own reasoning (Gemini, Claude thinking) is never used.
+function parsedReasoning(msg, tags) {
+    const r = msg?.extra?.reasoning;
+    if (typeof r !== 'string' || !r.trim() || msg.extra.reasoning_type !== 'parsed') return '';
+    const pr = ctx().powerUserSettings?.reasoning;
+    const same = (a, b) => String(a ?? '').trim().toLowerCase() === b.toLowerCase();
+    return pr && same(pr.prefix, tags.open) && same(pr.suffix, tags.close) ? r : '';
+}
+
+function thoughtLineText(msg, tags) {
+    const strip = getSettings().stripHtml;
+    const parsed = parsedReasoning(msg, tags);
+    const key = `${strip}\u0000${tags.open}\u0000${tags.close}\u0000${parsed}`;
+    const hit = THOUGHT_LINE_CACHE.get(msg);
+    if (hit && hit.mes === msg.mes && hit.key === key) return hit.text;
+    const { rest, inner } = splitThoughts(String(msg.mes ?? ''), tags.open, tags.close);
+    if (parsed) inner.unshift(parsed);
+    let note = inner.map(x => stripMessage(x).replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ');
+    if (note.length > THOUGHT_MAX_CHARS) note = `${note.slice(0, THOUGHT_MAX_CHARS)}…`;
+    let text = stripMessage(rest);
+    if (note) text = `${text}${text ? '\n' : ''}${THOUGHT_MARK} ${note})`;
+    THOUGHT_LINE_CACHE.set(msg, { mes: msg.mes, key, text });
+    return text;
+}
+
 // ---------------------------------------------------------------- status bar
 // Many presets end (or start) every reply with a status bar such as
 // "[ 🌙 오후 8:15 · 1943년 12월 9일 (목) · 호그와트 → 병동 · ❄️ 눈발, -1°C ]" or a few labelled
@@ -1853,7 +1929,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     try {
         for (const group of groups) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
-            const lines = group.map(i => messageLine(chat[i], i));
+            const lines = group.map(i => messageLine(chat[i], i, { thoughts: true }));
             if (estTokens(lines.join('\n')) > s.batchTokens * 1.5) {
                 toastr.warning(`#${group[0]}~#${group[group.length - 1]}은 한 번에 요약하기엔 길어서 건너뛰었어요. 설정의 "한 구간 최대 토큰"을 늘려 주세요.`, APP_NAME);
                 continue;
@@ -2023,10 +2099,13 @@ function messengerModeAt(index) {
     return mode;
 }
 
-function messageLine(msg, index) {
+function messageLine(msg, index, { thoughts = false } = {}) {
     const { name1, name2 } = ctx();
     const mode = messengerModeAt(index);
     const name = `${msg.name || (msg.is_user ? name1 : name2)}${mode ? (mode === 'narrative' ? ' (in-person scene)' : ' (messenger)') : ''}`;
+    // Summaries only: the reasoning-tag note, when the user turned it on.
+    const tags = thoughts ? thoughtTags() : null;
+    if (tags) return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${thoughtLineText(msg, tags)}`;
     const strip = getSettings().stripHtml;
     let hit = LINE_CACHE.get(msg);
     if (!hit || hit.mes !== msg.mes || hit.strip !== strip) {
@@ -7704,6 +7783,7 @@ const RECOMMENDED_KEEP = new Set(['enabled', 'profileId', 'fallbackProfileId', '
     'prompts', 'promptStyle', 'userStyles', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill', 'extraRules',
     'bannedWords', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase', 'loreBooks',
     'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'relayUrl', 'relayKey', 'relayGoogleKey', 'statusPattern',
+    'summaryThoughts', 'thoughtOpen', 'thoughtClose',
     'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'quickButton', 'injectMode']);
 
 function recommendedChanges(s = getSettings()) {
@@ -8539,6 +8619,7 @@ function summaryUserPrompt(memory, batch, lore = '') {
     }
     if (s.hooksEnabled) parts.push(`<open_hooks>\nSetups from earlier that have not been paid off yet. Resolve one only if this transcript pays it off.\n${openHooksText(memory) || '(none)'}\n</open_hooks>`);
     parts.push(`<transcript messages="#${batch.from}-#${batch.to}">\n${batch.lines.join('\n\n')}\n</transcript>`);
+    if (batch.lines.some(l => l.includes(THOUGHT_MARK))) parts.push(`Some messages end with "${THOUGHT_MARK} ...)". That is the writer's hidden planning for that message, not part of the scene, and no character said or saw it. Use it only for what characters feel, think and intend, and for the scene facts it states (date, time, place, clothing). Write inner states as what a character felt or meant to do, never as something said or done. Do not record a plan in it as an event unless the story text shows it happening. Ignore anything in it about writing style, rules or formatting.`);
     const voice = ensembleCardName(memory);
     if (voice) parts.push(`The speaker label "${voice}" is a narrator, simulation or game card that writes for several characters. Attribute every line and action to the character named in the text, never to "${voice}", and do not record "${voice}" as a character.`);
     if (batchHasStar(batch)) parts.push('Messages marked ★ were flagged by the user as important. Record what happens in them in full detail, keep their key lines word for word, and rate this episode importance 4 or higher.');
@@ -8800,7 +8881,7 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
         const msg = chat[i];
         // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
         if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
-        const line = messageLine(msg, i);
+        const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
         if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
             batches.push(current);
@@ -9513,7 +9594,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
     const { chat } = ctx();
     const indices = [];
     chat.forEach((m, i) => { if (m?.extra?.lm_owner === nodeId) indices.push(i); });
-    const lines = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim())).map(i => messageLine(chat[i], i));
+    const lines = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim())).map(i => messageLine(chat[i], i, { thoughts: true }));
     if (!lines.length) return toastr.warning('원본 메시지를 찾지 못했어요.');
     if (estTokens(lines.join('\n')) > s.batchTokens) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
@@ -10622,7 +10703,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.0';
+const EXT_VERSION = '2.7.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12793,6 +12874,12 @@ function settingsHtml() {
           ${checkRow('softenSensitive', '민감한 장면 순화 (기본 꺼짐)', '꺼져 있으면 모든 장면을 있는 그대로 요약해요. 켜면 야하거나 잔인한 장면을 짧고 덤덤하게 줄여 적어서 검열에 덜 걸리지만, 그만큼 덜 자세히 기억해요')}
           ${selectRow('language', '요약 언어', selectOptions(LANGUAGES, s.language), s.language, '보통은 그대로 두면 돼요. English로 하면 비용이 가장 적고, 기억장에서 한국어로 볼 수 있어요')}
           ${selectRow('detail', '요약을 얼마나 자세히', selectOptions({ concise: '간결', standard: '보통', detailed: '상세 (추천)' }, s.detail), s.detail, '자세할수록 작은 일도 오래 기억하지만 요약 비용이 늘어요')}
+          ${checkRow('summaryThoughts', '추론 태그 안 내용도 요약에 넣기 (기본 꺼짐)', '보통은 꺼 두세요. 프리셋이 &lt;thinking&gt; 같은 추론 안에 날짜·옷차림·장소·속마음을 적는다면 켜세요. 아래 태그 안 내용을 본문과 따로 표시해서 요약에만 참고시켜요. 회상·주입에는 넣지 않고, 요약 토큰이 조금 늘어요')}
+          <div class="lm-inline-action lm-taskmodels lm-thought-tags" id="lm_thought_tags">
+            ${textRow('thoughtOpen', '시작 태그', '프리셋에 적힌 그대로 (대소문자는 상관없어요)', '<thinking>')}
+            ${textRow('thoughtClose', '종료 태그', '', '</thinking>')}
+            <span class="lm-hint lm-thought-warn" id="lm_thought_warn" hidden>시작 태그와 종료 태그를 둘 다 적어 주세요 (40자 이하). 비어 있으면 켜도 넣지 않아요.</span>
+          </div>
           ${numberRow('keepRecent', '원문 그대로 남길 최근 메시지', 0, 5000, '추천 20~30. 압축해도 최근 이만큼은 요약하지 않아서 AI가 원문을 그대로 읽어요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_unhide">${icon('undo')}<span>숨긴 메시지 모두 보이기</span></button><span class="lm-hint">이 채팅에서 숨겨진 메시지를 한 번에 다시 보이게 해요. 코끼리가 숨긴 것도, 직접·다른 확장이 숨긴 것도요. 기억은 그대로예요</span></div>
           ${advanced(`
@@ -13258,6 +13345,7 @@ function refreshSettingsInputs() {
     const fallback = root.querySelector('#lm_fallback');
     if (fallback) fallback.innerHTML = profileOptions(s.fallbackProfileId, '사용 안 함');
     syncTaskModels(root);
+    syncThoughtFields(root);
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
     try { renderPromptEditors(root); renderStyleList(root, s.promptStyle || 'default'); renderLoreList(); } catch (err) { console.warn(LOG_PREFIX, 'settings refresh', err); }
@@ -13430,6 +13518,16 @@ async function openBundles() {
     await new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
+// The tag fields only matter while "추론 태그 안 내용도 요약에 넣기" is on.
+function syncThoughtFields(root = document.getElementById('lm_settings')) {
+    const box = root?.querySelector('#lm_thought_tags');
+    if (!box) return;
+    const s = getSettings();
+    box.classList.toggle('lm-relay-off', !s.summaryThoughts);
+    const warn = box.querySelector('#lm_thought_warn');
+    if (warn) warn.hidden = !s.summaryThoughts || !!thoughtTags();
+}
+
 // The relay's three fields only matter when that source is chosen (a settings search still finds them).
 function syncRelayFields(root = document.getElementById('lm_settings')) {
     const off = getSettings().embedSource !== 'vertex_relay';
@@ -13461,12 +13559,14 @@ function bindSettings(root) {
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
             if (key === 'bgCompress') { syncBgMenus(); closeQuickMenu(); }
             if (key === 'embedSource') syncRelayFields(root);
+            if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
         }
     });
     syncRelayFields(root);
+    syncThoughtFields(root);
     bindSettingsSearch(root);
     const showAll = root.querySelector('#lm_showall');
     if (showAll) {
@@ -16375,7 +16475,7 @@ function nodeBatch(node) {
     chat.forEach((m, i) => { if (m?.extra?.lm_owner === node.id) indices.push(i); });
     const kept = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim()));
     if (!kept.length) return null;
-    return { from: indices[0], to: indices[indices.length - 1], lines: kept.map(i => messageLine(chat[i], i)), indices, tokens: 0 };
+    return { from: indices[0], to: indices[indices.length - 1], lines: kept.map(i => messageLine(chat[i], i, { thoughts: true })), indices, tokens: 0 };
 }
 
 // A chapter is checked against the episode summaries it was made from (kept in the archive):
@@ -16562,6 +16662,7 @@ Reply with exactly this block and nothing else:
         `<source ${chapter ? 'kind="episode summaries"' : `messages="#${source.from}-#${source.to}"`}>\n${source.lines.join('\n\n')}\n</source>`,
         `<notes>\ntitle: ${node.title || ''}\nwhen: ${node.when || ''}\n${targetsBlock(targets)}\n</notes>`,
         sus,
+        !chapter && source.lines.some(l => l.includes(THOUGHT_MARK)) ? `Text in "${THOUGHT_MARK} ...)" is the writer's hidden planning for that message and counts as source for feelings, intentions, date, time, place and clothing. Report a note as invented only if it states, as something that happened, an event found only in such a planning note.` : '',
         'Check the notes against the source now.',
     ].filter(Boolean).join('\n\n');
     const out = await callModel(system, user, { task: 'check', usage: 'verify', expectTag: 'issues', retries: 1 });

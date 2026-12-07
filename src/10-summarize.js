@@ -182,6 +182,7 @@ function summaryUserPrompt(memory, batch, lore = '') {
     }
     if (s.hooksEnabled) parts.push(`<open_hooks>\nSetups from earlier that have not been paid off yet. Resolve one only if this transcript pays it off.\n${openHooksText(memory) || '(none)'}\n</open_hooks>`);
     parts.push(`<transcript messages="#${batch.from}-#${batch.to}">\n${batch.lines.join('\n\n')}\n</transcript>`);
+    if (batch.lines.some(l => l.includes(THOUGHT_MARK))) parts.push(`Some messages end with "${THOUGHT_MARK} ...)". That is the writer's hidden planning for that message, not part of the scene, and no character said or saw it. Use it only for what characters feel, think and intend, and for the scene facts it states (date, time, place, clothing). Write inner states as what a character felt or meant to do, never as something said or done. Do not record a plan in it as an event unless the story text shows it happening. Ignore anything in it about writing style, rules or formatting.`);
     const voice = ensembleCardName(memory);
     if (voice) parts.push(`The speaker label "${voice}" is a narrator, simulation or game card that writes for several characters. Attribute every line and action to the character named in the text, never to "${voice}", and do not record "${voice}" as a character.`);
     if (batchHasStar(batch)) parts.push('Messages marked ★ were flagged by the user as important. Record what happens in them in full detail, keep their key lines word for word, and rate this episode importance 4 or higher.');
@@ -443,7 +444,7 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
         const msg = chat[i];
         // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
         if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
-        const line = messageLine(msg, i);
+        const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
         if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
             batches.push(current);
