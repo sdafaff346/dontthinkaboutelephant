@@ -417,6 +417,7 @@ function settingsHtml() {
           ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요. Vertex 중계는 비우면 text-multilingual-embedding-002 (한국어 포함 다국어)예요', '예: gemini-embedding-001')}
           ${passwordRow('voyageApiKey', 'Voyage API 키', 'Voyage AI를 고를 때만 써요. ST에는 Voyage 키 칸이 없어서 이 확장 설정에 저장돼요 (설정 내보내기에는 빠져요)', 'pa-...')}
           ${textRow('relayUrl', '중계 주소', '드림랜드 클라우드플레어 중계 워커 주소예요. 채팅에 쓰는 …workers.dev/v1 을 그대로 붙여도 돼요. 429가 나면 미국 동부 → 미국 서부 → 서유럽 → … → 아시아 순으로 다음 지역에서 다시 보내요', 'https://dreamland-relay.내계정.workers.dev/v1')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_relay_profile">${icon('plug')}<span>연결 프로필에서 가져오기</span></button><span class="lm-hint">이미 만든 중계 연결 프로필(…workers.dev/v1)의 주소를 채워요. RELAY_KEY는 실리태번이 허락할 때만 같이 가져와요</span></div>
           ${passwordRow('relayKey', 'RELAY_KEY', '워커 → 설정 → 변수 및 비밀에 넣은 RELAY_KEY예요 (설정 내보내기에는 빠져요)', 'RELAY_KEY')}
           ${passwordRow('relayGoogleKey', '중계용 구글 키', '서비스 계정 JSON 통째로, 또는 Vertex Express API 키. 이 길에서는 워커에 넣은 API_1을 쓰지 못해서 여기에도 넣어야 해요. 확장 설정에만 저장되고 내보내기에는 빠져요', '{ "type": "service_account", … } 또는 AQ.…')}
           <div class="lm-actions lm-actions-inline">
@@ -960,6 +961,7 @@ function syncRelayFields(root = document.getElementById('lm_settings')) {
     const off = getSettings().embedSource !== 'vertex_relay';
     root?.querySelectorAll('[data-lm-setting="relayUrl"], [data-lm-setting="relayKey"], [data-lm-setting="relayGoogleKey"]')
         .forEach(el => el.closest('.lm-field')?.classList.toggle('lm-relay-off', off));
+    root?.querySelector('#lm_btn_relay_profile')?.closest('.lm-inline-action')?.classList.toggle('lm-relay-off', off);
 }
 
 function bindSettings(root) {
@@ -1106,6 +1108,7 @@ function bindSettings(root) {
     });
     root.querySelector('#lm_btn_embed_test').addEventListener('click', () => testEmbedding());
     root.querySelector('#lm_btn_google_recall')?.addEventListener('click', () => enableGoogleRecall());
+    root.querySelector('#lm_btn_relay_profile')?.addEventListener('click', () => importRelayFromProfile());
     renderLoreList();
     root.querySelector('#lm_fold').addEventListener('toggle', renderLoreList);
     root.querySelector('#lm_lore_list').addEventListener('change', (event) => {

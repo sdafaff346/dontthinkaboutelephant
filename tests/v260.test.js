@@ -172,7 +172,7 @@ const say = (h, T, text) => {
         m.cast = [blank({ name: '하나' })];
         T.logActivity('compress', '하나의 장면을 요약하다 실패했어요 https://example.com/v1?key=abc', 'warn');
         const text = T.diagnosticText();
-        assert.ok(text.includes('코끼리 2.6.0'), 'version');
+        assert.ok(/코끼리 \d+\.\d+\.\d+/.test(text), 'version');
         assert.ok(!text.includes('SECRET'), 'no key');
         assert.ok(!text.includes('비밀단어'), 'no user words');
         assert.ok(!text.includes('하나'), 'no names');

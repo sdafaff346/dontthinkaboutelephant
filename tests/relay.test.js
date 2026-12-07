@@ -139,6 +139,35 @@ const { load } = require('./harness');
         Object.assign(s, keep);
     }
 
+    // address (and key, when ST allows it) from an existing connection profile
+    h.context.extensionSettings.connectionManager = { profiles: [
+        { id: 'p1', name: 'Gemini direct', api: 'makersuite' },
+        { id: 'p2', name: 'Other custom', 'api-url': 'https://example.com/v1' },
+        { id: 'p3', name: 'DreamLand', 'api-url': 'https://dreamland-relay.me.workers.dev/v1', 'secret-id': 'sec-9' },
+    ] };
+    const R = h.get('({ relayProfiles, importRelayFromProfile, readProfileKey })');
+    assert.strictEqual(R.relayProfiles().map(p => p.id).join(','), 'p3,p2', 'workers.dev first, profiles without an address left out');
+    let exposure = false; const finds = [];
+    const prevFetch = h.sandbox.fetch;
+    h.sandbox.fetch = async (url, opts) => {
+        if (url === '/api/secrets/find') { finds.push(JSON.parse(opts.body)); return exposure ? res(200, JSON.stringify({ value: 'relay-pass' })) : res(403, 'Forbidden'); }
+        return prevFetch(url, opts);
+    };
+    h.context.extensionSettings.connectionManager.profiles = [h.context.extensionSettings.connectionManager.profiles[2]];
+    Object.assign(s, { relayUrl: '', relayKey: '' });
+    assert.strictEqual(await R.importRelayFromProfile(), true);
+    assert.strictEqual(s.relayUrl, 'https://dreamland-relay.me.workers.dev/v1');
+    assert.strictEqual(s.relayKey, '', 'key hidden by ST: left empty');
+    assert.strictEqual(JSON.stringify(finds[0]), JSON.stringify({ key: 'api_key_custom', id: 'sec-9' }));
+    assert.ok(h.toasts.some(t => /직접 넣어 주세요/.test(t)));
+    exposure = true;
+    await R.importRelayFromProfile();
+    assert.strictEqual(s.relayKey, 'relay-pass', 'key read when ST allows it');
+    h.context.extensionSettings.connectionManager.profiles = [];
+    assert.strictEqual(await R.importRelayFromProfile(), false);
+    assert.ok(h.toasts.some(t => /연결 프로필이 없어요/.test(t)));
+    h.sandbox.fetch = prevFetch;
+
     // custom model
     s.embedModel = 'models/gemini-embedding-001';
     assert.strictEqual(T.vectorBody({}).model, 'gemini-embedding-001');

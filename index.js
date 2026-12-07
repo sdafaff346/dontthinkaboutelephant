@@ -4754,6 +4754,60 @@ async function relayEmbed(texts, model, inputType, signal = null) {
     throw new RelayError(`중계 지역 ${regions.length}곳이 모두 붐벼요 (429). 잠시 뒤 다시 해 볼게요.${last?.message ? ` ${last.message.slice(0, 120)}` : ''}`, 429, 'busy');
 }
 
+// The relay is often already a SillyTavern connection profile (Custom, …workers.dev/v1). Its
+// address can be read from the profile; its key only when ST lets extensions read saved keys
+// (config.yaml allowKeysExposure: true). The Google key is never in a profile.
+function relayProfiles() {
+    return (ctx().extensionSettings.connectionManager?.profiles ?? [])
+        .filter(p => /^https?:\/\//i.test(String(p?.['api-url'] || '').trim()))
+        .sort((a, b) => /workers\.dev/i.test(b['api-url']) - /workers\.dev/i.test(a['api-url']));
+}
+
+async function readProfileKey(profile) {
+    try {
+        const response = await fetch('/api/secrets/find', {
+            method: 'POST',
+            headers: ctx().getRequestHeaders(),
+            body: JSON.stringify({ key: 'api_key_custom', ...(profile['secret-id'] ? { id: profile['secret-id'] } : {}) }),
+        });
+        if (!response.ok) return '';
+        return String((await response.json())?.value || '').trim();
+    } catch {
+        return '';
+    }
+}
+
+async function pickRelayProfile(list) {
+    if (list.length === 1) return list[0];
+    const c = ctx();
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<h3>연결 프로필 고르기</h3><p class="lm-hint">중계 주소를 가져올 연결 프로필을 골라 주세요</p>
+<select class="text_pole lm-select" aria-label="연결 프로필">${list.map((p, i) => `<option value="${i}">${esc(p.name || p.id)} · ${esc(p['api-url'])}</option>`).join('')}</select>`;
+    const ok = await new c.Popup(wrap, c.POPUP_TYPE.CONFIRM, '', { okButton: '가져오기', cancelButton: '취소', allowVerticalScrolling: true, leftAlign: true }).show();
+    return ok ? list[Number(wrap.querySelector('select').value)] : null;
+}
+
+async function importRelayFromProfile() {
+    const list = relayProfiles();
+    if (!list.length) {
+        toastr.info('주소가 들어 있는 연결 프로필이 없어요. 실리태번 API 연결에서 Custom(OpenAI 호환)으로 …workers.dev/v1 을 프로필로 저장한 뒤 다시 눌러 주세요.', '중계 가져오기', { timeOut: 12000 });
+        return false;
+    }
+    const profile = await pickRelayProfile(list);
+    if (!profile) return false;
+    const s = getSettings();
+    s.relayUrl = String(profile['api-url']).trim();
+    const key = await readProfileKey(profile);
+    if (key) s.relayKey = key;
+    ctx().saveSettingsDebounced();
+    syncSettingInputs();
+    const keyNote = key ? 'RELAY_KEY도 가져왔어요.'
+        : s.relayKey ? 'RELAY_KEY는 실리태번이 확장에 보여 주지 않아서, 이미 넣어 둔 값을 그대로 써요.'
+            : 'RELAY_KEY는 실리태번이 확장에 보여 주지 않아서 한 번 직접 넣어 주세요 (config.yaml에서 allowKeysExposure: true면 자동으로 가져와요).';
+    toastr.success(`"${esc(profile.name || profile.id)}" 프로필의 주소를 가져왔어요. ${keyNote} 구글 키는 프로필에 없어서 따로 넣어야 해요.`, '중계 가져오기', { timeOut: 15000, escapeHtml: false });
+    return true;
+}
+
 async function relayWireBody(path, body, signal) {
     const model = String(body.model || RELAY_DEFAULT_MODEL);
     const wire = { ...body, source: 'webllm', model: `vertexrelay_${model}` };
@@ -10158,7 +10212,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.6.0';
+const EXT_VERSION = '2.6.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12426,6 +12480,7 @@ function settingsHtml() {
           ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요. Vertex 중계는 비우면 text-multilingual-embedding-002 (한국어 포함 다국어)예요', '예: gemini-embedding-001')}
           ${passwordRow('voyageApiKey', 'Voyage API 키', 'Voyage AI를 고를 때만 써요. ST에는 Voyage 키 칸이 없어서 이 확장 설정에 저장돼요 (설정 내보내기에는 빠져요)', 'pa-...')}
           ${textRow('relayUrl', '중계 주소', '드림랜드 클라우드플레어 중계 워커 주소예요. 채팅에 쓰는 …workers.dev/v1 을 그대로 붙여도 돼요. 429가 나면 미국 동부 → 미국 서부 → 서유럽 → … → 아시아 순으로 다음 지역에서 다시 보내요', 'https://dreamland-relay.내계정.workers.dev/v1')}
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_relay_profile">${icon('plug')}<span>연결 프로필에서 가져오기</span></button><span class="lm-hint">이미 만든 중계 연결 프로필(…workers.dev/v1)의 주소를 채워요. RELAY_KEY는 실리태번이 허락할 때만 같이 가져와요</span></div>
           ${passwordRow('relayKey', 'RELAY_KEY', '워커 → 설정 → 변수 및 비밀에 넣은 RELAY_KEY예요 (설정 내보내기에는 빠져요)', 'RELAY_KEY')}
           ${passwordRow('relayGoogleKey', '중계용 구글 키', '서비스 계정 JSON 통째로, 또는 Vertex Express API 키. 이 길에서는 워커에 넣은 API_1을 쓰지 못해서 여기에도 넣어야 해요. 확장 설정에만 저장되고 내보내기에는 빠져요', '{ "type": "service_account", … } 또는 AQ.…')}
           <div class="lm-actions lm-actions-inline">
@@ -12969,6 +13024,7 @@ function syncRelayFields(root = document.getElementById('lm_settings')) {
     const off = getSettings().embedSource !== 'vertex_relay';
     root?.querySelectorAll('[data-lm-setting="relayUrl"], [data-lm-setting="relayKey"], [data-lm-setting="relayGoogleKey"]')
         .forEach(el => el.closest('.lm-field')?.classList.toggle('lm-relay-off', off));
+    root?.querySelector('#lm_btn_relay_profile')?.closest('.lm-inline-action')?.classList.toggle('lm-relay-off', off);
 }
 
 function bindSettings(root) {
@@ -13115,6 +13171,7 @@ function bindSettings(root) {
     });
     root.querySelector('#lm_btn_embed_test').addEventListener('click', () => testEmbedding());
     root.querySelector('#lm_btn_google_recall')?.addEventListener('click', () => enableGoogleRecall());
+    root.querySelector('#lm_btn_relay_profile')?.addEventListener('click', () => importRelayFromProfile());
     renderLoreList();
     root.querySelector('#lm_fold').addEventListener('toggle', renderLoreList);
     root.querySelector('#lm_lore_list').addEventListener('change', (event) => {
