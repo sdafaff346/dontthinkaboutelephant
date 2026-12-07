@@ -119,6 +119,7 @@ function onChatChanged() {
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
     setTimeout(renderStatusPinNote, 300);
+    setTimeout(() => { maybeAwayRecap().catch(err => console.warn(LOG_PREFIX, 'away recap', err)); }, 1500);
     setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
     if (!bgResumeAsked) {
         bgResumeAsked = true;

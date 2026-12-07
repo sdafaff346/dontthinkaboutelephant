@@ -454,6 +454,7 @@ function managerHtml(memory) {
           ${tool('lm_align_lang', 'sparkle', '기억을 요약 언어로 맞추기', '', '요약 언어와 다른 말로 적힌 기억을 요약 언어로 옮겨요. 다시 요약하지 않아도 돼요')}
           <hr>
           ${tool('lm_unhide_all', 'undo', '숨긴 메시지 모두 보이기', '', '이 채팅에서 숨겨진 메시지를 모두 다시 보이게 해요. 코끼리가 숨긴 것, 직접 숨긴 것 모두요. 기억은 그대로예요')}
+          ${tool('lm_diag', 'alert', '진단 정보 복사', '', '버그를 알려 줄 때 붙여 넣을 정보(버전·설정·개수·최근 오류)를 복사해요. 이야기 내용·이름·API 키는 빼요')}
           ${tool('lm_reset', 'reset', '초기화 (골라서)', 'lm-toolbtn-danger', '요약·위키·기록부처럼 지울 것만 골라 초기화해요')}
         </div>
       </details>
@@ -1295,7 +1296,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -1407,6 +1408,9 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
                 break;
             case 'lm_handoff_load':
                 await closeThen(loadHandoff);
+                break;
+            case 'lm_diag':
+                await closeThen(openDiagnostics);
                 break;
             case 'lm_reset':
                 await closeThen(runReset);

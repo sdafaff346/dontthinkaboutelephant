@@ -351,6 +351,7 @@ function settingsHtml() {
           ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약·사건·기록부를 원본과 한 번 더 대조해서 지어낸 내용, 사람이 바뀐 곳, 틀린 이름·숫자, 빠진 중요 장면을 찾아요. "빠른 점검만"은 API를 안 쓰고, 나머지는 구간마다 API를 한 번 더 써요(원문을 다시 보내서 요약과 비슷한 양). "바로 고치기"는 원본에서 근거를 확인한 곳만 그 부분만 고쳐요')}
           ${checkRow('lockerEnabled', '사물함 (물건·편지)', '요약할 때 중요 물건을 누가 가졌는지, 누구에게 넘어갔는지, 이야기 속 편지·문자를 같이 적어 사람별로 모아 봐요. 🐘 메뉴 → 사물함')}
           ${checkRow('lockerInject', '지금 가진 물건을 AI에게 알려주기', '장면에 있는 인물이 지금 가진 중요 물건을 답변 바로 앞에 짧게 넣어요. 없는 물건을 꺼내거나 넘긴 물건을 다시 쓰는 실수를 줄여요. 사물함이 켜져 있어야 해요')}
+          ${checkRow('awayRecap', '오랜만에 열면 지난 이야기 보여주기', '하루 넘게 안 연 채팅을 열면 지금까지의 이야기·최근 장면·안 풀린 일을 팝업으로 짧게 보여줘요. API를 쓰지 않고, AI에게도 보내지 않아요. 언제든 /lm-recap 으로 볼 수 있어요')}
           ${checkRow('hooksEnabled', '복선 추적', '나중에 회수될 암시·수수께끼·약속을 따로 모아 두고, 안 풀린 것은 AI가 잊지 않게 알려줘요. 기억장 → 복선 탭')}
           ${group('QR 메시지', '빠른 답장으로 넣은 메시지')}
           ${selectRow('qrMessages', 'QR·슬래시 명령 메시지', selectOptions(QR_MODES, s.qrMessages === 'comment' ? 'aside' : s.qrMessages), s.qrMessages === 'comment' ? 'aside' : s.qrMessages, '빠른 답장(QR)으로 만든 분석(/comment)과 롤플을 멈추고 만든 번외편(퀴즈, 인터뷰, 만약에 시뮬레이션 같은 것)을 요약·회상·답변 점검에서 빼요. 장면을 넘기거나 이어 쓰게 하는 QR은 그대로 기억해요')}

@@ -327,6 +327,8 @@ function refreshInjection() {
 // so the user can see (and fix or mute) what the AI was shown instead of guessing.
 let lastInjection = null;
 let lastRecallResults = [];
+// What made the last per-turn recall bigger or pick someone's memories (v2.6.0).
+let lastRecallInfo = { reminisce: '', named: [] };
 
 const SECTION_KO = [
     [/^Story frame/, '작품 설정'],
@@ -368,6 +370,8 @@ function recordInjection(type, recalled) {
         anchor: { tokens: estTokens(macroTexts.anchor) },
         recall: {
             tokens: estTokens(recalled || ''),
+            reminisce: lastRecallInfo.reminisce || '',
+            named: [...(lastRecallInfo.named || [])],
             items: lastRecallResults.map(r => ({
                 kind: r.item.kind,
                 from: r.item.from,
@@ -446,6 +450,7 @@ async function expandQueries(memory, recentChat) {
 async function refreshRecall(recentChat, { noInput = false } = {}) {
     const s = getSettings();
     lastRecallResults = [];
+    lastRecallInfo = { reminisce: '', named: [] };
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
@@ -477,15 +482,16 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
-        const { results, dense, queries } = outcome;
+        const { results, dense, queries, reminisce = '', named = [] } = outcome;
         noteRecallTurn(results);
         lastRecallResults = results;
+        lastRecallInfo = { reminisce, named };
         text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
         logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
-            : '관련된 과거를 찾지 못했어요'}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+            : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);

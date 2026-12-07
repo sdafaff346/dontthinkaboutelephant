@@ -1276,10 +1276,97 @@ function nameVariantIndex(cast) {
     return index;
 }
 
+// ---------------------------------------------------------------- reminiscing and naming (v2.6.0)
+// "기억나?", "그날 밤", "처음 만났을 때": the user is asking about the past, so this turn the recall
+// may bring a little more than usual. Only the user's own latest message counts (never the AI's,
+// whose narration says "그때" all the time), and the topic gate still applies.
+const REMINISCE_RES = [
+    /기억\s*(?:나|해|하니|하냐|하지|하죠|하세요|하시|안\s*나|못\s*해|못\s*하|할\s*거)|생각\s*(?:나|안\s*나)|그때|그\s*날|그날\s*밤|예전에|옛날에|처음\s*(?:만났|만난|봤|본)|지난번|저번에|몇\s*번이나|몇\s*번째|전부\s*말해|다\s*말해/,
+    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)|last time (?:we|you|i)/i,
+    /覚えて|思い出|あの(?:日|時|とき|夜|頃)|初めて会った|この前/,
+    /记得|想起|那天|那时|那次|那晚|第一次见|上次/,
+];
+const REMINISCE_EXTRA = 0.5; // share of extra recall items and budget on such a turn
+
+function reminisceCue(text) {
+    const t = String(text || '').normalize('NFKC').slice(-1500);
+    for (const re of REMINISCE_RES) {
+        const m = t.match(re);
+        if (m) return m[0].trim();
+    }
+    return '';
+}
+
+// The user's latest message, when the latest message of the turn is the user's.
+function latestUserText(recentChat) {
+    const list = (recentChat || []).filter(m => m && !m.is_system);
+    const last = list[list.length - 1];
+    return last?.is_user ? stripMessage(last.mes) : '';
+}
+
+// Every key a word may meet a person by (name, its parts, without a Korean honorific).
+function memberKeys(m) {
+    const keys = new Set();
+    for (const full of memberNames(m).filter(Boolean)) {
+        for (const n of [full, ...nameParts(full)]) {
+            const k = normName(n);
+            if (k) keys.add(k);
+            if (hasHangul(n) && HANGUL_HONORIFIC_RE.test(n)) keys.add(normName(n.replace(HANGUL_HONORIFIC_RE, '')));
+        }
+    }
+    return keys;
+}
+
+// True when a word of the text is one of the person's names. Word by word, so the short name
+// 린 is not found inside 기린 and 진 is not found inside 진짜.
+function textNames(text, keys) {
+    for (const w of wordsOf(text)) {
+        if (keys.has(normName(w))) return true;
+        const st = hasHangul(w) ? koStem(w) : '';
+        if (st && keys.has(normName(st))) return true;
+        if (hasHangul(w) && HANGUL_HONORIFIC_RE.test(w) && keys.has(normName(w.replace(HANGUL_HONORIFIC_RE, '')))) return true;
+    }
+    return false;
+}
+
+const NAMED_RECENT_MESSAGES = 20; // a person named in these is already in the scene
+const NAMED_PER_PERSON = 2;
+const NAMED_TOTAL = 3;
+const NAMED_MAX_SHARE = 0.5;
+
+// People the user names who have not been in the recent chat: someone who comes back after a
+// long time. Their old memories are what the model is missing, and they often share no other
+// word with the line that names them ("린은 요즘 어떻게 지내?").
+function namedAbsentMembers(memory, userText, recentChat) {
+    const cast = memory?.cast || [];
+    if (!userText || !cast.length) return [];
+    const c = ctx();
+    const main = [c.name1, c.name2].filter(Boolean);
+    const before = (recentChat || []).filter(m => m && !m.is_system).slice(0, -1).slice(-NAMED_RECENT_MESSAGES)
+        .map(m => stripMessage(m.mes)).join('\n');
+    const out = [];
+    for (const m of cast) {
+        if (memberNames(m).some(n => main.some(x => sameCharacterName(n, x)))) continue;
+        const keys = memberKeys(m);
+        if (!keys.size || !textNames(userText, keys) || textNames(before, keys)) continue;
+        out.push({ member: m, keys });
+    }
+    return out;
+}
+
+function mentionsMember(item, keys) {
+    if ((item.characters || []).some(n => keys.has(normName(n)))) return true;
+    return textNames(item.text, keys);
+}
+
 async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null } = {}) {
     const s = getSettings();
-    const maxItems = topK ?? s.recallTopK;
-    const maxTokens = budget ?? s.recallTokenBudget;
+    // A turn where the user asks about the past gets a little more room (v2.6.0).
+    const userText = forTurn ? latestUserText(recentChat) : '';
+    const reminisce = userText ? reminisceCue(userText) : '';
+    const more = (n) => (reminisce ? n + Math.ceil(n * REMINISCE_EXTRA) : n);
+    const maxItems = more(topK ?? s.recallTopK);
+    const maxTokens = reminisce ? Math.round((budget ?? s.recallTokenBudget) * (1 + REMINISCE_EXTRA)) : (budget ?? s.recallTokenBudget);
     const corpus = buildCorpus(memory);
     const queries = (Array.isArray(query) ? query : [query]).map(q => String(q || '').trim()).filter(Boolean);
     if (!corpus.length || !queries.length) return { results: [], dense: false };
@@ -1349,14 +1436,39 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance, why: onTopic ? onTopic(item) || '' : '' };
     }).sort((a, b) => b.score - a.score);
 
+    // Someone the user names who has not been in the recent chat: a few of their memories go in
+    // even when they share no other word with the line or rank low (v2.6.0). Events and notes
+    // first; they take the first slots, so the usual limits still hold.
+    // Someone in most of the notes is the main cast, always around: not a person coming back.
+    const named = (forTurn ? namedAbsentMembers(memory, userText, recentChat) : [])
+        .filter(({ keys }) => searchable.length < 8 || searchable.filter(x => mentionsMember(x, keys)).length <= searchable.length * NAMED_MAX_SHARE)
+        .slice(0, 2);
+    if (named.length) {
+        const sure = [];
+        const scoreOf = new Map(ranked.map(r => [r.item.hash, r.score]));
+        for (const { member, keys } of named) {
+            const mine = searchable.filter(x => !sure.some(r => r.item.hash === x.hash) && mentionsMember(x, keys))
+                .sort((a, b) => (a.kind === 'node') - (b.kind === 'node') || (b.importance || 3) - (a.importance || 3) || (b.to ?? 0) - (a.to ?? 0))
+                .slice(0, NAMED_PER_PERSON);
+            for (const item of mine) {
+                if (sure.length >= NAMED_TOTAL) break;
+                sure.push({ item, score: scoreOf.get(item.hash) || 0, relevance: 0, why: `이름: ${memberNames(member)[0]}`, named: true });
+            }
+        }
+        if (sure.length) {
+            const ids = new Set(sure.map(r => r.item.hash));
+            ranked.splice(0, ranked.length, ...sure, ...ranked.filter(r => !ids.has(r.item.hash)));
+        }
+    }
+
     const picked = [];
     let tokens = 0;
     let count = 0;
     const usedRaw = [];
     // Older summaries have their own small quota and budget, so a long chapter does not push the
     // events and lines out (and the other way round).
-    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) : 0;
-    const nodeBudget = Math.max(200, Number(s.relevantNodeBudget) || 1200);
+    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) + (reminisce ? 1 : 0) : 0;
+    const nodeBudget = Math.round(Math.max(200, Number(s.relevantNodeBudget) || 1200) * (reminisce ? 1 + REMINISCE_EXTRA : 1));
     let nodes = 0;
     let nodeTokens = 0;
     for (const r of ranked) {
@@ -1387,7 +1499,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
     }
     picked.sort((a, b) => (a.item.from ?? 0) - (b.item.from ?? 0));
-    return { results: picked, dense };
+    return { results: picked, dense, reminisce, named: named.map(x => memberNames(x.member)[0]) };
 }
 
 function recallText(results, { noInput = false } = {}) {

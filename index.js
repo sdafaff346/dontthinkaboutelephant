@@ -215,6 +215,7 @@ const defaultSettings = Object.freeze({
     hooksEnabled: true,
     lockerEnabled: true,
     lockerInject: true,
+    awayRecap: true,
     autoIndex: true,
     loreEnabled: true,
     loreUseCharacter: true,
@@ -3101,7 +3102,7 @@ function fitMemoryView(memory, budget, build = buildMemoryTextRaw) {
 
 function buildMemoryText(memory) {
     if (!memory) return '';
-    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const budget = memoryBudgetNow();
     const view = layeredView(memory);
     const full = buildMemoryTextRaw(view);
     if (estTokens(full) <= budget * 1.1) return full;
@@ -3750,12 +3751,32 @@ function canonText(memory) {
     return facts.length ? `[Established facts the story rests on]\n${facts.map(f => `- ${f.text}`).join('\n')}` : '';
 }
 
+// ---------------------------------------------------------------- small context (v2.6.0)
+// The memory block is the same size whatever the model can read. With an 8k or 16k context the
+// default 8000 tokens took most of it, leaving the chat itself almost nothing. What is sent is
+// kept to a quarter of the model's context (never below 1,500); the saved memory and the limit
+// in the settings stay as they are, so a bigger model later gets everything back.
+const CONTEXT_MEMORY_SHARE = 0.25;
+const CONTEXT_MEMORY_FLOOR = 1500;
+
+function contextMemoryCap() {
+    const max = Number(ctx().maxContext);
+    if (!Number.isFinite(max) || max <= 0) return Infinity;
+    return Math.max(CONTEXT_MEMORY_FLOOR, Math.floor(max * CONTEXT_MEMORY_SHARE));
+}
+
+function memoryBudgetNow() {
+    const set = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const cap = contextMemoryCap();
+    return cap < set ? cap : set;
+}
+
 function buildStableMemoryText(memory) {
     if (!memory) return '';
     ensureCheckpoint(memory);
     // The stable block shows the ledger as of the checkpoint.
     const base = layeredView({ ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } });
-    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const budget = memoryBudgetNow();
     const full = buildStableMemoryTextRaw(base);
     if (estTokens(full) <= budget * 1.1) return full;
     return buildStableMemoryTextRaw(fitMemoryView(base, budget, buildStableMemoryTextRaw));
@@ -5257,10 +5278,97 @@ function nameVariantIndex(cast) {
     return index;
 }
 
+// ---------------------------------------------------------------- reminiscing and naming (v2.6.0)
+// "기억나?", "그날 밤", "처음 만났을 때": the user is asking about the past, so this turn the recall
+// may bring a little more than usual. Only the user's own latest message counts (never the AI's,
+// whose narration says "그때" all the time), and the topic gate still applies.
+const REMINISCE_RES = [
+    /기억\s*(?:나|해|하니|하냐|하지|하죠|하세요|하시|안\s*나|못\s*해|못\s*하|할\s*거)|생각\s*(?:나|안\s*나)|그때|그\s*날|그날\s*밤|예전에|옛날에|처음\s*(?:만났|만난|봤|본)|지난번|저번에|몇\s*번이나|몇\s*번째|전부\s*말해|다\s*말해/,
+    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)|last time (?:we|you|i)/i,
+    /覚えて|思い出|あの(?:日|時|とき|夜|頃)|初めて会った|この前/,
+    /记得|想起|那天|那时|那次|那晚|第一次见|上次/,
+];
+const REMINISCE_EXTRA = 0.5; // share of extra recall items and budget on such a turn
+
+function reminisceCue(text) {
+    const t = String(text || '').normalize('NFKC').slice(-1500);
+    for (const re of REMINISCE_RES) {
+        const m = t.match(re);
+        if (m) return m[0].trim();
+    }
+    return '';
+}
+
+// The user's latest message, when the latest message of the turn is the user's.
+function latestUserText(recentChat) {
+    const list = (recentChat || []).filter(m => m && !m.is_system);
+    const last = list[list.length - 1];
+    return last?.is_user ? stripMessage(last.mes) : '';
+}
+
+// Every key a word may meet a person by (name, its parts, without a Korean honorific).
+function memberKeys(m) {
+    const keys = new Set();
+    for (const full of memberNames(m).filter(Boolean)) {
+        for (const n of [full, ...nameParts(full)]) {
+            const k = normName(n);
+            if (k) keys.add(k);
+            if (hasHangul(n) && HANGUL_HONORIFIC_RE.test(n)) keys.add(normName(n.replace(HANGUL_HONORIFIC_RE, '')));
+        }
+    }
+    return keys;
+}
+
+// True when a word of the text is one of the person's names. Word by word, so the short name
+// 린 is not found inside 기린 and 진 is not found inside 진짜.
+function textNames(text, keys) {
+    for (const w of wordsOf(text)) {
+        if (keys.has(normName(w))) return true;
+        const st = hasHangul(w) ? koStem(w) : '';
+        if (st && keys.has(normName(st))) return true;
+        if (hasHangul(w) && HANGUL_HONORIFIC_RE.test(w) && keys.has(normName(w.replace(HANGUL_HONORIFIC_RE, '')))) return true;
+    }
+    return false;
+}
+
+const NAMED_RECENT_MESSAGES = 20; // a person named in these is already in the scene
+const NAMED_PER_PERSON = 2;
+const NAMED_TOTAL = 3;
+const NAMED_MAX_SHARE = 0.5;
+
+// People the user names who have not been in the recent chat: someone who comes back after a
+// long time. Their old memories are what the model is missing, and they often share no other
+// word with the line that names them ("린은 요즘 어떻게 지내?").
+function namedAbsentMembers(memory, userText, recentChat) {
+    const cast = memory?.cast || [];
+    if (!userText || !cast.length) return [];
+    const c = ctx();
+    const main = [c.name1, c.name2].filter(Boolean);
+    const before = (recentChat || []).filter(m => m && !m.is_system).slice(0, -1).slice(-NAMED_RECENT_MESSAGES)
+        .map(m => stripMessage(m.mes)).join('\n');
+    const out = [];
+    for (const m of cast) {
+        if (memberNames(m).some(n => main.some(x => sameCharacterName(n, x)))) continue;
+        const keys = memberKeys(m);
+        if (!keys.size || !textNames(userText, keys) || textNames(before, keys)) continue;
+        out.push({ member: m, keys });
+    }
+    return out;
+}
+
+function mentionsMember(item, keys) {
+    if ((item.characters || []).some(n => keys.has(normName(n)))) return true;
+    return textNames(item.text, keys);
+}
+
 async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null } = {}) {
     const s = getSettings();
-    const maxItems = topK ?? s.recallTopK;
-    const maxTokens = budget ?? s.recallTokenBudget;
+    // A turn where the user asks about the past gets a little more room (v2.6.0).
+    const userText = forTurn ? latestUserText(recentChat) : '';
+    const reminisce = userText ? reminisceCue(userText) : '';
+    const more = (n) => (reminisce ? n + Math.ceil(n * REMINISCE_EXTRA) : n);
+    const maxItems = more(topK ?? s.recallTopK);
+    const maxTokens = reminisce ? Math.round((budget ?? s.recallTokenBudget) * (1 + REMINISCE_EXTRA)) : (budget ?? s.recallTokenBudget);
     const corpus = buildCorpus(memory);
     const queries = (Array.isArray(query) ? query : [query]).map(q => String(q || '').trim()).filter(Boolean);
     if (!corpus.length || !queries.length) return { results: [], dense: false };
@@ -5330,14 +5438,39 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         return { item, score: cool(item) * (wRel * relevance + wImp * importance + wRec * recency) / wSum, relevance, why: onTopic ? onTopic(item) || '' : '' };
     }).sort((a, b) => b.score - a.score);
 
+    // Someone the user names who has not been in the recent chat: a few of their memories go in
+    // even when they share no other word with the line or rank low (v2.6.0). Events and notes
+    // first; they take the first slots, so the usual limits still hold.
+    // Someone in most of the notes is the main cast, always around: not a person coming back.
+    const named = (forTurn ? namedAbsentMembers(memory, userText, recentChat) : [])
+        .filter(({ keys }) => searchable.length < 8 || searchable.filter(x => mentionsMember(x, keys)).length <= searchable.length * NAMED_MAX_SHARE)
+        .slice(0, 2);
+    if (named.length) {
+        const sure = [];
+        const scoreOf = new Map(ranked.map(r => [r.item.hash, r.score]));
+        for (const { member, keys } of named) {
+            const mine = searchable.filter(x => !sure.some(r => r.item.hash === x.hash) && mentionsMember(x, keys))
+                .sort((a, b) => (a.kind === 'node') - (b.kind === 'node') || (b.importance || 3) - (a.importance || 3) || (b.to ?? 0) - (a.to ?? 0))
+                .slice(0, NAMED_PER_PERSON);
+            for (const item of mine) {
+                if (sure.length >= NAMED_TOTAL) break;
+                sure.push({ item, score: scoreOf.get(item.hash) || 0, relevance: 0, why: `이름: ${memberNames(member)[0]}`, named: true });
+            }
+        }
+        if (sure.length) {
+            const ids = new Set(sure.map(r => r.item.hash));
+            ranked.splice(0, ranked.length, ...sure, ...ranked.filter(r => !ids.has(r.item.hash)));
+        }
+    }
+
     const picked = [];
     let tokens = 0;
     let count = 0;
     const usedRaw = [];
     // Older summaries have their own small quota and budget, so a long chapter does not push the
     // events and lines out (and the other way round).
-    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) : 0;
-    const nodeBudget = Math.max(200, Number(s.relevantNodeBudget) || 1200);
+    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) + (reminisce ? 1 : 0) : 0;
+    const nodeBudget = Math.round(Math.max(200, Number(s.relevantNodeBudget) || 1200) * (reminisce ? 1 + REMINISCE_EXTRA : 1));
     let nodes = 0;
     let nodeTokens = 0;
     for (const r of ranked) {
@@ -5368,7 +5501,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
     }
     picked.sort((a, b) => (a.item.from ?? 0) - (b.item.from ?? 0));
-    return { results: picked, dense };
+    return { results: picked, dense, reminisce, named: named.map(x => memberNames(x.member)[0]) };
 }
 
 function recallText(results, { noInput = false } = {}) {
@@ -5722,6 +5855,8 @@ function refreshInjection() {
 // so the user can see (and fix or mute) what the AI was shown instead of guessing.
 let lastInjection = null;
 let lastRecallResults = [];
+// What made the last per-turn recall bigger or pick someone's memories (v2.6.0).
+let lastRecallInfo = { reminisce: '', named: [] };
 
 const SECTION_KO = [
     [/^Story frame/, '작품 설정'],
@@ -5763,6 +5898,8 @@ function recordInjection(type, recalled) {
         anchor: { tokens: estTokens(macroTexts.anchor) },
         recall: {
             tokens: estTokens(recalled || ''),
+            reminisce: lastRecallInfo.reminisce || '',
+            named: [...(lastRecallInfo.named || [])],
             items: lastRecallResults.map(r => ({
                 kind: r.item.kind,
                 from: r.item.from,
@@ -5841,6 +5978,7 @@ async function expandQueries(memory, recentChat) {
 async function refreshRecall(recentChat, { noInput = false } = {}) {
     const s = getSettings();
     lastRecallResults = [];
+    lastRecallInfo = { reminisce: '', named: [] };
     const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
@@ -5872,15 +6010,16 @@ async function refreshRecall(recentChat, { noInput = false } = {}) {
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
-        const { results, dense, queries } = outcome;
+        const { results, dense, queries, reminisce = '', named = [] } = outcome;
         noteRecallTurn(results);
         lastRecallResults = results;
+        lastRecallInfo = { reminisce, named };
         text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
         logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
-            : '관련된 과거를 찾지 못했어요'}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+            : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
@@ -10019,7 +10158,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.5.4';
+const EXT_VERSION = '2.6.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12221,6 +12360,7 @@ function settingsHtml() {
           ${selectRow('verifySummaries', '요약 자동 검수', selectOptions(VERIFY_MODES, s.verifySummaries), s.verifySummaries, '요약·사건·기록부를 원본과 한 번 더 대조해서 지어낸 내용, 사람이 바뀐 곳, 틀린 이름·숫자, 빠진 중요 장면을 찾아요. "빠른 점검만"은 API를 안 쓰고, 나머지는 구간마다 API를 한 번 더 써요(원문을 다시 보내서 요약과 비슷한 양). "바로 고치기"는 원본에서 근거를 확인한 곳만 그 부분만 고쳐요')}
           ${checkRow('lockerEnabled', '사물함 (물건·편지)', '요약할 때 중요 물건을 누가 가졌는지, 누구에게 넘어갔는지, 이야기 속 편지·문자를 같이 적어 사람별로 모아 봐요. 🐘 메뉴 → 사물함')}
           ${checkRow('lockerInject', '지금 가진 물건을 AI에게 알려주기', '장면에 있는 인물이 지금 가진 중요 물건을 답변 바로 앞에 짧게 넣어요. 없는 물건을 꺼내거나 넘긴 물건을 다시 쓰는 실수를 줄여요. 사물함이 켜져 있어야 해요')}
+          ${checkRow('awayRecap', '오랜만에 열면 지난 이야기 보여주기', '하루 넘게 안 연 채팅을 열면 지금까지의 이야기·최근 장면·안 풀린 일을 팝업으로 짧게 보여줘요. API를 쓰지 않고, AI에게도 보내지 않아요. 언제든 /lm-recap 으로 볼 수 있어요')}
           ${checkRow('hooksEnabled', '복선 추적', '나중에 회수될 암시·수수께끼·약속을 따로 모아 두고, 안 풀린 것은 AI가 잊지 않게 알려줘요. 기억장 → 복선 탭')}
           ${group('QR 메시지', '빠른 답장으로 넣은 메시지')}
           ${selectRow('qrMessages', 'QR·슬래시 명령 메시지', selectOptions(QR_MODES, s.qrMessages === 'comment' ? 'aside' : s.qrMessages), s.qrMessages === 'comment' ? 'aside' : s.qrMessages, '빠른 답장(QR)으로 만든 분석(/comment)과 롤플을 멈추고 만든 번외편(퀴즈, 인터뷰, 만약에 시뮬레이션 같은 것)을 요약·회상·답변 점검에서 빼요. 장면을 넘기거나 이어 쓰게 하는 QR은 그대로 기억해요')}
@@ -13149,7 +13289,7 @@ function setProgress(text, { toast = true } = {}) {
 const activity = { log: [], last: {}, job: null, progress: '' };
 const ACT_LABELS = {
     inject: '답변 생성', recall: '회상', index: '색인', compress: '압축', auto: '자동 압축', check: '답변 점검',
-    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류',
+    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류', recap: '지난 이야기',
 };
 
 function logActivity(kind, text, level = 'ok') {
@@ -13459,7 +13599,7 @@ function lastInjectionHtml() {
     const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
     const items = li.recall.items.map((it, k) => `
       <li class="lm-inj-item">
-        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">겹친 말: ${esc(it.why)}</span>` : ''}</div>
+        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">${/^이름: /.test(it.why) ? esc(it.why) : `겹친 말: ${esc(it.why)}`}</span>` : ''}</div>
         <div class="lm-inj-text">${esc(it.text)}</div>
         <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-inj-remember" data-k="${k}" title="이 옛 기억을 '꼭 기억할 것'에 넣어서 앞으로 늘 AI에게 전달해요">${icon('pin')}꼭 기억할 것으로</button></div>
       </li>`).join('');
@@ -13470,6 +13610,8 @@ function lastInjectionHtml() {
       ${sections ? `<p class="lm-hint lm-inj-sections">${sections}</p>` : ''}
       ${row('현재 상태 리마인더', li.anchor.tokens)}
       ${row('관련 옛 기억 (이번 답변만)', li.recall.tokens, li.recall.items.length ? `${li.recall.items.length}개` : '지금 장면과 겹치는 옛 기억이 없어서 넣지 않았어요')}
+      ${li.recall.reminisce ? `<p class="lm-hint">"${esc(li.recall.reminisce)}" 같은 옛일을 묻는 말이 있어서 평소보다 넉넉히 찾았어요.</p>` : ''}
+      ${li.recall.named?.length ? `<p class="lm-hint">최근 대화에 없던 ${esc(li.recall.named.join(', '))}의 이름이 나와서, 그 사람이 나온 옛 기억을 꼭 넣었어요.</p>` : ''}
       ${items ? `<ul class="lm-inj-list">${items}</ul>` : ''}
     </section>`;
 }
@@ -13541,8 +13683,10 @@ function updateStatus() {
     const episodes = memory?.timeline.filter(n => n.tier === 'episode').length ?? 0;
     const chapters = memory?.timeline.filter(n => n.tier === 'chapter').length ?? 0;
     const recent = Math.min(total, s.keepRecent);
-    const over = tokens > s.memoryBudget;
-    const pct = Math.min(100, Math.round((tokens / Math.max(1, s.memoryBudget)) * 100));
+    const limit = memoryBudgetNow();
+    const capped = limit < Math.max(2000, Number(s.memoryBudget) || 8000);
+    const over = tokens > limit;
+    const pct = Math.min(100, Math.round((tokens / Math.max(1, limit)) * 100));
     const segments = spineSegments(memory, total, s.keepRecent);
     const gaps = memory ? summaryGaps(memory) : [];
     const gapMsgs = gaps.reduce((n, g) => n + g.count, 0);
@@ -13575,8 +13719,9 @@ function updateStatus() {
       <div class="lm-meter-row">
         <span class="lm-meter-label" title="답변마다 AI에게 함께 보내는 기억의 양이에요. 한도를 넘으면 정리를 눌러 줄여요">기억 크기</span>
         <div class="lm-meter ${over ? 'over' : ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
-        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${s.memoryBudget.toLocaleString()} <small>토큰</small></span>
+        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${limit.toLocaleString()} <small>토큰</small></span>
       </div>
+      ${capped ? `<p class="lm-hint lm-budget-cap">지금 모델이 한 번에 읽는 양(${Number(ctx().maxContext).toLocaleString()}토큰)이 작아서, 기억은 그 4분의 1인 ${limit.toLocaleString()}토큰까지만 보내요. 저장된 기억은 그대로예요.</p>` : ''}
       ${memory && tokens ? (() => {
         const b = memoryBreakdown(memory);
         const parts = [['지금까지의 이야기', b.saga], ['타임라인', b.timeline], ['기록부', b.ledger], ['캐릭터', b.cast], ['복선', b.hooks]].filter(([, v]) => v > 0);
@@ -14376,6 +14521,7 @@ function managerHtml(memory) {
           ${tool('lm_align_lang', 'sparkle', '기억을 요약 언어로 맞추기', '', '요약 언어와 다른 말로 적힌 기억을 요약 언어로 옮겨요. 다시 요약하지 않아도 돼요')}
           <hr>
           ${tool('lm_unhide_all', 'undo', '숨긴 메시지 모두 보이기', '', '이 채팅에서 숨겨진 메시지를 모두 다시 보이게 해요. 코끼리가 숨긴 것, 직접 숨긴 것 모두요. 기억은 그대로예요')}
+          ${tool('lm_diag', 'alert', '진단 정보 복사', '', '버그를 알려 줄 때 붙여 넣을 정보(버전·설정·개수·최근 오류)를 복사해요. 이야기 내용·이름·API 키는 빼요')}
           ${tool('lm_reset', 'reset', '초기화 (골라서)', 'lm-toolbtn-danger', '요약·위키·기록부처럼 지울 것만 골라 초기화해요')}
         </div>
       </details>
@@ -15217,7 +15363,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -15329,6 +15475,9 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
                 break;
             case 'lm_handoff_load':
                 await closeThen(loadHandoff);
+                break;
+            case 'lm_diag':
+                await closeThen(openDiagnostics);
                 break;
             case 'lm_reset':
                 await closeThen(runReset);
@@ -19862,6 +20011,8 @@ function registerCommands() {
         await runVerify({ scope, localOnly, last: clampInt(num, 1, 50, 3) });
         return '';
     });
+    simple('lm-recap', '기억에 있는 지난 이야기(지금까지의 이야기 마지막 부분, 최근 장면, 안 풀린 일)를 팝업으로 봅니다. API를 쓰지 않아요.', async () => { await maybeAwayRecap({ force: true }); return ''; });
+    simple('lm-diag', '버그 제보용 진단 정보(버전·설정·개수·최근 오류, 이야기 내용·이름·키 제외)를 복사하고 보여줍니다.', async () => openDiagnostics());
     simple('lm-estimate', '남은 메시지를 전부 압축할 때 드는 API 호출 수와 토큰을 어림합니다.', () => {
         const est = estimateRemaining();
         if (!est) return '';
@@ -20307,6 +20458,169 @@ function downloadStoryBible(memory = getMemory(false)) {
     downloadFile(`elephant-bible-${fileSafe(ctx().getCurrentChatId())}.md`, storyBibleMarkdown(memory), 'text/markdown');
 }
 
+// ---------------------------------------------------------------- away recap (v2.6.0)
+// Coming back to a chat after a day or more, the user has often forgotten where the story was.
+// A short "지난 이야기" popup from what is already in the memory (the newest part of the story
+// so far, the latest summaries and open threads). No API call, and nothing goes to the model.
+
+const AWAY_RECAP_HOURS = 24;
+let awayRecapShown = new Set();
+
+// ST writes send_date as an ISO string; older chats have "December 6, 2026 11:08pm" or a number.
+function messageTime(msg) {
+    const d = msg?.send_date;
+    if (d == null || d === '') return NaN;
+    if (typeof d === 'number') return d < 1e12 ? d * 1000 : d;
+    const text = String(d).trim();
+    if (/^\d+$/.test(text)) { const n = Number(text); return n < 1e12 ? n * 1000 : n; }
+    let t = Date.parse(text);
+    if (Number.isNaN(t)) t = Date.parse(text.replace(/(\d)\s*(am|pm)$/i, '$1 $2'));
+    return t;
+}
+
+function lastChatTime(chat) {
+    for (let i = (chat?.length || 0) - 1; i >= 0; i--) {
+        const t = messageTime(chat[i]);
+        if (Number.isFinite(t)) return t;
+    }
+    return NaN;
+}
+
+function awayRecapData(memory, { now = Date.now(), force = false } = {}) {
+    if (!memory) return null;
+    const last = lastChatTime(ctx().chat);
+    if (!force && (!Number.isFinite(last) || now - last < AWAY_RECAP_HOURS * 3600 * 1000)) return null;
+    const parts = memory.saga?.parts || [];
+    const story = String(parts[parts.length - 1]?.text || memory.saga?.text || '').trim();
+    const recent = (memory.timeline || []).filter(n => n && String(n.text || '').trim()).slice(-3);
+    if (!story && !recent.length) return null;
+    const open = (memory.hooks || []).filter(h => h && h.status !== 'resolved' && String(h.text || '').trim())
+        .sort((a, b) => (b.importance || 3) - (a.importance || 3)).slice(0, 3);
+    return { last, days: Number.isFinite(last) ? Math.floor((now - last) / 86400000) : 0, story, recent, open };
+}
+
+function clipText(text, n) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    return t.length > n ? `${t.slice(0, n).replace(/\s+\S*$/, '')}…` : t;
+}
+
+function awayRecapHtml(data) {
+    const ago = data.days >= 1 ? ` (${data.days}일 전)` : '';
+    const when = Number.isFinite(data.last) ? `마지막 대화: ${esc(new Date(data.last).toLocaleString())}${ago}. ` : '';
+    return `<div class="lm-root lm-recap">
+      <h3>${icon('book')}지난 이야기</h3>
+      <p class="lm-hint">${when}기억에 있는 내용만 모아 보여줘요. AI에게는 보내지 않아요.</p>
+      ${data.story ? `<section><h4>지금까지의 이야기 (마지막 부분)</h4><p>${esc(clipText(data.story, 700))}</p></section>` : ''}
+      ${data.recent.length ? `<section><h4>최근 장면</h4><ul>${data.recent.map(n => `<li><b>${esc(n.title || '')}</b> <span class="lm-range">#${n.from}~#${n.to}</span><br>${esc(clipText(n.text, 220))}</li>`).join('')}</ul></section>` : ''}
+      ${data.open.length ? `<section><h4>아직 안 풀린 일</h4><ul>${data.open.map(h => `<li>${esc(clipText(h.text, 160))}</li>`).join('')}</ul></section>` : ''}
+      <p class="lm-hint">설정 → 챙길 것 → "오랜만에 열면 지난 이야기 보여주기"에서 끌 수 있어요.</p>
+    </div>`;
+}
+
+// Popups follow ST's day/night theme like the other windows (without it the text is dark on a
+// dark popup). Outside a browser (tests) the HTML string is used as it is.
+function themedPopup(html) {
+    if (typeof document?.createElement !== 'function') return html;
+    const wrap = document.createElement('div');
+    if (!wrap || !('innerHTML' in wrap)) return html;
+    wrap.innerHTML = html;
+    applyThemeMode(wrap.firstElementChild);
+    return wrap;
+}
+
+async function maybeAwayRecap({ force = false } = {}) {
+    const s = getSettings();
+    if (!hasChat() || (!force && (!s.enabled || !s.awayRecap))) return false;
+    const id = ctx().getCurrentChatId?.();
+    if (!id || (!force && awayRecapShown.has(id))) return false;
+    awayRecapShown.add(id);
+    const data = awayRecapData(getMemory(false), { force });
+    if (!data) {
+        if (force) toastr.info('아직 보여줄 기억이 없어요. 압축을 한 번 하면 생겨요.', APP_NAME);
+        return false;
+    }
+    const c = ctx();
+    if (typeof c.callGenericPopup !== 'function') return false;
+    if (!force) logActivity('recap', `${data.days >= 1 ? `${data.days}일` : '하루'} 만에 연 채팅이라 지난 이야기를 보여줬어요`);
+    await c.callGenericPopup(themedPopup(awayRecapHtml(data)), c.POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, leftAlign: true, okButton: '이어서 하기' });
+    return true;
+}
+
+// ---------------------------------------------------------------- diagnostics (v2.6.0)
+// For bug reports: versions, settings and counts, with no story text, no names, no keys or
+// addresses. The popup shows exactly what is copied, so the user can check it first.
+
+const DIAG_SECRET_KEY = /key|secret|token(?!s?budget)|pass|credential|auth|url|endpoint|host|relay|account|bearer|cookie/i;
+
+function diagValue(key, value) {
+    if (value == null) return String(value);
+    if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+    if (Array.isArray(value)) return `(목록 ${value.length}개)`;
+    if (typeof value === 'object') return `(항목 ${Object.keys(value).length}개)`;
+    const text = String(value);
+    if (!text) return '(비어 있음)';
+    if (DIAG_SECRET_KEY.test(key)) return '(설정됨)';
+    // Short plain values (modes, language codes, model names) are safe; anything else may be
+    // the user's own words (prompts, avoid-words, names) and is left out.
+    return /^[\w.\-:/ ]{1,48}$/.test(text) && !/https?:/i.test(text) ? text : `(글 ${text.length}자)`;
+}
+
+function diagMasker() {
+    const memory = getMemory(false);
+    const c = ctx();
+    const names = new Set([c.name1, c.name2]);
+    for (const m of memory?.cast || []) for (const n of memberNames(m)) names.add(n);
+    const list = [...names].map(n => String(n || '').trim()).filter(n => n.length >= 1).sort((a, b) => b.length - a.length);
+    return (text) => {
+        let t = String(text || '');
+        for (const n of list) t = t.split(n).join('○○');
+        return t.replace(/https?:\/\/\S+/gi, '(주소)').replace(/\b[A-Za-z0-9_-]{24,}\b/g, '(긴 값)');
+    };
+}
+
+function diagnosticText() {
+    const s = getSettings();
+    const c = ctx();
+    const memory = getMemory(false);
+    const chat = c.chat || [];
+    const mask = diagMasker();
+    const lines = [];
+    lines.push(`[코끼리 진단] ${new Date().toISOString()}`);
+    lines.push(`코끼리 ${EXT_VERSION} · 화면 ${globalThis.innerWidth || '?'}px · ${isPhone() ? '휴대폰' : 'PC'}`);
+    lines.push(`연결: ${diagValue('api', c.mainApi || '?')} / ${diagValue('src', c.chatCompletionSettings?.chat_completion_source || '-')} · 컨텍스트 ${Number(c.maxContext) || '?'} · 그룹 채팅 ${c.groupId ? '예' : '아니오'}`);
+    lines.push(`채팅: 메시지 ${chat.length}개 · 숨김 ${chat.filter(m => m?.is_system).length}개`);
+    if (memory) {
+        const tl = memory.timeline || [];
+        lines.push(`기억: 어디까지 ${memory.cursor} · 에피소드 ${tl.filter(n => n.tier === 'episode').length} · 챕터 ${tl.filter(n => n.tier === 'chapter').length} · 다시 요약 표시 ${tl.filter(n => n.stale).length} · 이야기 단락 ${(memory.saga?.parts || []).length}`);
+        lines.push(`기록부 ${memory.ledger?.entries?.length || 0} · 사건 ${(memory.events || []).length} · 인물 ${(memory.cast || []).length} · 보관 ${(memory.archive || []).length} · 복선 ${(memory.hooks || []).length} · 변화 ${(memory.shifts || []).length} · 되돌리기 ${(memory.history || []).length}`);
+        lines.push(`기억 크기: 약 ${estTokens(buildMemoryText(memory)).toLocaleString()}토큰 (보내는 한도 ${memoryBudgetNow().toLocaleString()})`);
+    } else {
+        lines.push('기억: 없음');
+    }
+    lines.push('', '[설정]');
+    for (const key of Object.keys(s).sort()) lines.push(`${key}=${diagValue(key, s[key])}`);
+    const problems = activity.log.filter(e => e.level === 'warn' || e.level === 'error').slice(0, 12);
+    lines.push('', `[최근 경고·오류 ${problems.length}개]`);
+    for (const e of problems) lines.push(`${new Date(e.t).toISOString().slice(5, 16)} ${e.level} ${e.kind}: ${mask(e.text).slice(0, 160)}`);
+    return lines.join('\n');
+}
+
+async function openDiagnostics() {
+    const text = diagnosticText();
+    let copied = false;
+    try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+    } catch { /* not allowed here: the user copies from the box */ }
+    const c = ctx();
+    const html = `<div class="lm-root lm-diag">
+      <h3>${icon('alert')}진단 정보</h3>
+      <p class="lm-hint">${copied ? '아래 내용을 복사했어요.' : '자동 복사가 막혀 있어요. 아래 칸을 눌러 전부 선택해 복사해 주세요.'} 버그를 알려 줄 때 붙여 넣어 주세요. 이야기 내용·이름·API 키·주소는 넣지 않았어요(이름은 ○○로 바꿔요). 보내기 전에 한 번 확인해 주세요.</p>
+      <textarea class="text_pole lm-diag-text" readonly rows="14">${esc(text)}</textarea>
+    </div>`;
+    if (typeof c.callGenericPopup === 'function') await c.callGenericPopup(themedPopup(html), c.POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, leftAlign: true });
+    return text;
+}
 // ---------------------------------------------------------------- compress in the background
 // "다른 채팅 하면서 이 채팅 요약": each job works on a copy of a chat inside a hidden frame that
 // runs a second copy of this script against that copy, so the user can keep chatting anywhere.
@@ -21048,6 +21362,7 @@ function onChatChanged() {
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
     setTimeout(renderStatusPinNote, 300);
+    setTimeout(() => { maybeAwayRecap().catch(err => console.warn(LOG_PREFIX, 'away recap', err)); }, 1500);
     setTimeout(() => { applyBackgroundResult().catch(err => console.warn(LOG_PREFIX, 'background result', err)); }, 1200);
     if (!bgResumeAsked) {
         bgResumeAsked = true;

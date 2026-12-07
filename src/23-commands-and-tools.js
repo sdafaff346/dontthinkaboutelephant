@@ -46,6 +46,8 @@ function registerCommands() {
         await runVerify({ scope, localOnly, last: clampInt(num, 1, 50, 3) });
         return '';
     });
+    simple('lm-recap', '기억에 있는 지난 이야기(지금까지의 이야기 마지막 부분, 최근 장면, 안 풀린 일)를 팝업으로 봅니다. API를 쓰지 않아요.', async () => { await maybeAwayRecap({ force: true }); return ''; });
+    simple('lm-diag', '버그 제보용 진단 정보(버전·설정·개수·최근 오류, 이야기 내용·이름·키 제외)를 복사하고 보여줍니다.', async () => openDiagnostics());
     simple('lm-estimate', '남은 메시지를 전부 압축할 때 드는 API 호출 수와 토큰을 어림합니다.', () => {
         const est = estimateRemaining();
         if (!est) return '';

@@ -3,7 +3,7 @@
 const activity = { log: [], last: {}, job: null, progress: '' };
 const ACT_LABELS = {
     inject: '답변 생성', recall: '회상', index: '색인', compress: '압축', auto: '자동 압축', check: '답변 점검',
-    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류',
+    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류', recap: '지난 이야기',
 };
 
 function logActivity(kind, text, level = 'ok') {
@@ -313,7 +313,7 @@ function lastInjectionHtml() {
     const sections = li.main.sections.map(x => `${esc(x.label)} ${x.tokens.toLocaleString()}`).join(' · ');
     const items = li.recall.items.map((it, k) => `
       <li class="lm-inj-item">
-        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">겹친 말: ${esc(it.why)}</span>` : ''}</div>
+        <div class="lm-inj-head"><span class="lm-chip lm-chip-${it.kind}">${RECALL_KIND_KO[it.kind] || it.kind}</span><span class="lm-range">${it.from >= 0 ? `#${it.from}~#${it.to}` : '이전 채팅'}</span><span class="lm-score" title="관련도·중요도·최근성을 합친 점수">${it.score}점</span>${it.why ? `<span class="lm-inj-why">${/^이름: /.test(it.why) ? esc(it.why) : `겹친 말: ${esc(it.why)}`}</span>` : ''}</div>
         <div class="lm-inj-text">${esc(it.text)}</div>
         <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-inj-remember" data-k="${k}" title="이 옛 기억을 '꼭 기억할 것'에 넣어서 앞으로 늘 AI에게 전달해요">${icon('pin')}꼭 기억할 것으로</button></div>
       </li>`).join('');
@@ -324,6 +324,8 @@ function lastInjectionHtml() {
       ${sections ? `<p class="lm-hint lm-inj-sections">${sections}</p>` : ''}
       ${row('현재 상태 리마인더', li.anchor.tokens)}
       ${row('관련 옛 기억 (이번 답변만)', li.recall.tokens, li.recall.items.length ? `${li.recall.items.length}개` : '지금 장면과 겹치는 옛 기억이 없어서 넣지 않았어요')}
+      ${li.recall.reminisce ? `<p class="lm-hint">"${esc(li.recall.reminisce)}" 같은 옛일을 묻는 말이 있어서 평소보다 넉넉히 찾았어요.</p>` : ''}
+      ${li.recall.named?.length ? `<p class="lm-hint">최근 대화에 없던 ${esc(li.recall.named.join(', '))}의 이름이 나와서, 그 사람이 나온 옛 기억을 꼭 넣었어요.</p>` : ''}
       ${items ? `<ul class="lm-inj-list">${items}</ul>` : ''}
     </section>`;
 }
@@ -395,8 +397,10 @@ function updateStatus() {
     const episodes = memory?.timeline.filter(n => n.tier === 'episode').length ?? 0;
     const chapters = memory?.timeline.filter(n => n.tier === 'chapter').length ?? 0;
     const recent = Math.min(total, s.keepRecent);
-    const over = tokens > s.memoryBudget;
-    const pct = Math.min(100, Math.round((tokens / Math.max(1, s.memoryBudget)) * 100));
+    const limit = memoryBudgetNow();
+    const capped = limit < Math.max(2000, Number(s.memoryBudget) || 8000);
+    const over = tokens > limit;
+    const pct = Math.min(100, Math.round((tokens / Math.max(1, limit)) * 100));
     const segments = spineSegments(memory, total, s.keepRecent);
     const gaps = memory ? summaryGaps(memory) : [];
     const gapMsgs = gaps.reduce((n, g) => n + g.count, 0);
@@ -429,8 +433,9 @@ function updateStatus() {
       <div class="lm-meter-row">
         <span class="lm-meter-label" title="답변마다 AI에게 함께 보내는 기억의 양이에요. 한도를 넘으면 정리를 눌러 줄여요">기억 크기</span>
         <div class="lm-meter ${over ? 'over' : ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
-        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${s.memoryBudget.toLocaleString()} <small>토큰</small></span>
+        <span class="lm-meter-value ${over ? 'lm-warn' : ''}">${tokens.toLocaleString()} / ${limit.toLocaleString()} <small>토큰</small></span>
       </div>
+      ${capped ? `<p class="lm-hint lm-budget-cap">지금 모델이 한 번에 읽는 양(${Number(ctx().maxContext).toLocaleString()}토큰)이 작아서, 기억은 그 4분의 1인 ${limit.toLocaleString()}토큰까지만 보내요. 저장된 기억은 그대로예요.</p>` : ''}
       ${memory && tokens ? (() => {
         const b = memoryBreakdown(memory);
         const parts = [['지금까지의 이야기', b.saga], ['타임라인', b.timeline], ['기록부', b.ledger], ['캐릭터', b.cast], ['복선', b.hooks]].filter(([, v]) => v > 0);

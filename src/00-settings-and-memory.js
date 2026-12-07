@@ -215,6 +215,7 @@ const defaultSettings = Object.freeze({
     hooksEnabled: true,
     lockerEnabled: true,
     lockerInject: true,
+    awayRecap: true,
     autoIndex: true,
     loreEnabled: true,
     loreUseCharacter: true,

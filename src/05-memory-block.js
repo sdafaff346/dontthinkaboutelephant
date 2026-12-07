@@ -207,12 +207,32 @@ function canonText(memory) {
     return facts.length ? `[Established facts the story rests on]\n${facts.map(f => `- ${f.text}`).join('\n')}` : '';
 }
 
+// ---------------------------------------------------------------- small context (v2.6.0)
+// The memory block is the same size whatever the model can read. With an 8k or 16k context the
+// default 8000 tokens took most of it, leaving the chat itself almost nothing. What is sent is
+// kept to a quarter of the model's context (never below 1,500); the saved memory and the limit
+// in the settings stay as they are, so a bigger model later gets everything back.
+const CONTEXT_MEMORY_SHARE = 0.25;
+const CONTEXT_MEMORY_FLOOR = 1500;
+
+function contextMemoryCap() {
+    const max = Number(ctx().maxContext);
+    if (!Number.isFinite(max) || max <= 0) return Infinity;
+    return Math.max(CONTEXT_MEMORY_FLOOR, Math.floor(max * CONTEXT_MEMORY_SHARE));
+}
+
+function memoryBudgetNow() {
+    const set = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const cap = contextMemoryCap();
+    return cap < set ? cap : set;
+}
+
 function buildStableMemoryText(memory) {
     if (!memory) return '';
     ensureCheckpoint(memory);
     // The stable block shows the ledger as of the checkpoint.
     const base = layeredView({ ...memory, ledger: { scene: {}, entries: memory.checkpoint?.entries || [] } });
-    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const budget = memoryBudgetNow();
     const full = buildStableMemoryTextRaw(base);
     if (estTokens(full) <= budget * 1.1) return full;
     return buildStableMemoryTextRaw(fitMemoryView(base, budget, buildStableMemoryTextRaw));

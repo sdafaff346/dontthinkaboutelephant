@@ -3332,3 +3332,12 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
 .lm-verify-again[hidden] { display: none; }
 .lm-verify-again svg { width: 15px; height: 15px; flex: none; margin-top: 2px; color: #C08A1E; }
 @media (max-width: 600px) { button.lm-verify-n.lm-verify-go { min-height: 32px; padding: 2px 8px 2px 11px; font-size: 12.5px; } }
+
+/* v2.6.0 away recap and diagnostics popups */
+.lm-recap h3, .lm-diag h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; }
+.lm-recap h4 { margin: 12px 0 4px; font-size: 0.95em; }
+.lm-recap p, .lm-recap li { line-height: 1.55; overflow-wrap: anywhere; }
+.lm-recap ul { margin: 0; padding-left: 1.2em; }
+.lm-recap li { margin: 4px 0; }
+.lm-diag-text { width: 100%; box-sizing: border-box; min-height: 14em; font-family: monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
+.lm-budget-cap { margin: 4px 0 0; }

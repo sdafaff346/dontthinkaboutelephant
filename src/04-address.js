@@ -604,7 +604,7 @@ function fitMemoryView(memory, budget, build = buildMemoryTextRaw) {
 
 function buildMemoryText(memory) {
     if (!memory) return '';
-    const budget = Math.max(2000, Number(getSettings().memoryBudget) || 8000);
+    const budget = memoryBudgetNow();
     const view = layeredView(memory);
     const full = buildMemoryTextRaw(view);
     if (estTokens(full) <= budget * 1.1) return full;
