@@ -412,9 +412,12 @@ function settingsHtml() {
           ${checkRow('autoIndex', '자동 색인', '압축하거나 기억이 바뀔 때마다 알아서 색인을 맞춰요. 끄면 "전체 색인" 버튼을 누를 때만 색인해요 (이미 만든 색인으로 검색은 계속돼요)')}
           ${checkRow('indexAllMessages', '숨긴 메시지까지 전부 색인', '요약 여부와 상관없이, 숨김 처리된 메시지까지 모든 원본 대사를 검색 대상에 넣어요 (최근 원본은 빼고)')}
           ${group('임베딩', '의미 검색에 쓸 모델')}
-          ${selectRow('embedSource', '임베딩 소스', selectOptions(EMBED_SOURCES, s.embedSource), s.embedSource, 'API 키는 ST의 API 연결 화면에 저장된 것을 써요. Voyage AI만 아래 "Voyage API 키" 칸에 넣어요')}
-          ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요', '예: gemini-embedding-001')}
+          ${selectRow('embedSource', '임베딩 소스', selectOptions(EMBED_SOURCES, s.embedSource), s.embedSource, 'API 키는 ST의 API 연결 화면에 저장된 것을 써요. Voyage AI와 Vertex AI(클라우드플레어 중계)는 아래 칸에 넣어요')}
+          ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요. Vertex 중계는 비우면 text-multilingual-embedding-002 (한국어 포함 다국어)예요', '예: gemini-embedding-001')}
           ${passwordRow('voyageApiKey', 'Voyage API 키', 'Voyage AI를 고를 때만 써요. ST에는 Voyage 키 칸이 없어서 이 확장 설정에 저장돼요 (설정 내보내기에는 빠져요)', 'pa-...')}
+          ${textRow('relayUrl', '중계 주소', '드림랜드 클라우드플레어 중계 워커 주소예요. 채팅에 쓰는 …workers.dev/v1 을 그대로 붙여도 돼요. 429가 나면 미국 동부 → 미국 서부 → 서유럽 → … → 아시아 순으로 다음 지역에서 다시 보내요', 'https://dreamland-relay.내계정.workers.dev/v1')}
+          ${passwordRow('relayKey', 'RELAY_KEY', '워커 → 설정 → 변수 및 비밀에 넣은 RELAY_KEY예요 (설정 내보내기에는 빠져요)', 'RELAY_KEY')}
+          ${passwordRow('relayGoogleKey', '중계용 구글 키', '서비스 계정 JSON 통째로, 또는 Vertex Express API 키. 이 길에서는 워커에 넣은 API_1을 쓰지 못해서 여기에도 넣어야 해요. 확장 설정에만 저장되고 내보내기에는 빠져요', '{ "type": "service_account", … } 또는 AQ.…')}
           <div class="lm-actions lm-actions-inline">
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_reindex">${icon('db')}<span>전체 색인</span></button>
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_embed_test">${icon('plug')}<span>임베딩 테스트</span></button>
@@ -653,7 +656,7 @@ const BUNDLE_META_KEY = 'long_memory_bundle';
 // Not per-bot: the master switch, UI state, learned model quirks, the user's saved prompt styles,
 // and the embedding setup (switching models per chat would make every index rebuild).
 const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'reasoningRefused', 'softenMigrated', 'userStyles',
-    'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
+    'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'relayUrl', 'relayKey', 'relayGoogleKey', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
 
 function bundleKeys() {
     return Object.keys(defaultSettings).filter(k => !BUNDLE_SKIP.has(k));
@@ -951,6 +954,13 @@ async function openBundles() {
     await new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
+// The relay's three fields only matter when that source is chosen (a settings search still finds them).
+function syncRelayFields(root = document.getElementById('lm_settings')) {
+    const off = getSettings().embedSource !== 'vertex_relay';
+    root?.querySelectorAll('[data-lm-setting="relayUrl"], [data-lm-setting="relayKey"], [data-lm-setting="relayGoogleKey"]')
+        .forEach(el => el.closest('.lm-field')?.classList.toggle('lm-relay-off', off));
+}
+
 function bindSettings(root) {
     const s = getSettings();
     const { saveSettingsDebounced } = ctx();
@@ -973,11 +983,13 @@ function bindSettings(root) {
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
             if (key === 'bgCompress') { syncBgMenus(); closeQuickMenu(); }
+            if (key === 'embedSource') syncRelayFields(root);
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
         }
     });
+    syncRelayFields(root);
     bindSettingsSearch(root);
     const showAll = root.querySelector('#lm_showall');
     if (showAll) {

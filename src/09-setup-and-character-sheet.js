@@ -78,7 +78,7 @@ const RECOMMENDED_KEEP = new Set(['enabled', 'profileId', 'fallbackProfileId', '
     'softenSensitive', 'includePreset', 'systemAsUser', 'memoryReasoning', 'reasoningRefused',
     'prompts', 'promptStyle', 'userStyles', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill', 'extraRules',
     'bannedWords', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase', 'loreBooks',
-    'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'statusPattern',
+    'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'relayUrl', 'relayKey', 'relayGoogleKey', 'statusPattern',
     'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'quickButton', 'injectMode']);
 
 function recommendedChanges(s = getSettings()) {

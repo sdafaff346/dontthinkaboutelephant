@@ -73,6 +73,7 @@ const EMBED_SOURCES = {
     chutes: 'Chutes',
     nanogpt: 'NanoGPT',
     voyage: 'Voyage AI',
+    vertex_relay: 'Vertex AI (클라우드플레어 중계)',
     siliconflow: 'SiliconFlow',
     workers_ai: 'Cloudflare Workers AI',
     extras: 'Extras',
@@ -144,6 +145,9 @@ const defaultSettings = Object.freeze({
     embedModel: '',
     embedApiUrl: '',
     voyageApiKey: '',
+    relayUrl: '',
+    relayKey: '',
+    relayGoogleKey: '',
     vectorThreshold: 20,
     queryTimeoutMs: 4000,
     indexRawMessages: true,
@@ -4348,6 +4352,7 @@ function insertBatchSize(body) {
     if (body.source === 'vertexai' && /^gemini-embedding/.test(body.model || '')) return 1;
     if (body.source === 'palm' || body.source === 'vertexai') return 10;
     if (body.source === 'voyage') return 32;
+    if (body.source === 'vertex_relay') return /^gemini-embedding/.test(body.model || '') ? 1 : 10;
     return 50;
 }
 
@@ -4367,6 +4372,7 @@ function vectorHint(body, status) {
         case 'palm': return `Google AI Studio${model} 임베딩이 실패했어요. ① ST의 API 연결 → Chat Completion → Google AI Studio에 키가 저장돼 있는지 ② 무료 키라면 분당·하루 한도를 넘었을 수 있어요(잠시 뒤 자동으로 이어서 색인해요).`;
         case 'vertexai': return `Vertex AI${model} 임베딩이 실패했어요. ST의 API 연결 → Vertex AI에서 인증(Express 키 또는 서비스 계정), 지역, 프로젝트 ID가 맞는지 확인해주세요. 지역은 us-central1을 추천해요.`;
         case 'voyage': return voyageHint(model);
+        case 'vertex_relay': return relayHint(model);
         case 'transformers': return '로컬 임베딩 모델을 처음 내려받는 중이거나 실패했어요. ST 서버 콘솔을 확인하고 잠시 뒤 다시 시도해주세요.';
         case 'ollama': case 'llamacpp': case 'vllm': return `${EMBED_LABEL(src)} 서버가 켜져 있는지, 주소와 임베딩 모델 이름${model}이 맞는지 확인해주세요.`;
         default: return `${EMBED_LABEL(src)}${model} 임베딩이 실패했어요. ST의 API 연결 화면에 그 서비스 키가 저장돼 있는지, 모델 이름이 맞는지 확인해주세요.`;
@@ -4454,6 +4460,7 @@ function vectorBody(extra = {}) {
     if (modelKeys[source]) body.model = override || vs[modelKeys[source]] || undefined;
     if (source === 'palm' || source === 'vertexai') body.model = googleEmbedModel(source, body.model);
     if (source === 'voyage') body.model = override || VOYAGE_DEFAULT_MODEL;
+    if (source === 'vertex_relay') body.model = override.replace(/^models\//, '') || RELAY_DEFAULT_MODEL;
     if (['ollama', 'llamacpp', 'vllm'].includes(source)) {
         body.apiUrl = s.embedApiUrl.trim()
             || (vs.use_alt_endpoint ? vs.alt_endpoint_url : c.textCompletionSettings?.server_urls?.[source]);
@@ -4569,6 +4576,177 @@ async function voyageWireBody(path, body, signal) {
     return wire;
 }
 
+// ---------------------------------------------------------------- Vertex AI through a Cloudflare relay
+// DreamLand's Cloudflare relay (relay/cloudflare) passes Vertex AI calls on from a worker placed
+// in a chosen region: https://<worker>/<region>/<RELAY_KEY>/v1/... Its OpenAI-style /v1 path has
+// no embeddings, and the pass-through path adds no Google key, so the browser sends its own
+// (service account JSON or Express API key). On 429 the next region is tried, in the order the
+// worker's /health lists. Vectors are stored like Voyage's (webllm, folder vertexrelay_<model>).
+const RELAY_DEFAULT_MODEL = 'text-multilingual-embedding-002';
+const RELAY_LOCATION = 'us-central1';
+const RELAY_REGIONS = ['enam', 'wnam', 'weur', 'eeur', 'sam', 'oc', 'apac'];
+const RELAY_HINTS = new Set([...RELAY_REGIONS, 'apac-ne', 'apac-se', 'afr', 'me']);
+const relayState = { base: '', regions: null, start: 0, token: null };
+
+class RelayError extends Error {
+    constructor(message, status = 0, kind = '') {
+        super(message);
+        this.status = status;
+        this.kind = kind;
+    }
+}
+
+function relayHint(model = '') {
+    return `Vertex AI 중계${model} 임베딩이 실패했어요. ① 중계 주소(…workers.dev)와 RELAY_KEY가 맞는지 ② 구글 키 칸에 서비스 계정 JSON 통째로나 Vertex Express 키가 들어 있는지 ③ 브라우저에서 …workers.dev/health 가 열리는지 확인해주세요.`;
+}
+
+// Whatever the user pasted (…workers.dev/v1, /health, /enam/<key>) comes down to the worker's origin.
+function relayBase() {
+    let url = String(getSettings().relayUrl || '').trim();
+    if (!url) return '';
+    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    try { return new URL(url).origin; } catch { return ''; }
+}
+
+async function relayRegions(base, signal) {
+    if (relayState.base === base && relayState.regions) return relayState.regions;
+    let regions = RELAY_REGIONS;
+    try {
+        const response = await fetch(`${base}/health`, { signal });
+        const list = response.ok ? (await response.json())?.regions : null;
+        const known = Array.isArray(list) ? list.filter(r => RELAY_HINTS.has(r)) : [];
+        if (known.length) regions = known;
+    } catch (err) {
+        if (signal?.aborted) throw err;
+    }
+    Object.assign(relayState, { base, regions, start: 0 });
+    return regions;
+}
+
+function relayCredential() {
+    const raw = String(getSettings().relayGoogleKey || '').trim();
+    if (!raw) throw new RelayError('구글 키가 없어요. 설정 → 회상 → 임베딩의 "중계용 구글 키"에 서비스 계정 JSON 통째로나 Vertex Express 키를 넣어 주세요.', 401, 'nokey');
+    if (!raw.startsWith('{')) return { key: raw };
+    let sa;
+    try { sa = JSON.parse(raw); } catch { throw new RelayError('서비스 계정 JSON이 깨졌어요. 파일 내용을 처음 { 부터 끝 } 까지 통째로 붙여 넣어 주세요.', 400, 'badjson'); }
+    if (!sa?.client_email || !sa?.private_key || !sa?.project_id) throw new RelayError('서비스 계정 JSON에 client_email · private_key · project_id 가 없어요.', 400, 'badjson');
+    return { sa };
+}
+
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+// Service account -> access token, signed in the browser and kept until a minute before it expires.
+async function relayAccessToken(sa, signal) {
+    const hit = relayState.token;
+    if (hit && hit.email === sa.client_email && hit.exp - Date.now() > 60000) return hit.token;
+    if (!globalThis.crypto?.subtle) throw new RelayError('이 주소(http)에서는 브라우저가 서비스 계정 서명을 막아요. localhost나 https로 실리태번에 들어오거나, 구글 키 칸에 Vertex Express 키를 넣어 주세요.', 400, 'insecure');
+    const enc = new TextEncoder();
+    const now = Math.floor(Date.now() / 1000);
+    const aud = sa.token_uri || 'https://oauth2.googleapis.com/token';
+    const head = b64url(enc.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+    const claim = b64url(enc.encode(JSON.stringify({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform', aud, iat: now, exp: now + 3600 })));
+    let key;
+    try {
+        const pem = String(sa.private_key).replace(/\\n/g, '\n').replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+        key = await crypto.subtle.importKey('pkcs8', Uint8Array.from(atob(pem), c => c.charCodeAt(0)), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+    } catch {
+        throw new RelayError('서비스 계정 JSON의 private_key를 읽지 못했어요. 파일을 다시 통째로 붙여 넣어 주세요.', 400, 'badjson');
+    }
+    const sig = b64url(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(`${head}.${claim}`)));
+    let response;
+    try {
+        response = await fetch(aud, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${head}.${claim}.${sig}`,
+            signal,
+        });
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        throw new RelayError('구글 로그인 서버(oauth2.googleapis.com)에 연결하지 못했어요.', 0);
+    }
+    const json = await response.json().catch(() => ({}));
+    if (!response.ok || !json.access_token) {
+        throw new RelayError(`서비스 계정으로 구글에 로그인하지 못했어요: ${String(json.error_description || json.error || response.status).slice(0, 200)}`, 401, 'auth');
+    }
+    relayState.token = { email: sa.client_email, token: json.access_token, exp: Date.now() + (json.expires_in || 3600) * 1000 };
+    return json.access_token;
+}
+
+// A slow answer arrives as 200 + spaces + the real body, so the status is read from the body too.
+function relayOutcome(status, text) {
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* not JSON */ }
+    const errObj = (Array.isArray(json) ? json[0] : json)?.error;
+    if (status >= 200 && status < 300 && !errObj) return { ok: true, json };
+    const code = Number(errObj?.code) || (status >= 200 && status < 300 ? 500 : status);
+    const message = typeof errObj === 'string' ? errObj : String(errObj?.message || text || '').trim().slice(0, 300);
+    const busy = code === 429 || code === 503 || /RESOURCE_EXHAUSTED|UNAVAILABLE/.test(String(errObj?.status || ''));
+    return { ok: false, code: busy && code !== 503 ? 429 : code, busy, message, relayForbidden: errObj === 'forbidden' };
+}
+
+// texts -> vectors, in the same order. inputType is 'query' for searches, 'document' for the index.
+async function relayEmbed(texts, model, inputType, signal = null) {
+    const base = relayBase();
+    if (!base) throw new RelayError('중계 주소가 없어요. 설정 → 회상 → 임베딩의 "중계 주소"에 https://…workers.dev/v1 을 넣어 주세요.', 400, 'nourl');
+    const relayKey = String(getSettings().relayKey || '').trim();
+    if (!relayKey) throw new RelayError('RELAY_KEY가 없어요. 설정 → 회상 → 임베딩의 "RELAY_KEY" 칸에 워커에 넣은 암호를 넣어 주세요.', 401, 'nokey');
+    if (/[\/?#\s%]/.test(relayKey)) throw new RelayError('RELAY_KEY에 / ? # % 나 빈칸이 있으면 주소에 넣을 수 없어요. 워커의 RELAY_KEY를 영문·숫자로 바꿔 주세요.', 400, 'badkey');
+    const cred = relayCredential();
+    const regions = await relayRegions(base, signal);
+    const path = cred.sa
+        ? `/v1/projects/${encodeURIComponent(cred.sa.project_id)}/locations/${RELAY_LOCATION}/publishers/google/models/${encodeURIComponent(model)}:predict`
+        : `/v1/publishers/google/models/${encodeURIComponent(model)}:predict`;
+    const taskType = inputType === 'query' ? 'RETRIEVAL_QUERY' : 'RETRIEVAL_DOCUMENT';
+    const payload = JSON.stringify({ instances: texts.map(content => ({ content, task_type: taskType })) });
+    let last = null;
+    for (let step = 0; step < regions.length; step++) {
+        const at = (relayState.start + step) % regions.length;
+        const headers = { 'Content-Type': 'application/json' };
+        if (cred.sa) headers.Authorization = `Bearer ${await relayAccessToken(cred.sa, signal)}`;
+        else headers['x-goog-api-key'] = cred.key;
+        let response;
+        try {
+            response = await fetch(`${base}/${regions[at]}/${relayKey}${path}`, { method: 'POST', headers, body: payload, signal });
+        } catch (err) {
+            if (signal?.aborted) throw err;
+            throw new RelayError('중계 워커에 연결하지 못했어요. 주소가 맞는지, 브라우저에서 …workers.dev/health 가 열리는지 확인해주세요.', 0, 'unreachable');
+        }
+        const out = relayOutcome(response.status, await response.text());
+        if (out.ok) {
+            const preds = Array.isArray(out.json?.predictions) ? out.json.predictions : [];
+            const vectors = preds.map(p => p?.embeddings?.values);
+            if (vectors.length !== texts.length || vectors.some(v => !Array.isArray(v))) throw new RelayError('Vertex AI가 임베딩을 돌려주지 않았어요.', 502);
+            relayState.start = at;
+            return vectors;
+        }
+        if (out.busy) {
+            last = out;
+            console.warn(LOG_PREFIX, `relay ${regions[at]} busy (${out.code}), trying the next region`);
+            continue;
+        }
+        if (out.relayForbidden) throw new RelayError('중계가 RELAY_KEY를 받지 않았어요 (403). 워커의 RELAY_KEY와 같은 값을 넣어 주세요.', 403, 'relaykey');
+        if (out.code === 401 && cred.sa) relayState.token = null;
+        throw new RelayError(`Vertex AI 중계 임베딩 실패 (HTTP ${out.code})${out.message ? `: ${out.message}` : ''}`, out.code);
+    }
+    relayState.start = 0;
+    throw new RelayError(`중계 지역 ${regions.length}곳이 모두 붐벼요 (429). 잠시 뒤 다시 해 볼게요.${last?.message ? ` ${last.message.slice(0, 120)}` : ''}`, 429, 'busy');
+}
+
+async function relayWireBody(path, body, signal) {
+    const model = String(body.model || RELAY_DEFAULT_MODEL);
+    const wire = { ...body, source: 'webllm', model: `vertexrelay_${model}` };
+    if (path === 'insert') {
+        const texts = (body.items || []).map(x => x.text);
+        const vectors = texts.length ? await relayEmbed(texts, model, 'document', signal) : [];
+        wire.embeddings = Object.fromEntries(texts.map((text, i) => [text, vectors[i]]));
+    } else if (path === 'query') {
+        const [vector] = await relayEmbed([String(body.searchText || '')], model, 'query', signal);
+        wire.embeddings = { [String(body.searchText || '')]: vector };
+    }
+    return wire;
+}
+
 class VectorError extends Error {
     constructor(path, status, body) {
         super(`벡터 ${path} 실패 (HTTP ${status})`);
@@ -4593,12 +4771,18 @@ async function vectorRequest(path, body, signal = null, { retries = 0, shouldSto
         if (local) { try { localStorage.setItem(LOCAL_EMBED_PENDING, embedSignature()); } catch { /* ignore */ } }
         try {
             let wire = body;
-            if (body?.source === 'voyage') {
+            if (body?.source === 'voyage' || body?.source === 'vertex_relay') {
                 try {
-                    wire = await voyageWireBody(path, body, signal);
+                    wire = body.source === 'voyage' ? await voyageWireBody(path, body, signal) : await relayWireBody(path, body, signal);
                 } catch (err) {
-                    if (signal?.aborted || !(err instanceof VoyageError)) throw err;
-                    lastErr = Object.assign(new Error(err.message), { status: err.status, hint: voyageHint(body.model ? ` (${body.model})` : '') });
+                    if (signal?.aborted || !(err instanceof VoyageError || err instanceof RelayError)) throw err;
+                    const model = body.model ? ` (${body.model})` : '';
+                    lastErr = body.source === 'voyage'
+                        ? Object.assign(new Error(err.message), { status: err.status, hint: voyageHint(model) })
+                        // A relay error that already names the one thing to fix is shown on its own.
+                        : err.kind
+                            ? Object.assign(new Error(`Vertex AI 중계${model} 임베딩 실패`), { status: err.status, hint: err.message })
+                            : Object.assign(new Error(err.message), { status: err.status, hint: relayHint(model) });
                     // A wrong key or model will not fix itself; rate limits and server errors may.
                     if (err.status >= 400 && err.status < 500 && err.status !== 429) break;
                     continue;
@@ -6961,7 +7145,7 @@ const RECOMMENDED_KEEP = new Set(['enabled', 'profileId', 'fallbackProfileId', '
     'softenSensitive', 'includePreset', 'systemAsUser', 'memoryReasoning', 'reasoningRefused',
     'prompts', 'promptStyle', 'userStyles', 'promptSystemPrefix', 'promptUserPrefix', 'promptUserSuffix', 'promptPrefill', 'extraRules',
     'bannedWords', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase', 'loreBooks',
-    'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'statusPattern',
+    'vectorEnabled', 'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'relayUrl', 'relayKey', 'relayGoogleKey', 'statusPattern',
     'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'quickButton', 'injectMode']);
 
 function recommendedChanges(s = getSettings()) {
@@ -9725,7 +9909,7 @@ async function openExportMenu(getData) {
                 downloadFile(`elephant-lorebook-${name}.json`, JSON.stringify(buildWorldInfo(memory), null, 2));
                 break;
             case 'settings':
-                downloadFile('elephant-settings.json', JSON.stringify({ type: 'dont-think-of-elephant-settings', version: 1, settings: { ...getSettings(), voyageApiKey: '' } }, null, 2));
+                downloadFile('elephant-settings.json', JSON.stringify({ type: 'dont-think-of-elephant-settings', version: 1, settings: { ...getSettings(), voyageApiKey: '', relayKey: '', relayGoogleKey: '' } }, null, 2));
                 break;
         }
     });
@@ -9735,7 +9919,7 @@ async function openExportMenu(getData) {
 function applyImportedSettings(data) {
     const s = getSettings();
     for (const key of Object.keys(defaultSettings)) {
-        if (key === 'voyageApiKey' && !data.settings?.[key]) continue; // exports leave the key out
+        if (['voyageApiKey', 'relayKey', 'relayGoogleKey'].includes(key) && !data.settings?.[key]) continue; // exports leave the keys out
         if (Object.hasOwn(data.settings || {}, key)) s[key] = data.settings[key];
     }
     ctx().saveSettingsDebounced();
@@ -9774,6 +9958,7 @@ function syncSettingInputs() {
     });
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
+    syncRelayFields(root);
 }
 
 // ---------------------------------------------------------------- questions about the story
@@ -9834,7 +10019,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.5.3';
+const EXT_VERSION = '2.5.4';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12097,9 +12282,12 @@ function settingsHtml() {
           ${checkRow('autoIndex', '자동 색인', '압축하거나 기억이 바뀔 때마다 알아서 색인을 맞춰요. 끄면 "전체 색인" 버튼을 누를 때만 색인해요 (이미 만든 색인으로 검색은 계속돼요)')}
           ${checkRow('indexAllMessages', '숨긴 메시지까지 전부 색인', '요약 여부와 상관없이, 숨김 처리된 메시지까지 모든 원본 대사를 검색 대상에 넣어요 (최근 원본은 빼고)')}
           ${group('임베딩', '의미 검색에 쓸 모델')}
-          ${selectRow('embedSource', '임베딩 소스', selectOptions(EMBED_SOURCES, s.embedSource), s.embedSource, 'API 키는 ST의 API 연결 화면에 저장된 것을 써요. Voyage AI만 아래 "Voyage API 키" 칸에 넣어요')}
-          ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요', '예: gemini-embedding-001')}
+          ${selectRow('embedSource', '임베딩 소스', selectOptions(EMBED_SOURCES, s.embedSource), s.embedSource, 'API 키는 ST의 API 연결 화면에 저장된 것을 써요. Voyage AI와 Vertex AI(클라우드플레어 중계)는 아래 칸에 넣어요')}
+          ${textRow('embedModel', '임베딩 모델', '비우면 ST 벡터 저장소 설정을 따라가요. Google AI Studio는 gemini-embedding-001, Vertex는 text-embedding-005가 안정적이에요. NanoGPT는 한국어에 강한 BAAI/bge-m3를 권해요. Voyage AI는 비우면 voyage-3.5 (한국어 포함 다국어), 더 정확하게는 voyage-3-large예요. Vertex 중계는 비우면 text-multilingual-embedding-002 (한국어 포함 다국어)예요', '예: gemini-embedding-001')}
           ${passwordRow('voyageApiKey', 'Voyage API 키', 'Voyage AI를 고를 때만 써요. ST에는 Voyage 키 칸이 없어서 이 확장 설정에 저장돼요 (설정 내보내기에는 빠져요)', 'pa-...')}
+          ${textRow('relayUrl', '중계 주소', '드림랜드 클라우드플레어 중계 워커 주소예요. 채팅에 쓰는 …workers.dev/v1 을 그대로 붙여도 돼요. 429가 나면 미국 동부 → 미국 서부 → 서유럽 → … → 아시아 순으로 다음 지역에서 다시 보내요', 'https://dreamland-relay.내계정.workers.dev/v1')}
+          ${passwordRow('relayKey', 'RELAY_KEY', '워커 → 설정 → 변수 및 비밀에 넣은 RELAY_KEY예요 (설정 내보내기에는 빠져요)', 'RELAY_KEY')}
+          ${passwordRow('relayGoogleKey', '중계용 구글 키', '서비스 계정 JSON 통째로, 또는 Vertex Express API 키. 이 길에서는 워커에 넣은 API_1을 쓰지 못해서 여기에도 넣어야 해요. 확장 설정에만 저장되고 내보내기에는 빠져요', '{ "type": "service_account", … } 또는 AQ.…')}
           <div class="lm-actions lm-actions-inline">
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_reindex">${icon('db')}<span>전체 색인</span></button>
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_embed_test">${icon('plug')}<span>임베딩 테스트</span></button>
@@ -12338,7 +12526,7 @@ const BUNDLE_META_KEY = 'long_memory_bundle';
 // Not per-bot: the master switch, UI state, learned model quirks, the user's saved prompt styles,
 // and the embedding setup (switching models per chat would make every index rebuild).
 const BUNDLE_SKIP = new Set(['enabled', 'uiSettingsOpen', 'uiShowAll', 'setupDone', 'webFont', 'reasoningRefused', 'softenMigrated', 'userStyles',
-    'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
+    'embedSource', 'embedModel', 'embedApiUrl', 'voyageApiKey', 'relayUrl', 'relayKey', 'relayGoogleKey', 'bundles', 'bundleByChar', 'activeBundle', 'bundleBase']);
 
 function bundleKeys() {
     return Object.keys(defaultSettings).filter(k => !BUNDLE_SKIP.has(k));
@@ -12636,6 +12824,13 @@ async function openBundles() {
     await new c.Popup(root, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
 }
 
+// The relay's three fields only matter when that source is chosen (a settings search still finds them).
+function syncRelayFields(root = document.getElementById('lm_settings')) {
+    const off = getSettings().embedSource !== 'vertex_relay';
+    root?.querySelectorAll('[data-lm-setting="relayUrl"], [data-lm-setting="relayKey"], [data-lm-setting="relayGoogleKey"]')
+        .forEach(el => el.closest('.lm-field')?.classList.toggle('lm-relay-off', off));
+}
+
 function bindSettings(root) {
     const s = getSettings();
     const { saveSettingsDebounced } = ctx();
@@ -12658,11 +12853,13 @@ function bindSettings(root) {
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
             if (key === 'bgCompress') { syncBgMenus(); closeQuickMenu(); }
+            if (key === 'embedSource') syncRelayFields(root);
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
         }
     });
+    syncRelayFields(root);
     bindSettingsSearch(root);
     const showAll = root.querySelector('#lm_showall');
     if (showAll) {

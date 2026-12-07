@@ -496,7 +496,7 @@ async function openExportMenu(getData) {
                 downloadFile(`elephant-lorebook-${name}.json`, JSON.stringify(buildWorldInfo(memory), null, 2));
                 break;
             case 'settings':
-                downloadFile('elephant-settings.json', JSON.stringify({ type: 'dont-think-of-elephant-settings', version: 1, settings: { ...getSettings(), voyageApiKey: '' } }, null, 2));
+                downloadFile('elephant-settings.json', JSON.stringify({ type: 'dont-think-of-elephant-settings', version: 1, settings: { ...getSettings(), voyageApiKey: '', relayKey: '', relayGoogleKey: '' } }, null, 2));
                 break;
         }
     });
@@ -506,7 +506,7 @@ async function openExportMenu(getData) {
 function applyImportedSettings(data) {
     const s = getSettings();
     for (const key of Object.keys(defaultSettings)) {
-        if (key === 'voyageApiKey' && !data.settings?.[key]) continue; // exports leave the key out
+        if (['voyageApiKey', 'relayKey', 'relayGoogleKey'].includes(key) && !data.settings?.[key]) continue; // exports leave the keys out
         if (Object.hasOwn(data.settings || {}, key)) s[key] = data.settings[key];
     }
     ctx().saveSettingsDebounced();
@@ -545,6 +545,7 @@ function syncSettingInputs() {
     });
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
+    syncRelayFields(root);
 }
 
 // ---------------------------------------------------------------- questions about the story
