@@ -632,7 +632,7 @@ function trimLedger(memory, share = 0.4, { deep = false, deepest = false, last =
     const movable = (e) => e.importance < 5 || deepest || (deep && (e.updatedAt ?? -1) < oldFrom);
     const shielded = (e) => (!deepest || last) && ['character', 'relation'].includes(e.cat) && mentionsPresent(e) && !(last && e.importance < 5);
     const candidates = memory.ledger.entries
-        .filter(e => !e.pinned && e.cat !== 'note' && movable(e) && e.status !== 'closed'
+        .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && movable(e) && e.status !== 'closed'
             && (e.updatedAt ?? -1) < recentFrom && !shielded(e))
         .sort((a, b) => (a.importance - b.importance) || ((a.updatedAt ?? -1) - (b.updatedAt ?? -1)));
     let moved = 0;
@@ -839,7 +839,7 @@ function pruneLedger(memory) {
     const s = getSettings();
     const before = memory.ledger.entries.length;
     memory.ledger.entries = memory.ledger.entries.filter(e => {
-        if (e.pinned) return true;
+        if (e.pinned || e.manual) return true;
         const stale = memory.cursor - (e.updatedAt ?? memory.cursor) > s.staleAfter;
         const drop = (e.status === 'closed' && e.importance <= 2) || (e.importance <= 1 && stale);
         if (drop) {

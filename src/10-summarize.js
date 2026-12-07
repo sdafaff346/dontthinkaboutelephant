@@ -337,7 +337,7 @@ function applyLedgerOps(memory, ops, atIndex) {
             existing.status = 'closed';
             existing.updatedAt = atIndex;
             applied++;
-        } else if (kind === 'delete' && existing && !existing.pinned) {
+        } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual) {
             archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
             entries.splice(entries.indexOf(existing), 1);
             applied++;

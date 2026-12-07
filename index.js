@@ -8434,7 +8434,7 @@ function applyLedgerOps(memory, ops, atIndex) {
             existing.status = 'closed';
             existing.updatedAt = atIndex;
             applied++;
-        } else if (kind === 'delete' && existing && !existing.pinned) {
+        } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual) {
             archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
             entries.splice(entries.indexOf(existing), 1);
             applied++;
@@ -10317,7 +10317,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.6.3';
+const EXT_VERSION = '2.6.4';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -11605,7 +11605,7 @@ function trimLedger(memory, share = 0.4, { deep = false, deepest = false, last =
     const movable = (e) => e.importance < 5 || deepest || (deep && (e.updatedAt ?? -1) < oldFrom);
     const shielded = (e) => (!deepest || last) && ['character', 'relation'].includes(e.cat) && mentionsPresent(e) && !(last && e.importance < 5);
     const candidates = memory.ledger.entries
-        .filter(e => !e.pinned && e.cat !== 'note' && movable(e) && e.status !== 'closed'
+        .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && movable(e) && e.status !== 'closed'
             && (e.updatedAt ?? -1) < recentFrom && !shielded(e))
         .sort((a, b) => (a.importance - b.importance) || ((a.updatedAt ?? -1) - (b.updatedAt ?? -1)));
     let moved = 0;
@@ -11812,7 +11812,7 @@ function pruneLedger(memory) {
     const s = getSettings();
     const before = memory.ledger.entries.length;
     memory.ledger.entries = memory.ledger.entries.filter(e => {
-        if (e.pinned) return true;
+        if (e.pinned || e.manual) return true;
         const stale = memory.cursor - (e.updatedAt ?? memory.cursor) > s.staleAfter;
         const drop = (e.status === 'closed' && e.importance <= 2) || (e.importance <= 1 && stale);
         if (drop) {
@@ -19430,6 +19430,8 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             e.value = f.value || e.value || f.key;
             e.importance = f.importance;
             e.type = f.type;
+            // Added or edited by hand: the summary and the memory clean-up no longer remove it.
+            e.manual = true;
             if (normName(f.holder) !== normName(before)) {
                 if (f.holder) e.trail = [...(e.trail || []), { from: before, to: f.holder, how: '', at, manual: true }].slice(-12);
                 e.holder = f.holder;

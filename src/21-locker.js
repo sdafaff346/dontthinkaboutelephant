@@ -801,6 +801,8 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             e.value = f.value || e.value || f.key;
             e.importance = f.importance;
             e.type = f.type;
+            // Added or edited by hand: the summary and the memory clean-up no longer remove it.
+            e.manual = true;
             if (normName(f.holder) !== normName(before)) {
                 if (f.holder) e.trail = [...(e.trail || []), { from: before, to: f.holder, how: '', at, manual: true }].slice(-12);
                 e.holder = f.holder;
