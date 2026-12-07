@@ -337,6 +337,7 @@ function settingsHtml() {
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
+            ${checkRow('keepAwake', '긴 작업 중 화면 켜 두기', '압축처럼 오래 걸리는 작업이 도는 동안만 휴대폰·태블릿 화면이 꺼지지 않게 해요. 끝나면 바로 풀려요. 지원하지 않는 브라우저에서는 아무 일도 안 해요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -1275,6 +1276,7 @@ function setProgress(text, { toast = true } = {}) {
         el.classList.toggle('active', !!text);
     }
     if (toast || !text) jobToast(text);
+    keepAwake(!!text);
     renderLive();
 }
 

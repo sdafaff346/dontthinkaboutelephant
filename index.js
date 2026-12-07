@@ -172,6 +172,7 @@ const defaultSettings = Object.freeze({
     quickButton: true,
     bgCompress: true,
     webFont: false,
+    keepAwake: true,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -10317,7 +10318,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.6.4';
+const EXT_VERSION = '2.6.5';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12505,6 +12506,7 @@ function settingsHtml() {
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
+            ${checkRow('keepAwake', '긴 작업 중 화면 켜 두기', '압축처럼 오래 걸리는 작업이 도는 동안만 휴대폰·태블릿 화면이 꺼지지 않게 해요. 끝나면 바로 풀려요. 지원하지 않는 브라우저에서는 아무 일도 안 해요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -13443,6 +13445,7 @@ function setProgress(text, { toast = true } = {}) {
         el.classList.toggle('active', !!text);
     }
     if (toast || !text) jobToast(text);
+    keepAwake(!!text);
     renderLive();
 }
 
@@ -20125,6 +20128,80 @@ function collectHooks(root, memory) {
     return [...kept, ...added].filter(h => h && h.text);
 }
 
+// ---------------------------------------------------------------- keep the screen on (v2.6.5)
+// A phone turns its screen off during a long compress and the browser then pauses the page, so
+// the job stalls until the user comes back. While a job shows progress, ask the browser to keep
+// the screen on, and let go as soon as it ends. Browsers without the Wake Lock API are skipped.
+let awakeLock = null;
+let awakeAsking = false;
+
+async function keepAwake(on) {
+    const wl = globalThis.navigator?.wakeLock;
+    if (!on || !getSettings().keepAwake) {
+        const lock = awakeLock;
+        awakeLock = null;
+        if (lock) { try { await lock.release(); } catch { /* already released */ } }
+        return false;
+    }
+    if (!wl || typeof wl.request !== 'function' || awakeLock || awakeAsking) return !!awakeLock;
+    if (globalThis.document?.visibilityState && document.visibilityState !== 'visible') return false;
+    awakeAsking = true;
+    try {
+        const lock = await wl.request('screen');
+        // The job may have ended while the browser answered.
+        if (!activity.progress) { try { await lock.release(); } catch { /* ignore */ } return false; }
+        awakeLock = lock;
+        lock.addEventListener?.('release', () => { if (awakeLock === lock) awakeLock = null; });
+        return true;
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'screen wake lock refused', err);
+        return false;
+    } finally {
+        awakeAsking = false;
+    }
+}
+
+// The browser drops the lock when the tab is hidden; take it again on return if a job still runs.
+function watchAwake() {
+    if (typeof document?.addEventListener !== 'function') return;
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && activity.progress) keepAwake(true);
+    });
+}
+
+// ---------------------------------------------------------------- read-only access (v2.6.5)
+// Other scripts (JS-Slash-Runner, Tavern Helper, other extensions) can read the memory of the
+// open chat. Everything handed out is a copy, so nothing outside can change the memory.
+const READ_API_NAME = 'Elephant';
+
+function readApiMemory() {
+    const memory = getMemory(false);
+    if (!memory) return null;
+    const { history, ...rest } = memory;
+    return structuredClone(rest);
+}
+
+function exposeReadApi() {
+    const api = Object.freeze({
+        version: EXT_VERSION,
+        // The whole memory of the open chat (no undo history), or null when there is none.
+        getMemory: () => readApiMemory(),
+        // The fact sheet: [{ cat, key, value, status, knownBy, ... }].
+        getLedger: () => readApiMemory()?.ledger?.entries ?? [],
+        // "지금까지의 이야기".
+        getSaga: () => getMemory(false)?.saga?.text ?? '',
+        // What goes to the AI now: core memory, current-state reminder, last recall.
+        getPromptText: () => ({ main: macroTexts.main || '', anchor: macroTexts.anchor || '', recall: macroTexts.recall || '' }),
+        // A compress or other job is running.
+        isBusy: () => !!activity.progress,
+    });
+    try {
+        Object.defineProperty(globalThis, READ_API_NAME, { value: api, configurable: true, enumerable: false, writable: false });
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'read api not exposed', err);
+    }
+    return api;
+}
 // ---------------------------------------------------------------- slash commands
 
 function registerCommands() {
@@ -21707,6 +21784,8 @@ function guarded(label, fn) {
     try { checkLocalEmbedCrash(); } catch (err) { console.warn(LOG_PREFIX, 'local embed check failed', err); }
     const { eventSource, event_types } = ctx();
     try { loadFont(); } catch { /* cosmetic only */ }
+    try { exposeReadApi(); } catch (err) { console.warn(LOG_PREFIX, 'read api', err); }
+    try { watchAwake(); } catch (err) { console.warn(LOG_PREFIX, 'wake lock', err); }
     // Show the panel right away. Waiting only for APP_READY left it missing whenever another
     // extension or a slow network stalled SillyTavern's start-up.
     mountPanel();

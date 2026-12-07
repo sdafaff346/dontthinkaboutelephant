@@ -302,6 +302,8 @@ function guarded(label, fn) {
     try { checkLocalEmbedCrash(); } catch (err) { console.warn(LOG_PREFIX, 'local embed check failed', err); }
     const { eventSource, event_types } = ctx();
     try { loadFont(); } catch { /* cosmetic only */ }
+    try { exposeReadApi(); } catch (err) { console.warn(LOG_PREFIX, 'read api', err); }
+    try { watchAwake(); } catch (err) { console.warn(LOG_PREFIX, 'wake lock', err); }
     // Show the panel right away. Waiting only for APP_READY left it missing whenever another
     // extension or a slow network stalled SillyTavern's start-up.
     mountPanel();

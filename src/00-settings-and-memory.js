@@ -172,6 +172,7 @@ const defaultSettings = Object.freeze({
     quickButton: true,
     bgCompress: true,
     webFont: false,
+    keepAwake: true,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
