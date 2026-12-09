@@ -3299,11 +3299,15 @@
     .lm-root .lm-locker-types > * { flex: none; }
 }
 
-/* 기억장 탭 11개: 3줄 → 2줄 (6칸 격자) */
-.lm-manager .lm-tabs-line { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; }
-.lm-manager .lm-tabs-line .lm-tab { justify-content: center; min-width: 0; padding: 9px 2px 8px; gap: 4px; white-space: nowrap; letter-spacing: -0.01em; }
+/* 기억장 탭 11개: 칸 너비를 고정하지 않고 글자 길이만큼 차지하게 (창이 좁거나 숫자가 커도 옆 탭과 겹치지 않게) */
+.lm-manager .lm-tabs-line { display: flex; flex-wrap: wrap; gap: 2px; }
+.lm-manager .lm-tabs-line .lm-tab { justify-content: center; min-width: 0; padding: 9px 7px 8px; gap: 4px; white-space: nowrap; letter-spacing: -0.01em; }
 @media (max-width: 600px) {
-    .lm-manager .lm-tabs-line { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 4px; }
+    .lm-manager .lm-tabs-line { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 4px; }
+    /* 숫자는 아이콘 옆 같은 줄에 (모서리에 띄우면 세 자리 숫자가 아이콘을 덮어서) */
+    .lm-manager .lm-tabs-line .lm-tab { display: grid; grid-template-columns: auto auto; align-items: center; }
+    .lm-manager .lm-tabs-line .lm-tab > span:not(.lm-count) { grid-column: 1 / -1; grid-row: 2; }
+    .lm-manager .lm-tabs-line .lm-count { position: static; }
     .lm-manager .lm-tabs-line .lm-tab { padding: 7px 2px 6px; gap: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
