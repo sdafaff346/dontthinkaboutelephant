@@ -288,9 +288,12 @@ function macroValue(which) {
 
 function registerMacros() {
     const c = ctx();
+    // With the experimental macro engine off, SillyTavern reads only the old list, so a macro put
+    // only in the new registry stays in the prompt as raw {{elephantMemory}} (v2.7.4).
+    const newEngine = c.powerUserSettings?.experimental_macro_engine !== false;
     for (const [name, [which, description]] of Object.entries(ELEPHANT_MACROS)) {
         try {
-            if (c.macros?.register) c.macros.register(name, { handler: () => macroValue(which), description, category: c.macros.category?.MISC || 'misc' });
+            if (c.macros?.register && newEngine) c.macros.register(name, { handler: () => macroValue(which), description, category: c.macros.category?.MISC || 'misc' });
             else if (c.registerMacro) c.registerMacro(name, () => macroValue(which), description);
         } catch (err) {
             console.warn(LOG_PREFIX, `macro ${name} not registered`, err);

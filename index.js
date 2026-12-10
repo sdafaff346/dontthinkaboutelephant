@@ -6112,9 +6112,12 @@ function macroValue(which) {
 
 function registerMacros() {
     const c = ctx();
+    // With the experimental macro engine off, SillyTavern reads only the old list, so a macro put
+    // only in the new registry stays in the prompt as raw {{elephantMemory}} (v2.7.4).
+    const newEngine = c.powerUserSettings?.experimental_macro_engine !== false;
     for (const [name, [which, description]] of Object.entries(ELEPHANT_MACROS)) {
         try {
-            if (c.macros?.register) c.macros.register(name, { handler: () => macroValue(which), description, category: c.macros.category?.MISC || 'misc' });
+            if (c.macros?.register && newEngine) c.macros.register(name, { handler: () => macroValue(which), description, category: c.macros.category?.MISC || 'misc' });
             else if (c.registerMacro) c.registerMacro(name, () => macroValue(which), description);
         } catch (err) {
             console.warn(LOG_PREFIX, `macro ${name} not registered`, err);
@@ -10761,7 +10764,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.3';
+const EXT_VERSION = '2.7.4';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
