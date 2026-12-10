@@ -109,18 +109,7 @@ function addWandMenu() {
         menu.appendChild(item);
     };
     make('lm_wand_compress', 'fa-feather-pointed', '코끼리: 기억 압축', () => runCompress({ all: false }));
-    make('lm_wand_bg', 'fa-layer-group', '코끼리: 백그라운드로 압축', () => startBackgroundCompress());
     make('lm_wand_manager', 'fa-book-open', '코끼리: 기억장 열기', () => openManager());
-    make('lm_wand_ask', 'fa-circle-question', '코끼리에게 묻기', () => openAsk());
-    make('lm_wand_fix', 'fa-pen-to-square', '코끼리: 말로 기억 고치기', () => fixMemoryByWords());
-    make('lm_wand_auto', 'fa-robot', '코끼리: 자동 압축 켜기/끄기', () => setAutoCompress(!getSettings().autoCompress));
-    syncBgMenus();
-}
-
-// The background compress entries follow its on/off setting.
-function syncBgMenus() {
-    const item = document.getElementById('lm_wand_bg');
-    if (item) item.style.display = getSettings().bgCompress ? '' : 'none';
 }
 
 // ---------------------------------------------------------------- chat events

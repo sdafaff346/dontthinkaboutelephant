@@ -1003,7 +1003,7 @@ function bindSettings(root) {
             if (key === 'perTaskModels') syncTaskModels(root);
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
-            if (key === 'bgCompress') { syncBgMenus(); closeQuickMenu(); }
+            if (key === 'bgCompress') closeQuickMenu();
             if (key === 'embedSource') syncRelayFields(root);
             if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
         });

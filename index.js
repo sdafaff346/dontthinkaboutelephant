@@ -10764,7 +10764,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.4';
+const EXT_VERSION = '2.7.5';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -13618,7 +13618,7 @@ function bindSettings(root) {
             if (key === 'perTaskModels') syncTaskModels(root);
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
-            if (key === 'bgCompress') { syncBgMenus(); closeQuickMenu(); }
+            if (key === 'bgCompress') closeQuickMenu();
             if (key === 'embedSource') syncRelayFields(root);
             if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
         });
@@ -22075,18 +22075,7 @@ function addWandMenu() {
         menu.appendChild(item);
     };
     make('lm_wand_compress', 'fa-feather-pointed', '코끼리: 기억 압축', () => runCompress({ all: false }));
-    make('lm_wand_bg', 'fa-layer-group', '코끼리: 백그라운드로 압축', () => startBackgroundCompress());
     make('lm_wand_manager', 'fa-book-open', '코끼리: 기억장 열기', () => openManager());
-    make('lm_wand_ask', 'fa-circle-question', '코끼리에게 묻기', () => openAsk());
-    make('lm_wand_fix', 'fa-pen-to-square', '코끼리: 말로 기억 고치기', () => fixMemoryByWords());
-    make('lm_wand_auto', 'fa-robot', '코끼리: 자동 압축 켜기/끄기', () => setAutoCompress(!getSettings().autoCompress));
-    syncBgMenus();
-}
-
-// The background compress entries follow its on/off setting.
-function syncBgMenus() {
-    const item = document.getElementById('lm_wand_bg');
-    if (item) item.style.display = getSettings().bgCompress ? '' : 'none';
 }
 
 // ---------------------------------------------------------------- chat events
