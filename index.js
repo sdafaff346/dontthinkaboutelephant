@@ -4014,7 +4014,9 @@ function freshnessLine(memory) {
 // that is writing a scene easily lets everyone act on it. Say it plainly next to the scene,
 // and name who is in the scene without knowing.
 function secretsText(memory) {
-    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => normName(x)).filter(Boolean);
+    // Names stay as written for the prompt; "Clayface (disguised as 'Leo')" still matches "Clayface".
+    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => x.trim()).filter(Boolean);
+    const bare = (x) => normName(x.replace(/[(（][^)）]*[)）]/g, ''));
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
         .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
@@ -4022,7 +4024,7 @@ function secretsText(memory) {
     if (!list.length) return '';
     const lines = list.map(e => {
         const knows = e.knownBy.map(normName);
-        const unaware = present.filter(p => !knows.includes(p));
+        const unaware = present.filter(p => !knows.includes(bare(p)));
         return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
     });
     return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it):\n${lines.join('\n')}`;
@@ -10764,7 +10766,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.5';
+const EXT_VERSION = '2.7.6';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12992,7 +12994,7 @@ function settingsHtml() {
           ${checkRow('autoCompress', '자동 압축', '꺼 두면(추천) 압축 버튼을 누를 때만 요약해요. 켜면 메시지가 아래 개수만큼 쌓일 때마다 저절로 요약해요')}
           ${numberRow('autoCompressAt', '자동 압축 시작 개수', 5, 100000, '요약 안 된 메시지가 이만큼 쌓이면 자동 압축해요')}
           ${checkRow('quickButton', '입력칸 옆 🐘 버튼', '채팅 입력칸 왼쪽에 작은 코끼리 버튼을 둬요. 누르면 압축·기억장·묻기·말로 고치기를 바로 열어요. 거슬리면 끄세요')}
-          ${checkRow('bgCompress', '백그라운드 압축', '압축을 걸어 두고 다른 채팅에서 대화할 수 있게 해요. 끄면 입력칸 옆 🐘 메뉴, 마법봉 메뉴, 전체 압축 확인 창에서 "백그라운드로"가 사라져요')}
+          ${checkRow('bgCompress', '백그라운드 압축', '압축을 걸어 두고 다른 채팅에서 대화할 수 있게 해요. 끄면 입력칸 옆 🐘 메뉴와 전체 압축 확인 창에서 "백그라운드로"가 사라져요')}
           ${numberRow('remindAt', '압축 알림 기준', 0, 100000, '자동 압축을 끈 경우, 미요약이 이만큼 쌓이면 알려줘요. 0이면 끔')}
           ${group('답변 점검', '새 답변이 기억과 맞는지 확인')}
           ${checkRow('checkContradictions', '모순 검사', '답변이 기억과 다르면 메시지 이름 옆에 ⚠ 표시를 해요')}
@@ -15117,7 +15119,7 @@ function managerHtml(memory) {
     const archive = memory.archive.slice(-100).reverse()
         .map(a => `
 <article class="lm-result lm-arch lm-item" data-archive-id="${esc(a.id)}">
-  <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
+  <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : a.from < 0 ? '원본 삭제됨' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
   <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span></p>
   <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </article>`).join('');
@@ -15609,9 +15611,9 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
         const answer = await lmInput('이 지점 이후 기억 지우기',
             `몇 번 메시지까지의 기억을 남길까요? 그 뒤를 요약한 기억은 지워요. 지금 기억은 #${memory.cursor}까지 요약돼 있어요.${suggested >= 0 ? ` 이 채팅의 메시지로는 #${suggested - 1}까지만 확인돼요 (분기한 채팅 같아요).` : ''}`, String(Math.max(0, def)));
         if (answer === null || answer === undefined || answer === false) return;
-        const n = Number(String(answer).replace(/[^0-9]/g, ''));
-        if (!String(answer).trim() || !Number.isFinite(n)) return toastr.warning('메시지 번호를 숫자로 적어 주세요.');
-        cut = n + 1;
+        const typed = String(answer).trim();
+        if (!/^#?\d+$/.test(typed)) return toastr.warning('메시지 번호를 숫자로 적어 주세요.');
+        cut = Number(typed.replace('#', '')) + 1;
     }
     if (cut > memory.cursor) return toastr.info(`기억은 #${memory.cursor}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
     const plan = planCut(memory, cut);
@@ -20768,8 +20770,13 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-cut',
         callback: async (_args, value) => {
-            const n = Number(String(value || '').replace(/[^0-9]/g, ''));
-            await runCutMemory(String(value || '').trim() && Number.isFinite(n) ? { cut: n + 1 } : {});
+            // Only a plain message number counts: "abc" used to read as #0 and "120-149" as #120149.
+            const raw = String(value || '').trim();
+            if (raw && !/^#?\d+$/.test(raw)) {
+                toastr.warning('메시지 번호를 숫자 하나로 적어 주세요. 예: /lm-cut 149', APP_NAME);
+                return '';
+            }
+            await runCutMemory(raw ? { cut: Number(raw.replace('#', '')) + 1 } : {});
             return '';
         },
         helpString: '<div>코끼리를 생각하지마: 지정한 메시지까지의 기억만 남기고 그 뒤를 요약한 기억을 지웁니다. <code>/lm-cut 149</code>는 #149까지 남겨요. 번호 없이 쓰면 물어봐요. 분기한 채팅에 원래 채팅의 뒷이야기 기억이 따라왔을 때 써요.</div>',
@@ -20826,7 +20833,11 @@ function registerCommands() {
         name: 'lm-ask',
         callback: async (_args, value) => {
             const question = String(value || '').trim();
-            if (!question || !hasChat()) return '';
+            if (!question) {
+                toastr.info('물어볼 내용을 함께 적어 주세요. 예: /lm-ask 처음 만난 게 언제지?', APP_NAME);
+                return '';
+            }
+            if (!hasChat()) return '';
             const { answer } = await askMemory(question);
             // Typed on its own the command's result goes nowhere, so show it too.
             if (answer) toastr.info(esc(answer).replace(/\n/g, '<br>'), `${APP_NAME} · ${esc(question).slice(0, 40)}`, { timeOut: 20000, extendedTimeOut: 10000, closeButton: true, escapeHtml: false });
@@ -20885,6 +20896,10 @@ function registerCommands() {
         callback: (_args, value) => {
             const s = getSettings();
             const v = String(value || '').trim().toLowerCase();
+            if (v && v !== 'on' && v !== 'off') {
+                toastr.warning('on 또는 off로 적어 주세요. 비워 두면 켜기/끄기를 바꿔요.', APP_NAME);
+                return s.autoCompress ? 'on' : 'off';
+            }
             setAutoCompress(v === 'on' ? true : v === 'off' ? false : !s.autoCompress);
             return s.autoCompress ? 'on' : 'off';
         },
@@ -20897,7 +20912,11 @@ function registerCommands() {
         name: 'lm-remember',
         callback: async (_args, value) => {
             const text = String(value || '').trim();
-            if (!text || !hasChat()) return '';
+            if (!text) {
+                toastr.info('꼭 기억할 내용을 함께 적어 주세요. 예: /lm-remember 린은 고양이를 무서워한다', APP_NAME);
+                return '';
+            }
+            if (!hasChat()) return '';
             await saveMustRemember(text, { label: '기억에 새기기' });
             return '';
         },

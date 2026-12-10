@@ -350,7 +350,9 @@ function freshnessLine(memory) {
 // that is writing a scene easily lets everyone act on it. Say it plainly next to the scene,
 // and name who is in the scene without knowing.
 function secretsText(memory) {
-    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => normName(x)).filter(Boolean);
+    // Names stay as written for the prompt; "Clayface (disguised as 'Leo')" still matches "Clayface".
+    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => x.trim()).filter(Boolean);
+    const bare = (x) => normName(x.replace(/[(（][^)）]*[)）]/g, ''));
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
         .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
@@ -358,7 +360,7 @@ function secretsText(memory) {
     if (!list.length) return '';
     const lines = list.map(e => {
         const knows = e.knownBy.map(normName);
-        const unaware = present.filter(p => !knows.includes(p));
+        const unaware = present.filter(p => !knows.includes(bare(p)));
         return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
     });
     return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it):\n${lines.join('\n')}`;

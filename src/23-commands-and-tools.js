@@ -93,8 +93,13 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-cut',
         callback: async (_args, value) => {
-            const n = Number(String(value || '').replace(/[^0-9]/g, ''));
-            await runCutMemory(String(value || '').trim() && Number.isFinite(n) ? { cut: n + 1 } : {});
+            // Only a plain message number counts: "abc" used to read as #0 and "120-149" as #120149.
+            const raw = String(value || '').trim();
+            if (raw && !/^#?\d+$/.test(raw)) {
+                toastr.warning('메시지 번호를 숫자 하나로 적어 주세요. 예: /lm-cut 149', APP_NAME);
+                return '';
+            }
+            await runCutMemory(raw ? { cut: Number(raw.replace('#', '')) + 1 } : {});
             return '';
         },
         helpString: '<div>코끼리를 생각하지마: 지정한 메시지까지의 기억만 남기고 그 뒤를 요약한 기억을 지웁니다. <code>/lm-cut 149</code>는 #149까지 남겨요. 번호 없이 쓰면 물어봐요. 분기한 채팅에 원래 채팅의 뒷이야기 기억이 따라왔을 때 써요.</div>',
@@ -151,7 +156,11 @@ function registerCommands() {
         name: 'lm-ask',
         callback: async (_args, value) => {
             const question = String(value || '').trim();
-            if (!question || !hasChat()) return '';
+            if (!question) {
+                toastr.info('물어볼 내용을 함께 적어 주세요. 예: /lm-ask 처음 만난 게 언제지?', APP_NAME);
+                return '';
+            }
+            if (!hasChat()) return '';
             const { answer } = await askMemory(question);
             // Typed on its own the command's result goes nowhere, so show it too.
             if (answer) toastr.info(esc(answer).replace(/\n/g, '<br>'), `${APP_NAME} · ${esc(question).slice(0, 40)}`, { timeOut: 20000, extendedTimeOut: 10000, closeButton: true, escapeHtml: false });
@@ -210,6 +219,10 @@ function registerCommands() {
         callback: (_args, value) => {
             const s = getSettings();
             const v = String(value || '').trim().toLowerCase();
+            if (v && v !== 'on' && v !== 'off') {
+                toastr.warning('on 또는 off로 적어 주세요. 비워 두면 켜기/끄기를 바꿔요.', APP_NAME);
+                return s.autoCompress ? 'on' : 'off';
+            }
             setAutoCompress(v === 'on' ? true : v === 'off' ? false : !s.autoCompress);
             return s.autoCompress ? 'on' : 'off';
         },
@@ -222,7 +235,11 @@ function registerCommands() {
         name: 'lm-remember',
         callback: async (_args, value) => {
             const text = String(value || '').trim();
-            if (!text || !hasChat()) return '';
+            if (!text) {
+                toastr.info('꼭 기억할 내용을 함께 적어 주세요. 예: /lm-remember 린은 고양이를 무서워한다', APP_NAME);
+                return '';
+            }
+            if (!hasChat()) return '';
             await saveMustRemember(text, { label: '기억에 새기기' });
             return '';
         },

@@ -417,7 +417,7 @@ function managerHtml(memory) {
     const archive = memory.archive.slice(-100).reverse()
         .map(a => `
 <article class="lm-result lm-arch lm-item" data-archive-id="${esc(a.id)}">
-  <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
+  <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : a.from < 0 ? '원본 삭제됨' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
   <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span></p>
   <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </article>`).join('');
@@ -909,9 +909,9 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
         const answer = await lmInput('이 지점 이후 기억 지우기',
             `몇 번 메시지까지의 기억을 남길까요? 그 뒤를 요약한 기억은 지워요. 지금 기억은 #${memory.cursor}까지 요약돼 있어요.${suggested >= 0 ? ` 이 채팅의 메시지로는 #${suggested - 1}까지만 확인돼요 (분기한 채팅 같아요).` : ''}`, String(Math.max(0, def)));
         if (answer === null || answer === undefined || answer === false) return;
-        const n = Number(String(answer).replace(/[^0-9]/g, ''));
-        if (!String(answer).trim() || !Number.isFinite(n)) return toastr.warning('메시지 번호를 숫자로 적어 주세요.');
-        cut = n + 1;
+        const typed = String(answer).trim();
+        if (!/^#?\d+$/.test(typed)) return toastr.warning('메시지 번호를 숫자로 적어 주세요.');
+        cut = Number(typed.replace('#', '')) + 1;
     }
     if (cut > memory.cursor) return toastr.info(`기억은 #${memory.cursor}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
     const plan = planCut(memory, cut);
