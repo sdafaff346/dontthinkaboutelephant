@@ -491,7 +491,7 @@ function castText(memory, { quotes = true, stable = false } = {}) {
     }).join('\n\n');
 }
 
-function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]' } = {}) {
+function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]', hangulLabels = true } = {}) {
     const lines = [];
     const sc = ledger.scene || {};
     const sceneBits = [
@@ -522,11 +522,19 @@ function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situ
             if (e.status === 'closed') extra.push('resolved');
             if (e.cat === 'item' && e.gone) extra.push(`gone${e.trail?.length && e.trail[e.trail.length - 1].how ? `: ${e.trail[e.trail.length - 1].how}` : ''}`);
             else if (e.cat === 'item' && e.holder) extra.push(`held by ${e.holder}`);
-            const tag = e.cat === 'relation' && e.label ? ` [${e.label}]` : '';
-            return `- ${e.key}${tag}: ${e.value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
+            // Labels kept in Korean for the chart (relLabelKorean) stay out of a memory in another language.
+            const tag = e.cat === 'relation' && e.label && (hangulLabels || !hasHangul(e.label)) ? ` [${e.label}]` : '';
+            return `- ${e.cat === 'relation' ? relationKey(e.key) : e.key}${tag}: ${e.value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
         }).join('\n')}`);
     }
     return lines.join('\n\n');
+}
+
+// Relation labels in Hangul go into the prompt only when the memory itself is in Korean (or its
+// language is unclear).
+function promptHangulLabels(memory) {
+    const lang = memoryLanguage(memory);
+    return !lang || lang === 'Korean';
 }
 
 function rangeLabel(from, to) {
@@ -624,7 +632,7 @@ function buildMemoryTextRaw(memory) {
     const earlier = earlierIndexText(memory);
     if (earlier) sections.push(earlier);
     if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory) });
+    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory), hangulLabels: promptHangulLabels(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);

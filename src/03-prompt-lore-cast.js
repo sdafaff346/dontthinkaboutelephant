@@ -210,7 +210,29 @@ function castFind(memory, name) {
     if (loose) {
         loose.aliases = [...new Set([...(loose.aliases || []), String(name).trim()])].slice(0, 8);
     }
-    return loose || castFindByHonorific(memory, name) || null;
+    if (loose) return loose;
+    const short = castFindByWord(memory.cast, name);
+    if (short) short.aliases = [...new Set([...(short.aliases || []), String(name).trim()])].slice(0, 8);
+    return short || castFindByHonorific(memory, name) || null;
+}
+
+// "Stan" is "Stanley \"Stan\" Marsh" and "Cartman" is "Eric Theodore Cartman": a one-word Latin
+// name that is a word of exactly one cast member's longer name is that member. Summaries use the
+// short name, so the card's full-name entry and a second one-word entry used to sit side by side.
+function nameWords(name) {
+    const t = String(name || '').trim();
+    if (!isLatinName(t)) return [];
+    return t.toLowerCase().split(/[\s"“”]+/).map(w => w.replace(/^['‘’]+|['‘’,.]+$/g, '')).filter(Boolean);
+}
+
+function castFindByWord(cast, name, skip = null) {
+    const words = nameWords(name);
+    if (words.length !== 1 || words[0].length < 3) return null;
+    const hits = (cast || []).filter(m => m !== skip && memberNames(m).some(x => {
+        const w = nameWords(x);
+        return w.length > 1 && w.includes(words[0]);
+    }));
+    return hits.length === 1 ? hits[0] : null;
 }
 
 function castGet(memory, name) {
@@ -273,6 +295,15 @@ function dedupeCast(memory) {
                 merged++;
             }
         }
+    }
+    for (let j = memory.cast.length - 1; j >= 0; j--) {
+        const b = memory.cast[j];
+        if (memberNames(b).some(n => nameWords(n).length > 1)) continue;
+        const a = castFindByWord(memory.cast, b.name, b);
+        if (!a) continue;
+        mergeCastMembers(a, b);
+        memory.cast.splice(j, 1);
+        merged++;
     }
     return merged;
 }

@@ -1385,7 +1385,8 @@ function statusFromLine(line) {
     if (!has.clock && !has.date) return null;
     if (!(wrap ? score >= 2 : score >= 3 && parts.length >= 3)) return null;
     // Story prose with a middle dot is long and has sentence endings; a bar is short fields.
-    if (parts.some(p => p.length > 60) || /[.!?。]\s*$/.test(inner) && !wrap) return null;
+    // A bracketed bar may end in one longer free-text field (a tip or a quip).
+    if (parts.some((p, k) => p.length > (wrap && k === parts.length - 1 ? 160 : 60)) || /[.!?。]\s*$/.test(inner) && !wrap) return null;
     return { raw: line.trim(), ...statusFields(parts) };
 }
 
@@ -2474,7 +2475,29 @@ function castFind(memory, name) {
     if (loose) {
         loose.aliases = [...new Set([...(loose.aliases || []), String(name).trim()])].slice(0, 8);
     }
-    return loose || castFindByHonorific(memory, name) || null;
+    if (loose) return loose;
+    const short = castFindByWord(memory.cast, name);
+    if (short) short.aliases = [...new Set([...(short.aliases || []), String(name).trim()])].slice(0, 8);
+    return short || castFindByHonorific(memory, name) || null;
+}
+
+// "Stan" is "Stanley \"Stan\" Marsh" and "Cartman" is "Eric Theodore Cartman": a one-word Latin
+// name that is a word of exactly one cast member's longer name is that member. Summaries use the
+// short name, so the card's full-name entry and a second one-word entry used to sit side by side.
+function nameWords(name) {
+    const t = String(name || '').trim();
+    if (!isLatinName(t)) return [];
+    return t.toLowerCase().split(/[\s"“”]+/).map(w => w.replace(/^['‘’]+|['‘’,.]+$/g, '')).filter(Boolean);
+}
+
+function castFindByWord(cast, name, skip = null) {
+    const words = nameWords(name);
+    if (words.length !== 1 || words[0].length < 3) return null;
+    const hits = (cast || []).filter(m => m !== skip && memberNames(m).some(x => {
+        const w = nameWords(x);
+        return w.length > 1 && w.includes(words[0]);
+    }));
+    return hits.length === 1 ? hits[0] : null;
 }
 
 function castGet(memory, name) {
@@ -2537,6 +2560,15 @@ function dedupeCast(memory) {
                 merged++;
             }
         }
+    }
+    for (let j = memory.cast.length - 1; j >= 0; j--) {
+        const b = memory.cast[j];
+        if (memberNames(b).some(n => nameWords(n).length > 1)) continue;
+        const a = castFindByWord(memory.cast, b.name, b);
+        if (!a) continue;
+        mergeCastMembers(a, b);
+        memory.cast.splice(j, 1);
+        merged++;
     }
     return merged;
 }
@@ -3069,7 +3101,7 @@ function castText(memory, { quotes = true, stable = false } = {}) {
     }).join('\n\n');
 }
 
-function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]' } = {}) {
+function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]', hangulLabels = true } = {}) {
     const lines = [];
     const sc = ledger.scene || {};
     const sceneBits = [
@@ -3100,11 +3132,19 @@ function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situ
             if (e.status === 'closed') extra.push('resolved');
             if (e.cat === 'item' && e.gone) extra.push(`gone${e.trail?.length && e.trail[e.trail.length - 1].how ? `: ${e.trail[e.trail.length - 1].how}` : ''}`);
             else if (e.cat === 'item' && e.holder) extra.push(`held by ${e.holder}`);
-            const tag = e.cat === 'relation' && e.label ? ` [${e.label}]` : '';
-            return `- ${e.key}${tag}: ${e.value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
+            // Labels kept in Korean for the chart (relLabelKorean) stay out of a memory in another language.
+            const tag = e.cat === 'relation' && e.label && (hangulLabels || !hasHangul(e.label)) ? ` [${e.label}]` : '';
+            return `- ${e.cat === 'relation' ? relationKey(e.key) : e.key}${tag}: ${e.value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
         }).join('\n')}`);
     }
     return lines.join('\n\n');
+}
+
+// Relation labels in Hangul go into the prompt only when the memory itself is in Korean (or its
+// language is unclear).
+function promptHangulLabels(memory) {
+    const lang = memoryLanguage(memory);
+    return !lang || lang === 'Korean';
 }
 
 function rangeLabel(from, to) {
@@ -3202,7 +3242,7 @@ function buildMemoryTextRaw(memory) {
     const earlier = earlierIndexText(memory);
     if (earlier) sections.push(earlier);
     if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory) });
+    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory), hangulLabels: promptHangulLabels(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
@@ -3799,6 +3839,15 @@ function stableInputsKey(memory) {
 
 const ledgerLine = (e) => `${e.cat}|${e.key}|${e.value}|${e.status}|${(e.knownBy || []).join(',')}|${e.due || ''}`;
 
+// The sentences of a changed value that the record does not already have. The record keeps the
+// old value, so repeating the sentences that did not change only made the reminder longer.
+function changedSentences(before, after) {
+    const split = (t) => String(t || '').split(/(?<=[.!?。！？])\s+/).map(x => x.trim()).filter(Boolean);
+    const old = new Set(split(before));
+    const fresh = split(after).filter(x => !old.has(x));
+    return old.size && fresh.length ? fresh.join(' ') : after;
+}
+
 // Changes to the fact sheet since the checkpoint, as short lines for the reminder.
 function ledgerDiff(memory) {
     const base = new Map((memory.checkpoint?.entries || []).map(e => [e.id, e]));
@@ -3809,7 +3858,7 @@ function ledgerDiff(memory) {
         const old = base.get(e.id);
         if (old && ledgerLine(old) === ledgerLine(e)) continue;
         if (e.status === 'closed' && (!old || old.status !== 'closed')) out.push(`${e.key}: resolved`);
-        else out.push(`${e.key}: ${e.value}${e.knownBy?.length ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
+        else out.push(`${e.key}: ${changedSentences(old?.value, e.value)}${e.knownBy?.length ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
     }
     for (const [id, e] of base) if (!seen.has(id)) out.push(`${e.key}: no longer applies`);
     return out;
@@ -3882,7 +3931,7 @@ function buildStableMemoryTextRaw(memory) {
     const earlier = earlierIndexText(memory);
     if (earlier) sections.push(earlier);
     if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger);
+    const ledger = ledgerText(memory.ledger, { hangulLabels: promptHangulLabels(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
@@ -3952,13 +4001,13 @@ function situationLabel(memory) {
     const { at, newer, stale } = staleness(memory);
     if (at < 0 || !newer) return '[Current situation]';
     if (stale) return '';
-    return `[Situation at message #${at}; the ${newer} newer messages win where they differ]`;
+    return `[Situation at message #${at}; the ${newer} newer ${newer === 1 ? 'message wins' : 'messages win'} where they differ]`;
 }
 
 function freshnessLine(memory) {
     const { at, newer } = staleness(memory);
     if (at < 0 || !newer) return '';
-    return `These notes describe the story up to message #${at}. The ${newer} messages after it are newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
+    return `These notes describe the story up to message #${at}. The ${newer} ${newer === 1 ? 'message after it is' : 'messages after it are'} newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
 }
 
 // Secrets with a list of who knows them. The memory already says "known only by", but a model
@@ -4041,7 +4090,7 @@ function buildAnchorText(memory) {
     const sc = memory.ledger.scene || {};
     const bits = [];
     const { at, newer, stale } = staleness(memory);
-    if (at >= 0 && newer) bits.push(`The memory covers up to message #${at}; the ${newer} newer messages win where they differ, and events they or the memory show as done are not repeated`);
+    if (at >= 0 && newer) bits.push(`The memory covers up to message #${at}; the ${newer} newer ${newer === 1 ? 'message wins' : 'messages win'} where they differ, and events they or the memory show as done are not repeated`);
     // A status bar in the chat is newer and more exact than the time and place in the fact sheet.
     const status = getSettings().statusInject ? latestStatus(memory, statusCutoff) : null;
     const scene = stale ? '' : (status ? [sc.present] : [sc.time, sc.place, sc.present]).filter(Boolean).join(' | ');
@@ -5625,7 +5674,15 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // memory is layered (otherwise every summary is in the block).
     const core = coreNodeIds(memory);
     const nodeOut = (x) => x.kind === 'node' && (!core || core.has(x.nodeId));
-    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    // Events and lines from an episode whose summary is in the block in full (the newest four are
+    // never shortened) only said the same thing again, as if it were a separate memory. A turn
+    // that asks about the past still gets them.
+    const fullNodes = forTurn && !reminisce
+        ? (core ? (memory.timeline || []).filter(n => core.has(n.id)) : memory.timeline || []).slice(-4).filter(n => n.tier !== 'chapter' && Number.isInteger(n.from) && n.from >= 0)
+        : [];
+    const inFullNode = (x) => (x.kind === 'event' || x.kind === 'raw') && Number.isInteger(x.from)
+        && fullNodes.some(n => x.from >= n.from && (x.to ?? x.from) <= n.to);
+    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !inFullNode(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
     const byHash = new Map(searchable.map(x => [x.hash, x]));
     const lists = [];
     let dense = false;
@@ -8462,7 +8519,7 @@ function voicesFormat() {
 [JSON array, one object per AI-played character who speaks in this transcript; [] if none]
 </voices>
 
-Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
+Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters; only words this character says, never names or insults others use for them>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
 Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
 "self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
 `;
@@ -8696,7 +8753,8 @@ function ledgerOpKind(op) {
 
 // "깡→린", "깡->린", "깡 - > 린" are one relation: written as "A -> B" (or "A <-> B").
 function relationKey(raw) {
-    const key = String(raw || '').replace(/\s+/g, ' ').trim();
+    // "Melia -> Craig:" (a colon copied from the ledger's own line format) is the same key.
+    const key = String(raw || '').replace(/\s+/g, ' ').trim().replace(/\s*[:：]+$/, '');
     const both = /\s*(?:<->|<=>|↔|⇔)\s*/;
     if (both.test(key)) return key.split(both).map(x => x.trim()).filter(Boolean).join(' <-> ');
     const parts = key.split(/\s*(?:-\s*->|-\s*>|=>|→|⇒|➔|➜|>>)\s*/).map(x => x.trim()).filter(Boolean);
@@ -10703,7 +10761,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.2';
+const EXT_VERSION = '2.7.3';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };

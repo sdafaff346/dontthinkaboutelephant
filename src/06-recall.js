@@ -1555,7 +1555,15 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // memory is layered (otherwise every summary is in the block).
     const core = coreNodeIds(memory);
     const nodeOut = (x) => x.kind === 'node' && (!core || core.has(x.nodeId));
-    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    // Events and lines from an episode whose summary is in the block in full (the newest four are
+    // never shortened) only said the same thing again, as if it were a separate memory. A turn
+    // that asks about the past still gets them.
+    const fullNodes = forTurn && !reminisce
+        ? (core ? (memory.timeline || []).filter(n => core.has(n.id)) : memory.timeline || []).slice(-4).filter(n => n.tier !== 'chapter' && Number.isInteger(n.from) && n.from >= 0)
+        : [];
+    const inFullNode = (x) => (x.kind === 'event' || x.kind === 'raw') && Number.isInteger(x.from)
+        && fullNodes.some(n => x.from >= n.from && (x.to ?? x.from) <= n.to);
+    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !inFullNode(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
     const byHash = new Map(searchable.map(x => [x.hash, x]));
     const lists = [];
     let dense = false;

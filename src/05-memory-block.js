@@ -175,6 +175,15 @@ function stableInputsKey(memory) {
 
 const ledgerLine = (e) => `${e.cat}|${e.key}|${e.value}|${e.status}|${(e.knownBy || []).join(',')}|${e.due || ''}`;
 
+// The sentences of a changed value that the record does not already have. The record keeps the
+// old value, so repeating the sentences that did not change only made the reminder longer.
+function changedSentences(before, after) {
+    const split = (t) => String(t || '').split(/(?<=[.!?。！？])\s+/).map(x => x.trim()).filter(Boolean);
+    const old = new Set(split(before));
+    const fresh = split(after).filter(x => !old.has(x));
+    return old.size && fresh.length ? fresh.join(' ') : after;
+}
+
 // Changes to the fact sheet since the checkpoint, as short lines for the reminder.
 function ledgerDiff(memory) {
     const base = new Map((memory.checkpoint?.entries || []).map(e => [e.id, e]));
@@ -185,7 +194,7 @@ function ledgerDiff(memory) {
         const old = base.get(e.id);
         if (old && ledgerLine(old) === ledgerLine(e)) continue;
         if (e.status === 'closed' && (!old || old.status !== 'closed')) out.push(`${e.key}: resolved`);
-        else out.push(`${e.key}: ${e.value}${e.knownBy?.length ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
+        else out.push(`${e.key}: ${changedSentences(old?.value, e.value)}${e.knownBy?.length ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
     }
     for (const [id, e] of base) if (!seen.has(id)) out.push(`${e.key}: no longer applies`);
     return out;
@@ -258,7 +267,7 @@ function buildStableMemoryTextRaw(memory) {
     const earlier = earlierIndexText(memory);
     if (earlier) sections.push(earlier);
     if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger);
+    const ledger = ledgerText(memory.ledger, { hangulLabels: promptHangulLabels(memory) });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
@@ -328,13 +337,13 @@ function situationLabel(memory) {
     const { at, newer, stale } = staleness(memory);
     if (at < 0 || !newer) return '[Current situation]';
     if (stale) return '';
-    return `[Situation at message #${at}; the ${newer} newer messages win where they differ]`;
+    return `[Situation at message #${at}; the ${newer} newer ${newer === 1 ? 'message wins' : 'messages win'} where they differ]`;
 }
 
 function freshnessLine(memory) {
     const { at, newer } = staleness(memory);
     if (at < 0 || !newer) return '';
-    return `These notes describe the story up to message #${at}. The ${newer} messages after it are newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
+    return `These notes describe the story up to message #${at}. The ${newer} ${newer === 1 ? 'message after it is' : 'messages after it are'} newer: wherever they differ (who is present, where, what has already happened, how people feel), follow the messages. Never re-run an event the messages or the memory show as already done.`;
 }
 
 // Secrets with a list of who knows them. The memory already says "known only by", but a model
@@ -417,7 +426,7 @@ function buildAnchorText(memory) {
     const sc = memory.ledger.scene || {};
     const bits = [];
     const { at, newer, stale } = staleness(memory);
-    if (at >= 0 && newer) bits.push(`The memory covers up to message #${at}; the ${newer} newer messages win where they differ, and events they or the memory show as done are not repeated`);
+    if (at >= 0 && newer) bits.push(`The memory covers up to message #${at}; the ${newer} newer ${newer === 1 ? 'message wins' : 'messages win'} where they differ, and events they or the memory show as done are not repeated`);
     // A status bar in the chat is newer and more exact than the time and place in the fact sheet.
     const status = getSettings().statusInject ? latestStatus(memory, statusCutoff) : null;
     const scene = stale ? '' : (status ? [sc.present] : [sc.time, sc.place, sc.present]).filter(Boolean).join(' | ');

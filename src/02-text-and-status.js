@@ -250,7 +250,8 @@ function statusFromLine(line) {
     if (!has.clock && !has.date) return null;
     if (!(wrap ? score >= 2 : score >= 3 && parts.length >= 3)) return null;
     // Story prose with a middle dot is long and has sentence endings; a bar is short fields.
-    if (parts.some(p => p.length > 60) || /[.!?。]\s*$/.test(inner) && !wrap) return null;
+    // A bracketed bar may end in one longer free-text field (a tip or a quip).
+    if (parts.some((p, k) => p.length > (wrap && k === parts.length - 1 ? 160 : 60)) || /[.!?。]\s*$/.test(inner) && !wrap) return null;
     return { raw: line.trim(), ...statusFields(parts) };
 }
 
