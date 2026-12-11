@@ -111,6 +111,9 @@ const defaultSettings = Object.freeze({
     summaryThoughts: false,
     thoughtOpen: '<thinking>',
     thoughtClose: '</thinking>',
+    // v2.7.9: which part of each message summaries read. Tag names, comma separated; empty = all.
+    summaryOnlyTags: '',
+    summarySkipTags: '',
     hideSummarized: true,
     memoryBudget: 8000,
     autoCompact: true,
@@ -480,7 +483,34 @@ function emptyMemory() {
 // call is enough. Calling both doubled every save, which hurts on big chats.
 async function persistChat() {
     const c = ctx();
-    return c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    const saved = c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    notifyMemoryChanged();
+    return saved;
+}
+
+// v2.7.9: scripts can listen instead of asking again and again. Sent through ST's event bus, so
+// JS-Slash-Runner / Tavern Helper scripts can use eventOn('elephant:memoryChanged', …).
+// Errors in a listener never reach this extension.
+const ELEPHANT_EVENTS = Object.freeze({ memoryChanged: 'elephant:memoryChanged', compressed: 'elephant:compressed' });
+let memoryChangedTimer = null;
+
+function emitElephantEvent(name, detail = {}) {
+    try {
+        const bus = ctx().eventSource;
+        const out = bus?.emit?.(name, { version: EXT_VERSION, chatId: ctx().getCurrentChatId?.() ?? null, ...detail });
+        if (out && typeof out.catch === 'function') out.catch(err => console.warn(LOG_PREFIX, `${name} listener failed`, err));
+    } catch (err) {
+        console.warn(LOG_PREFIX, `${name} not sent`, err);
+    }
+}
+
+// Many saves come in a burst (a compress saves after every step), so one notice per burst.
+function notifyMemoryChanged() {
+    if (memoryChangedTimer) clearTimeout(memoryChangedTimer);
+    memoryChangedTimer = setTimeout(() => {
+        memoryChangedTimer = null;
+        emitElephantEvent(ELEPHANT_EVENTS.memoryChanged);
+    }, 400);
 }
 
 // ST popups clip long content on a phone unless scrolling is allowed; every popup here allows it.
@@ -1223,6 +1253,75 @@ function stripMessage(text) {
     return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// v2.7.9 "요약할 본문 범위". Some presets wrap the story in a tag (<content>, <正文>) and add
+// option menus, panels or notes around it. The user can name the tags that hold the story
+// (only those parts are summarized) and the tags to leave out. Summaries and the summary
+// review only; recall, injection and the chat itself are unchanged. Tag names are matched as
+// plain text, case ignored, never as a regex.
+const BODY_TAG_NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_:-]{0,39}$/u;
+
+function parseTagList(value) {
+    const names = [];
+    for (const part of String(value ?? '').split(/[\s,，、;]+/)) {
+        const name = part.replace(/^<\/?/, '').replace(/\/?>$/, '').trim().toLowerCase();
+        if (BODY_TAG_NAME.test(name) && !names.includes(name)) names.push(name);
+        if (names.length >= 10) break;
+    }
+    return names;
+}
+
+function summaryBodyRules() {
+    const s = getSettings();
+    const only = parseTagList(s.summaryOnlyTags);
+    const skip = parseTagList(s.summarySkipTags);
+    if (!only.length && !skip.length) return null;
+    return { only, skip, key: `${only.join(',')}|${skip.join(',')}` };
+}
+
+// The text inside every <tag …>…</tag> of the given names, in order. A tag left open runs to
+// the end of the message. found = false when none of the tags is in the text.
+function keepInsideBlocks(text, names) {
+    const low = text.toLowerCase();
+    const ends = (i) => i >= low.length || /[\s>/]/.test(low[i]);
+    const find = (needle, from) => {
+        for (let i = low.indexOf(needle, from); i !== -1; i = low.indexOf(needle, i + 1)) {
+            if (ends(i + needle.length)) return i;
+        }
+        return -1;
+    };
+    const parts = [];
+    let pos = 0;
+    for (;;) {
+        let best = -1;
+        let name = '';
+        for (const n of names) {
+            const a = find(`<${n}`, pos);
+            if (a !== -1 && (best === -1 || a < best)) { best = a; name = n; }
+        }
+        if (best === -1) break;
+        const gt = low.indexOf('>', best);
+        if (gt === -1) break;
+        const start = gt + 1;
+        const b = find(`</${name}`, start);
+        if (b === -1) { parts.push(text.slice(start)); pos = text.length; break; }
+        parts.push(text.slice(start, b));
+        const close = low.indexOf('>', b);
+        pos = close === -1 ? text.length : close + 1;
+    }
+    return { found: parts.length > 0, text: parts.join('\n') };
+}
+
+function applySummaryBody(text, rules) {
+    let t = String(text ?? '');
+    if (!rules) return t;
+    for (const n of rules.skip) t = removeBlocks(t, n);
+    if (rules.only.length) {
+        const kept = keepInsideBlocks(t, rules.only);
+        if (kept.found) t = kept.text;
+    }
+    return t;
+}
+
 // v2.7.1 "추론 태그 안 내용도 요약에 넣기" (off by default). Some presets plan each reply inside a
 // reasoning block (<thinking>…</thinking>) with the date, outfit, place and what a character feels
 // or wants. With the option on, summaries (and only summaries) get the text between the user's
@@ -1279,13 +1378,15 @@ function parsedReasoning(msg, tags) {
     return pr && same(pr.prefix, tags.open) && same(pr.suffix, tags.close) ? r : '';
 }
 
-function thoughtLineText(msg, tags) {
+function thoughtLineText(msg, tags, body = null) {
     const strip = getSettings().stripHtml;
     const parsed = parsedReasoning(msg, tags);
-    const key = `${strip}\u0000${tags.open}\u0000${tags.close}\u0000${parsed}`;
+    const key = `${strip}\u0000${tags.open}\u0000${tags.close}\u0000${parsed}\u0000${body?.key ?? ''}`;
     const hit = THOUGHT_LINE_CACHE.get(msg);
     if (hit && hit.mes === msg.mes && hit.key === key) return hit.text;
-    const { rest, inner } = splitThoughts(String(msg.mes ?? ''), tags.open, tags.close);
+    const split = splitThoughts(String(msg.mes ?? ''), tags.open, tags.close);
+    const inner = split.inner;
+    const rest = body ? applySummaryBody(split.rest, body) : split.rest;
     if (parsed) inner.unshift(parsed);
     let note = inner.map(x => stripMessage(x).replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ');
     if (note.length > THOUGHT_MAX_CHARS) note = `${note.slice(0, THOUGHT_MAX_CHARS)}…`;
@@ -2100,13 +2201,36 @@ function messengerModeAt(index) {
     return mode;
 }
 
+// The text of a message as summaries read it: the reasoning-tag note and the body rules
+// (both off by default) apply here only. null when neither is on.
+const BODY_LINE_CACHE = new WeakMap();
+
+function summaryMessageText(msg) {
+    const tags = thoughtTags();
+    const body = summaryBodyRules();
+    if (tags) return thoughtLineText(msg, tags, body);
+    if (!body) return null;
+    const strip = getSettings().stripHtml;
+    const hit = BODY_LINE_CACHE.get(msg);
+    if (hit && hit.mes === msg.mes && hit.strip === strip && hit.key === body.key) return hit.text;
+    const text = stripMessage(applySummaryBody(msg.mes, body));
+    BODY_LINE_CACHE.set(msg, { mes: msg.mes, strip, key: body.key, text });
+    return text;
+}
+
+// With body rules on, a message that is nothing but left-out parts has nothing to summarize.
+function summaryBodyEmpty(msg) {
+    if (!summaryBodyRules()) return false;
+    return !String(summaryMessageText(msg) ?? '').trim();
+}
+
 function messageLine(msg, index, { thoughts = false } = {}) {
     const { name1, name2 } = ctx();
     const mode = messengerModeAt(index);
     const name = `${msg.name || (msg.is_user ? name1 : name2)}${mode ? (mode === 'narrative' ? ' (in-person scene)' : ' (messenger)') : ''}`;
-    // Summaries only: the reasoning-tag note, when the user turned it on.
-    const tags = thoughts ? thoughtTags() : null;
-    if (tags) return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${thoughtLineText(msg, tags)}`;
+    // Summaries only: the reasoning-tag note and the body rules, when the user turned them on.
+    const special = thoughts ? summaryMessageText(msg) : null;
+    if (special !== null) return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${special}`;
     const strip = getSettings().stripHtml;
     let hit = LINE_CACHE.get(msg);
     if (!hit || hit.mes !== msg.mes || hit.strip !== strip) {
@@ -8943,6 +9067,7 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
         const msg = chat[i];
         // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
         if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
+        if (summaryBodyEmpty(msg)) continue;
         const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
         if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
@@ -9426,6 +9551,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (done) await maybeAutoBackup(done);
         if (done && stillSameChat(chatId)) syncAfter();
         if (done && stillSameChat(chatId)) { try { decorateAll(); } catch { /* buttons only */ } }
+        if (done && stillSameChat(chatId)) emitElephantEvent(ELEPHANT_EVENTS.compressed, { parts: done, upTo: getMemory(false)?.cursor ?? -1, background: false });
     } catch (err) {
         if (String(err?.message) === 'aborted') {
             if (auto && compressYielded) {
@@ -10387,15 +10513,45 @@ function backupKey() {
     return `lm_backups_${hashString(String(ctx().getCurrentChatId()))}`;
 }
 
-async function saveBackup(label = '수동 백업') {
+// v2.7.9: a backup can be kept ("계속 보관"): automatic backups no longer push it out. Kept
+// backups have their own limit so the browser storage stays small.
+const BACKUP_KEEP_MAX = 5;
+
+function trimBackups(list) {
+    const limit = Math.max(1, getSettings().backupKeep);
+    while (list.filter(b => !b.keep).length > limit) {
+        const oldest = list.findIndex(b => !b.keep);
+        if (oldest === -1) break;
+        list.splice(oldest, 1);
+    }
+    return list;
+}
+
+async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     const memory = getMemory(false);
     const lf = store();
     if (!memory || !lf) return false;
     const list = (await lf.getItem(backupKey())) || [];
     const { history, ...data } = memory;
-    list.push({ at: Date.now(), label, data: structuredClone(data) });
-    while (list.length > Math.max(1, getSettings().backupKeep)) list.shift();
-    await lf.setItem(backupKey(), list);
+    const kept = list.filter(b => b.keep).length;
+    // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
+    const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
+    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: structuredClone(data) };
+    if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
+    list.push(item);
+    await lf.setItem(backupKey(), trimBackups(list));
+    return item.keep ? 'kept' : true;
+}
+
+async function setBackupKeep(at, keep) {
+    const lf = store();
+    if (!lf) return false;
+    const list = (await lf.getItem(backupKey())) || [];
+    const item = list.find(b => b.at === at);
+    if (!item) return false;
+    if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
+    if (keep) item.keep = true; else delete item.keep;
+    await lf.setItem(backupKey(), trimBackups(list));
     return true;
 }
 
@@ -10413,40 +10569,62 @@ async function maybeAutoBackup(count) {
     }
 }
 
+function backupRowsHtml(list) {
+    return list.map(b => `
+<article class="lm-result lm-backup${b.keep ? ' lm-backup-kept' : ''}">
+  <header>${b.keep ? `<span class="lm-chip lm-chip-star">${icon('star')}<span>계속 보관</span></span>` : ''}<span class="lm-chip lm-chip-archive">${esc(b.label)}</span><span class="lm-range">${new Date(b.at).toLocaleString()}</span></header>
+  <p class="lm-hint">타임라인 ${b.data.timeline?.length ?? 0}개, 기록 ${b.data.ledger?.entries?.length ?? 0}개, 사건 ${b.data.events?.length ?? 0}개, #${b.data.cursor}까지</p>
+  <div class="lm-actions lm-actions-inline">
+    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-restore="${b.at}">${icon('backup')}<span>이 백업으로 되돌리기</span></button>
+    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-keep="${b.at}" data-keep-on="${b.keep ? '0' : '1'}">${icon('star')}<span>${b.keep ? '보관 풀기' : '계속 보관'}</span></button>
+    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-download="${b.at}">${icon('download')}<span>내려받기</span></button>
+  </div>
+</article>`).reverse().join('') || '<div class="lm-empty">아직 백업이 없어요. 지금 백업을 눌러 만들어 보세요.</div>';
+}
+
 async function openBackups() {
     const c = ctx();
     const lf = store();
     if (!lf) return toastr.error('이 브라우저에서는 백업 저장소를 쓸 수 없어요.');
-    const list = (await lf.getItem(backupKey())) || [];
+    let list = (await lf.getItem(backupKey())) || [];
     const wrap = document.createElement('div');
-    const rows = list.map((b, i) => `
-<article class="lm-result lm-backup">
-  <header><span class="lm-chip lm-chip-archive">${esc(b.label)}</span><span class="lm-range">${new Date(b.at).toLocaleString()}</span></header>
-  <p class="lm-hint">타임라인 ${b.data.timeline?.length ?? 0}개, 기록 ${b.data.ledger?.entries?.length ?? 0}개, 사건 ${b.data.events?.length ?? 0}개, #${b.data.cursor}까지</p>
-  <div class="lm-actions lm-actions-inline">
-    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-restore="${i}">${icon('backup')}<span>이 백업으로 되돌리기</span></button>
-    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-download="${i}">${icon('download')}<span>내려받기</span></button>
-  </div>
-</article>`).reverse().join('');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>백업</h3>
       <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_backup_now">${icon('save')}<span>지금 백업</span></button></div>
-      <p class="lm-hint lm-pane-intro">이 채팅의 기억을 브라우저에 최근 ${getSettings().backupKeep}개까지 보관해요. 압축을 ${getSettings().autoBackupEvery || '?'}번 할 때마다 자동으로 저장돼요.</p>
-      <div class="lm-results">${rows || '<div class="lm-empty">아직 백업이 없어요. 지금 백업을 눌러 만들어 보세요.</div>'}</div></div>`;
+      <p class="lm-hint lm-pane-intro">이 채팅의 기억을 브라우저에 최근 ${getSettings().backupKeep}개까지 보관해요. 압축을 ${getSettings().autoBackupEvery || '?'}번 할 때마다 자동으로 저장돼요. <b>계속 보관</b>한 백업은 ${BACKUP_KEEP_MAX}개까지 따로 두고, 새 백업에 밀려 지워지지 않아요.</p>
+      <div class="lm-results" id="lm_backup_list">${backupRowsHtml(list)}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
+    const rerender = async () => {
+        list = (await lf.getItem(backupKey())) || [];
+        const box = wrap.querySelector('#lm_backup_list');
+        if (box) box.innerHTML = backupRowsHtml(list);
+    };
     const popup = new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true });
     wrap.addEventListener('click', async (event) => {
         const restore = event.target.closest('[data-restore]');
         const download = event.target.closest('[data-download]');
+        const keep = event.target.closest('[data-keep]');
         if (event.target.closest('#lm_backup_now')) {
-            if (await saveBackup('수동 백업')) toastr.success('백업했어요. 창을 다시 열면 목록에 보여요.');
+            if (!getMemory(false)) return toastr.info('아직 백업할 기억이 없어요.');
+            const raw = await lmInput('지금 백업', `이 백업의 이름을 적어 주세요 (예: 전체 압축 전). 비우면 "수동 백업"이에요. 자리가 있으면 계속 보관으로 저장해요 (${BACKUP_KEEP_MAX}개까지).`, '');
+            if (raw == null || raw === false) return;
+            const saved = await saveBackup(String(raw).trim() || '수동 백업', { keep: true });
+            if (!saved) return toastr.error('백업하지 못했어요.');
+            toastr.success(saved === 'kept' ? '백업했어요. 계속 보관으로 저장했어요.' : `백업했어요. 계속 보관 자리(${BACKUP_KEEP_MAX}개)가 다 차서 보통 백업으로 저장했어요.`);
+            await rerender();
         } else if (restore) {
-            const item = list[Number(restore.dataset.restore)];
-            if (!item || !await lmConfirm('백업으로 되돌리기', `${new Date(item.at).toLocaleString()} 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
+            if (busy) return toastr.warning('작업 중에는 백업으로 되돌릴 수 없어요. 작업이 끝난 뒤에 해 주세요.');
+            const item = list.find(b => b.at === Number(restore.dataset.restore));
+            if (!item || !await lmConfirm('백업으로 되돌리기', `${esc(item.label)} (${new Date(item.at).toLocaleString()}) 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
             await restoreMemory(item.data, '백업 복원');
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
+        } else if (keep) {
+            const result = await setBackupKeep(Number(keep.dataset.keep), keep.dataset.keepOn === '1');
+            if (result === 'full') return toastr.warning(`계속 보관은 ${BACKUP_KEEP_MAX}개까지예요. 다른 백업의 보관을 먼저 풀어 주세요.`);
+            if (!result) return toastr.error('백업을 찾지 못했어요. 창을 다시 열어 주세요.');
+            await rerender();
         } else if (download) {
-            const item = list[Number(download.dataset.download)];
+            const item = list.find(b => b.at === Number(download.dataset.download));
             if (item) downloadFile(`elephant-backup-${fileSafe(c.getCurrentChatId())}-${item.at}.json`, JSON.stringify(item.data, null, 2));
         }
     });
@@ -10765,7 +10943,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.8';
+const EXT_VERSION = '2.7.9';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12948,6 +13126,9 @@ function settingsHtml() {
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}
             ${numberRow('maxOutputTokens', '응답 최대 토큰', 256, 131072, '생각(추론) 모델은 8000 이상을 추천해요')}
             ${numberRow('retries', '재시도 횟수', 0, 10)}
+            ${textRow('summaryOnlyTags', '요약할 본문 태그', '프리셋이 이야기를 &lt;content&gt; 같은 태그 안에 쓴다면 그 이름을 적어요. 그 안만 요약해요. 태그가 없는 메시지는 전체를 요약해요. 여러 개는 쉼표로', 'content')}
+            ${textRow('summarySkipTags', '요약에서 뺄 태그', '선택지·메뉴·메모처럼 이야기에서 일어난 일이 아닌 태그 이름. 그 안은 요약하지 않아요. 비우면 아무것도 안 빼요', 'options, note')}
+            <span class="lm-hint">두 칸 다 비우면 예전처럼 메시지 전체를 요약해요. 채팅 메시지는 바뀌지 않고, 회상과 AI에게 보내는 기억에도 영향이 없어요.</span>
             ${numberRow('compressParallel', '전체 압축 때 동시에 요약할 구간 수', 1, 4, '추천 2. 구간을 몇 개씩 한꺼번에 보내서 전체 압축이 그만큼 빨리 끝나요. 요약 모델(연결 프로필)을 골랐을 때만 적용돼요. API 한도에 자주 걸리면 1로 낮추세요')}
             ${numberRow('callTimeoutSec', '모델 응답 기다리는 시간 (초)', 0, 1200, '이 시간 안에 답이 없으면 끊고 다시 보내요. 0이면 끝까지 기다려요. 느린 모델이면 늘리세요')}
             ${checkRow('hideSummarized', '요약한 원본은 AI에게서 숨기기', '채팅창에는 흐리게 남고, 되돌리기로 복구돼요')}
@@ -20761,6 +20942,8 @@ function exposeReadApi() {
         getPromptText: () => ({ main: macroTexts.main || '', anchor: macroTexts.anchor || '', recall: macroTexts.recall || '' }),
         // A compress or other job is running.
         isBusy: () => !!activity.progress,
+        // v2.7.9: names of the notices sent through SillyTavern's eventSource.
+        events: ELEPHANT_EVENTS,
     });
     try {
         Object.defineProperty(globalThis, READ_API_NAME, { value: api, configurable: true, enumerable: false, writable: false });
@@ -22068,6 +22251,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     decorateAll();
     logActivity('compress', `백그라운드 압축 결과를 기억에 넣었어요 · #${before + 1}~#${cursor}${result.partial ? ' (끝난 구간까지)' : ''}`);
     toastr.success(`백그라운드에서 요약한 결과를 기억에 넣었어요 (#${cursor}까지).`, APP_NAME, { timeOut: quiet ? 6000 : 9000 });
+    emitElephantEvent(ELEPHANT_EVENTS.compressed, { upTo: cursor, background: true });
     renderLive();
     return true;
 }

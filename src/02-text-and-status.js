@@ -88,6 +88,75 @@ function stripMessage(text) {
     return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// v2.7.9 "요약할 본문 범위". Some presets wrap the story in a tag (<content>, <正文>) and add
+// option menus, panels or notes around it. The user can name the tags that hold the story
+// (only those parts are summarized) and the tags to leave out. Summaries and the summary
+// review only; recall, injection and the chat itself are unchanged. Tag names are matched as
+// plain text, case ignored, never as a regex.
+const BODY_TAG_NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_:-]{0,39}$/u;
+
+function parseTagList(value) {
+    const names = [];
+    for (const part of String(value ?? '').split(/[\s,，、;]+/)) {
+        const name = part.replace(/^<\/?/, '').replace(/\/?>$/, '').trim().toLowerCase();
+        if (BODY_TAG_NAME.test(name) && !names.includes(name)) names.push(name);
+        if (names.length >= 10) break;
+    }
+    return names;
+}
+
+function summaryBodyRules() {
+    const s = getSettings();
+    const only = parseTagList(s.summaryOnlyTags);
+    const skip = parseTagList(s.summarySkipTags);
+    if (!only.length && !skip.length) return null;
+    return { only, skip, key: `${only.join(',')}|${skip.join(',')}` };
+}
+
+// The text inside every <tag …>…</tag> of the given names, in order. A tag left open runs to
+// the end of the message. found = false when none of the tags is in the text.
+function keepInsideBlocks(text, names) {
+    const low = text.toLowerCase();
+    const ends = (i) => i >= low.length || /[\s>/]/.test(low[i]);
+    const find = (needle, from) => {
+        for (let i = low.indexOf(needle, from); i !== -1; i = low.indexOf(needle, i + 1)) {
+            if (ends(i + needle.length)) return i;
+        }
+        return -1;
+    };
+    const parts = [];
+    let pos = 0;
+    for (;;) {
+        let best = -1;
+        let name = '';
+        for (const n of names) {
+            const a = find(`<${n}`, pos);
+            if (a !== -1 && (best === -1 || a < best)) { best = a; name = n; }
+        }
+        if (best === -1) break;
+        const gt = low.indexOf('>', best);
+        if (gt === -1) break;
+        const start = gt + 1;
+        const b = find(`</${name}`, start);
+        if (b === -1) { parts.push(text.slice(start)); pos = text.length; break; }
+        parts.push(text.slice(start, b));
+        const close = low.indexOf('>', b);
+        pos = close === -1 ? text.length : close + 1;
+    }
+    return { found: parts.length > 0, text: parts.join('\n') };
+}
+
+function applySummaryBody(text, rules) {
+    let t = String(text ?? '');
+    if (!rules) return t;
+    for (const n of rules.skip) t = removeBlocks(t, n);
+    if (rules.only.length) {
+        const kept = keepInsideBlocks(t, rules.only);
+        if (kept.found) t = kept.text;
+    }
+    return t;
+}
+
 // v2.7.1 "추론 태그 안 내용도 요약에 넣기" (off by default). Some presets plan each reply inside a
 // reasoning block (<thinking>…</thinking>) with the date, outfit, place and what a character feels
 // or wants. With the option on, summaries (and only summaries) get the text between the user's
@@ -144,13 +213,15 @@ function parsedReasoning(msg, tags) {
     return pr && same(pr.prefix, tags.open) && same(pr.suffix, tags.close) ? r : '';
 }
 
-function thoughtLineText(msg, tags) {
+function thoughtLineText(msg, tags, body = null) {
     const strip = getSettings().stripHtml;
     const parsed = parsedReasoning(msg, tags);
-    const key = `${strip}\u0000${tags.open}\u0000${tags.close}\u0000${parsed}`;
+    const key = `${strip}\u0000${tags.open}\u0000${tags.close}\u0000${parsed}\u0000${body?.key ?? ''}`;
     const hit = THOUGHT_LINE_CACHE.get(msg);
     if (hit && hit.mes === msg.mes && hit.key === key) return hit.text;
-    const { rest, inner } = splitThoughts(String(msg.mes ?? ''), tags.open, tags.close);
+    const split = splitThoughts(String(msg.mes ?? ''), tags.open, tags.close);
+    const inner = split.inner;
+    const rest = body ? applySummaryBody(split.rest, body) : split.rest;
     if (parsed) inner.unshift(parsed);
     let note = inner.map(x => stripMessage(x).replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ');
     if (note.length > THOUGHT_MAX_CHARS) note = `${note.slice(0, THOUGHT_MAX_CHARS)}…`;
@@ -965,13 +1036,36 @@ function messengerModeAt(index) {
     return mode;
 }
 
+// The text of a message as summaries read it: the reasoning-tag note and the body rules
+// (both off by default) apply here only. null when neither is on.
+const BODY_LINE_CACHE = new WeakMap();
+
+function summaryMessageText(msg) {
+    const tags = thoughtTags();
+    const body = summaryBodyRules();
+    if (tags) return thoughtLineText(msg, tags, body);
+    if (!body) return null;
+    const strip = getSettings().stripHtml;
+    const hit = BODY_LINE_CACHE.get(msg);
+    if (hit && hit.mes === msg.mes && hit.strip === strip && hit.key === body.key) return hit.text;
+    const text = stripMessage(applySummaryBody(msg.mes, body));
+    BODY_LINE_CACHE.set(msg, { mes: msg.mes, strip, key: body.key, text });
+    return text;
+}
+
+// With body rules on, a message that is nothing but left-out parts has nothing to summarize.
+function summaryBodyEmpty(msg) {
+    if (!summaryBodyRules()) return false;
+    return !String(summaryMessageText(msg) ?? '').trim();
+}
+
 function messageLine(msg, index, { thoughts = false } = {}) {
     const { name1, name2 } = ctx();
     const mode = messengerModeAt(index);
     const name = `${msg.name || (msg.is_user ? name1 : name2)}${mode ? (mode === 'narrative' ? ' (in-person scene)' : ' (messenger)') : ''}`;
-    // Summaries only: the reasoning-tag note, when the user turned it on.
-    const tags = thoughts ? thoughtTags() : null;
-    if (tags) return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${thoughtLineText(msg, tags)}`;
+    // Summaries only: the reasoning-tag note and the body rules, when the user turned them on.
+    const special = thoughts ? summaryMessageText(msg) : null;
+    if (special !== null) return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${special}`;
     const strip = getSettings().stripHtml;
     let hit = LINE_CACHE.get(msg);
     if (!hit || hit.mes !== msg.mes || hit.strip !== strip) {

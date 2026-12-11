@@ -333,6 +333,9 @@ function settingsHtml() {
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}
             ${numberRow('maxOutputTokens', '응답 최대 토큰', 256, 131072, '생각(추론) 모델은 8000 이상을 추천해요')}
             ${numberRow('retries', '재시도 횟수', 0, 10)}
+            ${textRow('summaryOnlyTags', '요약할 본문 태그', '프리셋이 이야기를 &lt;content&gt; 같은 태그 안에 쓴다면 그 이름을 적어요. 그 안만 요약해요. 태그가 없는 메시지는 전체를 요약해요. 여러 개는 쉼표로', 'content')}
+            ${textRow('summarySkipTags', '요약에서 뺄 태그', '선택지·메뉴·메모처럼 이야기에서 일어난 일이 아닌 태그 이름. 그 안은 요약하지 않아요. 비우면 아무것도 안 빼요', 'options, note')}
+            <span class="lm-hint">두 칸 다 비우면 예전처럼 메시지 전체를 요약해요. 채팅 메시지는 바뀌지 않고, 회상과 AI에게 보내는 기억에도 영향이 없어요.</span>
             ${numberRow('compressParallel', '전체 압축 때 동시에 요약할 구간 수', 1, 4, '추천 2. 구간을 몇 개씩 한꺼번에 보내서 전체 압축이 그만큼 빨리 끝나요. 요약 모델(연결 프로필)을 골랐을 때만 적용돼요. API 한도에 자주 걸리면 1로 낮추세요')}
             ${numberRow('callTimeoutSec', '모델 응답 기다리는 시간 (초)', 0, 1200, '이 시간 안에 답이 없으면 끊고 다시 보내요. 0이면 끝까지 기다려요. 느린 모델이면 늘리세요')}
             ${checkRow('hideSummarized', '요약한 원본은 AI에게서 숨기기', '채팅창에는 흐리게 남고, 되돌리기로 복구돼요')}

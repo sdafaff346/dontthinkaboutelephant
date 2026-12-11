@@ -238,15 +238,45 @@ function backupKey() {
     return `lm_backups_${hashString(String(ctx().getCurrentChatId()))}`;
 }
 
-async function saveBackup(label = '수동 백업') {
+// v2.7.9: a backup can be kept ("계속 보관"): automatic backups no longer push it out. Kept
+// backups have their own limit so the browser storage stays small.
+const BACKUP_KEEP_MAX = 5;
+
+function trimBackups(list) {
+    const limit = Math.max(1, getSettings().backupKeep);
+    while (list.filter(b => !b.keep).length > limit) {
+        const oldest = list.findIndex(b => !b.keep);
+        if (oldest === -1) break;
+        list.splice(oldest, 1);
+    }
+    return list;
+}
+
+async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     const memory = getMemory(false);
     const lf = store();
     if (!memory || !lf) return false;
     const list = (await lf.getItem(backupKey())) || [];
     const { history, ...data } = memory;
-    list.push({ at: Date.now(), label, data: structuredClone(data) });
-    while (list.length > Math.max(1, getSettings().backupKeep)) list.shift();
-    await lf.setItem(backupKey(), list);
+    const kept = list.filter(b => b.keep).length;
+    // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
+    const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
+    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: structuredClone(data) };
+    if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
+    list.push(item);
+    await lf.setItem(backupKey(), trimBackups(list));
+    return item.keep ? 'kept' : true;
+}
+
+async function setBackupKeep(at, keep) {
+    const lf = store();
+    if (!lf) return false;
+    const list = (await lf.getItem(backupKey())) || [];
+    const item = list.find(b => b.at === at);
+    if (!item) return false;
+    if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
+    if (keep) item.keep = true; else delete item.keep;
+    await lf.setItem(backupKey(), trimBackups(list));
     return true;
 }
 
@@ -264,40 +294,62 @@ async function maybeAutoBackup(count) {
     }
 }
 
+function backupRowsHtml(list) {
+    return list.map(b => `
+<article class="lm-result lm-backup${b.keep ? ' lm-backup-kept' : ''}">
+  <header>${b.keep ? `<span class="lm-chip lm-chip-star">${icon('star')}<span>계속 보관</span></span>` : ''}<span class="lm-chip lm-chip-archive">${esc(b.label)}</span><span class="lm-range">${new Date(b.at).toLocaleString()}</span></header>
+  <p class="lm-hint">타임라인 ${b.data.timeline?.length ?? 0}개, 기록 ${b.data.ledger?.entries?.length ?? 0}개, 사건 ${b.data.events?.length ?? 0}개, #${b.data.cursor}까지</p>
+  <div class="lm-actions lm-actions-inline">
+    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-restore="${b.at}">${icon('backup')}<span>이 백업으로 되돌리기</span></button>
+    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-keep="${b.at}" data-keep-on="${b.keep ? '0' : '1'}">${icon('star')}<span>${b.keep ? '보관 풀기' : '계속 보관'}</span></button>
+    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-download="${b.at}">${icon('download')}<span>내려받기</span></button>
+  </div>
+</article>`).reverse().join('') || '<div class="lm-empty">아직 백업이 없어요. 지금 백업을 눌러 만들어 보세요.</div>';
+}
+
 async function openBackups() {
     const c = ctx();
     const lf = store();
     if (!lf) return toastr.error('이 브라우저에서는 백업 저장소를 쓸 수 없어요.');
-    const list = (await lf.getItem(backupKey())) || [];
+    let list = (await lf.getItem(backupKey())) || [];
     const wrap = document.createElement('div');
-    const rows = list.map((b, i) => `
-<article class="lm-result lm-backup">
-  <header><span class="lm-chip lm-chip-archive">${esc(b.label)}</span><span class="lm-range">${new Date(b.at).toLocaleString()}</span></header>
-  <p class="lm-hint">타임라인 ${b.data.timeline?.length ?? 0}개, 기록 ${b.data.ledger?.entries?.length ?? 0}개, 사건 ${b.data.events?.length ?? 0}개, #${b.data.cursor}까지</p>
-  <div class="lm-actions lm-actions-inline">
-    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-restore="${i}">${icon('backup')}<span>이 백업으로 되돌리기</span></button>
-    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-download="${i}">${icon('download')}<span>내려받기</span></button>
-  </div>
-</article>`).reverse().join('');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>백업</h3>
       <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_backup_now">${icon('save')}<span>지금 백업</span></button></div>
-      <p class="lm-hint lm-pane-intro">이 채팅의 기억을 브라우저에 최근 ${getSettings().backupKeep}개까지 보관해요. 압축을 ${getSettings().autoBackupEvery || '?'}번 할 때마다 자동으로 저장돼요.</p>
-      <div class="lm-results">${rows || '<div class="lm-empty">아직 백업이 없어요. 지금 백업을 눌러 만들어 보세요.</div>'}</div></div>`;
+      <p class="lm-hint lm-pane-intro">이 채팅의 기억을 브라우저에 최근 ${getSettings().backupKeep}개까지 보관해요. 압축을 ${getSettings().autoBackupEvery || '?'}번 할 때마다 자동으로 저장돼요. <b>계속 보관</b>한 백업은 ${BACKUP_KEEP_MAX}개까지 따로 두고, 새 백업에 밀려 지워지지 않아요.</p>
+      <div class="lm-results" id="lm_backup_list">${backupRowsHtml(list)}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
+    const rerender = async () => {
+        list = (await lf.getItem(backupKey())) || [];
+        const box = wrap.querySelector('#lm_backup_list');
+        if (box) box.innerHTML = backupRowsHtml(list);
+    };
     const popup = new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true });
     wrap.addEventListener('click', async (event) => {
         const restore = event.target.closest('[data-restore]');
         const download = event.target.closest('[data-download]');
+        const keep = event.target.closest('[data-keep]');
         if (event.target.closest('#lm_backup_now')) {
-            if (await saveBackup('수동 백업')) toastr.success('백업했어요. 창을 다시 열면 목록에 보여요.');
+            if (!getMemory(false)) return toastr.info('아직 백업할 기억이 없어요.');
+            const raw = await lmInput('지금 백업', `이 백업의 이름을 적어 주세요 (예: 전체 압축 전). 비우면 "수동 백업"이에요. 자리가 있으면 계속 보관으로 저장해요 (${BACKUP_KEEP_MAX}개까지).`, '');
+            if (raw == null || raw === false) return;
+            const saved = await saveBackup(String(raw).trim() || '수동 백업', { keep: true });
+            if (!saved) return toastr.error('백업하지 못했어요.');
+            toastr.success(saved === 'kept' ? '백업했어요. 계속 보관으로 저장했어요.' : `백업했어요. 계속 보관 자리(${BACKUP_KEEP_MAX}개)가 다 차서 보통 백업으로 저장했어요.`);
+            await rerender();
         } else if (restore) {
-            const item = list[Number(restore.dataset.restore)];
-            if (!item || !await lmConfirm('백업으로 되돌리기', `${new Date(item.at).toLocaleString()} 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
+            if (busy) return toastr.warning('작업 중에는 백업으로 되돌릴 수 없어요. 작업이 끝난 뒤에 해 주세요.');
+            const item = list.find(b => b.at === Number(restore.dataset.restore));
+            if (!item || !await lmConfirm('백업으로 되돌리기', `${esc(item.label)} (${new Date(item.at).toLocaleString()}) 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
             await restoreMemory(item.data, '백업 복원');
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
+        } else if (keep) {
+            const result = await setBackupKeep(Number(keep.dataset.keep), keep.dataset.keepOn === '1');
+            if (result === 'full') return toastr.warning(`계속 보관은 ${BACKUP_KEEP_MAX}개까지예요. 다른 백업의 보관을 먼저 풀어 주세요.`);
+            if (!result) return toastr.error('백업을 찾지 못했어요. 창을 다시 열어 주세요.');
+            await rerender();
         } else if (download) {
-            const item = list[Number(download.dataset.download)];
+            const item = list.find(b => b.at === Number(download.dataset.download));
             if (item) downloadFile(`elephant-backup-${fileSafe(c.getCurrentChatId())}-${item.at}.json`, JSON.stringify(item.data, null, 2));
         }
     });

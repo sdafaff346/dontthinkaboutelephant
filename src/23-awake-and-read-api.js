@@ -64,6 +64,8 @@ function exposeReadApi() {
         getPromptText: () => ({ main: macroTexts.main || '', anchor: macroTexts.anchor || '', recall: macroTexts.recall || '' }),
         // A compress or other job is running.
         isBusy: () => !!activity.progress,
+        // v2.7.9: names of the notices sent through SillyTavern's eventSource.
+        events: ELEPHANT_EVENTS,
     });
     try {
         Object.defineProperty(globalThis, READ_API_NAME, { value: api, configurable: true, enumerable: false, writable: false });

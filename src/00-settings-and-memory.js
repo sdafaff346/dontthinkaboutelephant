@@ -111,6 +111,9 @@ const defaultSettings = Object.freeze({
     summaryThoughts: false,
     thoughtOpen: '<thinking>',
     thoughtClose: '</thinking>',
+    // v2.7.9: which part of each message summaries read. Tag names, comma separated; empty = all.
+    summaryOnlyTags: '',
+    summarySkipTags: '',
     hideSummarized: true,
     memoryBudget: 8000,
     autoCompact: true,
@@ -480,7 +483,34 @@ function emptyMemory() {
 // call is enough. Calling both doubled every save, which hurts on big chats.
 async function persistChat() {
     const c = ctx();
-    return c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    const saved = c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    notifyMemoryChanged();
+    return saved;
+}
+
+// v2.7.9: scripts can listen instead of asking again and again. Sent through ST's event bus, so
+// JS-Slash-Runner / Tavern Helper scripts can use eventOn('elephant:memoryChanged', …).
+// Errors in a listener never reach this extension.
+const ELEPHANT_EVENTS = Object.freeze({ memoryChanged: 'elephant:memoryChanged', compressed: 'elephant:compressed' });
+let memoryChangedTimer = null;
+
+function emitElephantEvent(name, detail = {}) {
+    try {
+        const bus = ctx().eventSource;
+        const out = bus?.emit?.(name, { version: EXT_VERSION, chatId: ctx().getCurrentChatId?.() ?? null, ...detail });
+        if (out && typeof out.catch === 'function') out.catch(err => console.warn(LOG_PREFIX, `${name} listener failed`, err));
+    } catch (err) {
+        console.warn(LOG_PREFIX, `${name} not sent`, err);
+    }
+}
+
+// Many saves come in a burst (a compress saves after every step), so one notice per burst.
+function notifyMemoryChanged() {
+    if (memoryChangedTimer) clearTimeout(memoryChangedTimer);
+    memoryChangedTimer = setTimeout(() => {
+        memoryChangedTimer = null;
+        emitElephantEvent(ELEPHANT_EVENTS.memoryChanged);
+    }, 400);
 }
 
 // ST popups clip long content on a phone unless scrolling is allowed; every popup here allows it.

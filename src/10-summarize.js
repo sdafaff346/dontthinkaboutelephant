@@ -445,6 +445,7 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
         const msg = chat[i];
         // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
         if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
+        if (summaryBodyEmpty(msg)) continue;
         const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
         if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
@@ -928,6 +929,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (done) await maybeAutoBackup(done);
         if (done && stillSameChat(chatId)) syncAfter();
         if (done && stillSameChat(chatId)) { try { decorateAll(); } catch { /* buttons only */ } }
+        if (done && stillSameChat(chatId)) emitElephantEvent(ELEPHANT_EVENTS.compressed, { parts: done, upTo: getMemory(false)?.cursor ?? -1, background: false });
     } catch (err) {
         if (String(err?.message) === 'aborted') {
             if (auto && compressYielded) {

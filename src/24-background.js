@@ -604,6 +604,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     decorateAll();
     logActivity('compress', `백그라운드 압축 결과를 기억에 넣었어요 · #${before + 1}~#${cursor}${result.partial ? ' (끝난 구간까지)' : ''}`);
     toastr.success(`백그라운드에서 요약한 결과를 기억에 넣었어요 (#${cursor}까지).`, APP_NAME, { timeOut: quiet ? 6000 : 9000 });
+    emitElephantEvent(ELEPHANT_EVENTS.compressed, { upTo: cursor, background: true });
     renderLive();
     return true;
 }
