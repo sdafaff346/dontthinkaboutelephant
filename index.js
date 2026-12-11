@@ -10766,7 +10766,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.6';
+const EXT_VERSION = '2.7.7';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -19339,7 +19339,8 @@ function lockerData(memory) {
     const items = memory.ledger.entries.filter(e => e.cat === 'item').map(e => {
         let who = e.holder ? resolve(e.holder) : null;
         let guess = false;
-        if (!who) {
+        // Emptied by hand in the 사물함: stays 주인 모름 instead of a guess from the description.
+        if (!who && !e.noGuess) {
             who = guessHolder(memory, e, resolve);
             guess = !!who;
         }
@@ -19349,7 +19350,8 @@ function lockerData(memory) {
             guess,
             gone: !!e.gone || e.status === 'closed',
             type: itemType(e.type) || guessItemType(e),
-            first: firstSeen(e),
+            // A number set by hand in the 사물함 wins over the one found in the story.
+            first: Number.isInteger(e.firstAt) && e.firstAt >= 0 ? e.firstAt : firstSeen(e),
         };
     });
     const mails = (memory.events || []).filter(e => e.mail).map(e => ({ event: e, from: resolve(e.mail.from), to: resolve(e.mail.to) }));
@@ -19676,6 +19678,14 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             if (p && p.kind !== 'none' && p.kind !== 'place') holder = p.name;
         }
         const others = data.items.filter(x => x.entry.id !== e.id && !x.gone);
+        const autoAt = it ? (Number.isInteger(e.firstAt) ? null : (it.first ?? ((e.trail || [])[0]?.at >= 0 ? e.trail[0].at : null))) : null;
+        const steps = (e.trail || []).map((t, i) => ({ t, i })).filter(({ t }) => t.to || t.how);
+        const trailRows = steps.map(({ t, i }) => `
+    <li class="lm-lt-row" data-i="${i}">
+      ${t.to ? `<input class="text_pole lm-lt-to" value="${esc(t.to)}" list="lm_locker_people" maxlength="60" aria-label="가진 사람·있는 곳">` : '<span class="lm-lt-gone">없어짐</span>'}
+      <span class="lm-lt-hash" aria-hidden="true">#</span><input class="text_pole lm-lt-at" value="${Number.isInteger(t.at) && t.at >= 0 ? t.at : ''}" inputmode="numeric" maxlength="7" placeholder="번호" aria-label="메시지 번호">
+      <button type="button" class="lm-icon-btn lm-lt-del" title="이 기록 지우기" aria-label="이 기록 지우기">${icon('trash')}</button>
+    </li>`).join('');
         return `
 <article class="lm-locker-card lm-locker-form" data-id="${esc(id)}">
   <div class="lm-locker-grid2">
@@ -19685,7 +19695,9 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
     <label class="lm-locker-f"><span>중요도</span><select class="text_pole lm-lf-imp">${[1, 2, 3, 4, 5].map(n => `<option value="${n}"${(e.importance || 3) === n ? ' selected' : ''}>${n}${n === 5 ? ' (아주 중요)' : n === 1 ? ' (사소함)' : ''}</option>`).join('')}</select></label>
   </div>
   <label class="lm-locker-f"><span>설명</span><textarea class="text_pole lm-lf-val" rows="2" placeholder="어떤 물건인지, 왜 중요한지, 상태">${esc(e.value || '')}</textarea></label>
+  ${trailRows ? `<div class="lm-locker-f lm-lt"><span>가진 사람·장소가 바뀐 기록</span><ol class="lm-lt-list">${trailRows}</ol><span class="lm-hint">기록을 고치거나 지워도 위의 '가진 사람·있는 곳'은 그대로예요.</span></div>` : ''}
   <div class="lm-locker-formrow">
+    <label class="lm-locker-f lm-locker-num"><span>처음 나온 번호 #</span><input class="text_pole lm-lf-first" value="${Number.isInteger(e.firstAt) && e.firstAt >= 0 ? e.firstAt : ''}" inputmode="numeric" maxlength="7" placeholder="${autoAt !== null ? `자동 (#${autoAt})` : '비우면 자동'}"></label>
     <label class="lm-locker-check"><input type="checkbox" class="lm-lf-gone"${it?.gone ? ' checked' : ''}><span>없어짐 (잃어버림·다 씀·부서짐)</span></label>
     ${it && others.length ? `<label class="lm-locker-f lm-locker-merge"><span>같은 물건이면 합치기</span><select class="text_pole lm-lf-merge"><option value="">합치지 않음</option>${others.map(x => `<option value="${esc(x.entry.id)}">${esc(x.entry.key)}${x.who.name ? ` · ${esc(x.who.name)}` : ''}</option>`).join('')}</select></label>` : ''}
   </div>
@@ -19888,11 +19900,34 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
         value: card.querySelector('.lm-lf-val').value.trim().slice(0, 1500),
         gone: card.querySelector('.lm-lf-gone').checked,
         merge: card.querySelector('.lm-lf-merge')?.value || '',
+        first: card.querySelector('.lm-lf-first').value.trim(),
+        trail: [...card.querySelectorAll('.lm-lt-row')].map(r => ({
+            i: Number(r.dataset.i),
+            del: r.classList.contains('del'),
+            to: r.querySelector('.lm-lt-to')?.value.trim().slice(0, 60) ?? null,
+            at: r.querySelector('.lm-lt-at').value.trim(),
+        })),
     });
+
+    // '' is "not set"; anything else must be a message number of this chat.
+    const msgNumber = (v) => {
+        if (v === '') return { ok: true, n: null };
+        const n = /^\d+$/.test(v) ? Number(v) : NaN;
+        return Number.isSafeInteger(n) && n <= lastAt() ? { ok: true, n } : { ok: false };
+    };
 
     const saveItem = async (card) => {
         const f = readItemForm(card);
         if (!f.key) { toastr.warning('물건 이름을 적어 주세요.'); return; }
+        const first = msgNumber(f.first);
+        if (!first.ok) { toastr.warning(`처음 나온 번호는 0부터 ${lastAt()}까지의 숫자로 적어 주세요. 비우면 자동이에요.`); return; }
+        const steps = [];
+        for (const r of f.trail) {
+            const n = msgNumber(r.at);
+            if (!r.del && !n.ok) { toastr.warning(`기록의 번호는 0부터 ${lastAt()}까지의 숫자로 적어 주세요.`); return; }
+            if (!r.del && r.to === '') { toastr.warning('기록의 가진 사람·장소가 비어 있어요. 필요 없으면 지우기를 눌러 주세요.'); return; }
+            steps.push({ ...r, n: n.n });
+        }
         const id = card.dataset.id;
         const at = lastAt();
         const ok = await save(id === 'new' ? '사물함: 물건 추가' : '사물함: 물건 고치기', () => {
@@ -19901,6 +19936,19 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
                 e = { id: newId(), cat: 'item', key: f.key, value: f.value || f.key, importance: f.importance, pinned: false, status: 'open', updatedAt: at, knownBy: [], due: '', manual: true };
                 memory.ledger.entries.push(e);
             }
+            if (steps.length && Array.isArray(e.trail)) {
+                const byI = new Map(steps.map(r => [r.i, r]));
+                e.trail = e.trail.flatMap((t, i) => {
+                    const r = byI.get(i);
+                    if (!r) return [t];
+                    if (r.del) return [];
+                    const step = { ...t, ...(r.to !== null ? { to: r.to } : {}), at: r.n, manual: true };
+                    if (r.n === null) delete step.at;
+                    return [step];
+                });
+            }
+            if (first.n === null) delete e.firstAt;
+            else e.firstAt = first.n;
             const before = e.holder || '';
             e.key = f.key;
             e.value = f.value || e.value || f.key;
@@ -19909,9 +19957,11 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             // Added or edited by hand: the summary and the memory clean-up no longer remove it.
             e.manual = true;
             if (normName(f.holder) !== normName(before)) {
-                if (f.holder) e.trail = [...(e.trail || []), { from: before, to: f.holder, how: '', at, manual: true }].slice(-12);
+                if (f.holder) e.trail = [...(e.trail || []), { from: before, to: f.holder, how: '', at: id === 'new' && first.n !== null ? first.n : at, manual: true }].slice(-12);
                 e.holder = f.holder;
             }
+            if (f.holder) delete e.noGuess;
+            else e.noGuess = true;
             if (f.gone !== !!e.gone) {
                 if (f.gone) e.trail = [...(e.trail || []), { from: e.holder || '', to: '', how: 'lost', at, manual: true }].slice(-12);
                 e.gone = f.gone;
@@ -20022,6 +20072,16 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             state.editing = null;
             state.adding = null;
             return render();
+        }
+        const tdel = t.closest('.lm-lt-del');
+        if (tdel) {
+            const row = tdel.closest('.lm-lt-row');
+            row.classList.toggle('del');
+            const gone = row.classList.contains('del');
+            tdel.title = gone ? '지우기 취소' : '이 기록 지우기';
+            tdel.setAttribute('aria-label', tdel.title);
+            row.querySelectorAll('input').forEach(x => { x.disabled = gone; });
+            return;
         }
         if (t.closest('.lm-locker-save')) return card.querySelector('.lm-lf-key') ? saveItem(card) : saveMail(card);
         if (t.closest('.lm-locker-edit')) {

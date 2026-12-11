@@ -3206,7 +3206,19 @@
 .lm-root .lm-locker-formrow { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 16px; }
 .lm-root .lm-locker-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 .lm-root .lm-locker-merge { flex: 1 1 220px; }
-.lm-root .lm-locker-form .menu_button { margin: 0; }
+.lm-root .lm-locker-num { flex: 0 1 140px; }
+.lm-root .lm-lt-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.lm-root .lm-lt-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.lm-root .lm-lt-row .lm-lt-to { flex: 1 1 auto; }
+.lm-root .lm-lt-row .lm-lt-at { flex: 0 0 76px; width: 76px; }
+.lm-root .lm-lt-gone { flex: 1 1 auto; color: var(--lm-warn-color); font-weight: 600; font-size: 14px; }
+.lm-root .lm-lt-hash { color: var(--lm-muted); font-weight: 600; }
+.lm-root .lm-lt-del { flex: 0 0 auto; width: 32px; height: 32px; color: var(--lm-muted); }
+.lm-root .lm-lt-del .lm-ic { width: 16px; height: 16px; }
+.lm-root .lm-lt-row.del .lm-lt-to, .lm-root .lm-lt-row.del .lm-lt-at, .lm-root .lm-lt-row.del .lm-lt-gone { opacity: .45; text-decoration: line-through; }
+.lm-root .lm-lt-row.del .lm-lt-del { color: var(--lm-warn-color); }
+.lm-root .lm-lt .lm-hint { margin: 0; font-weight: 400; }
+.lm-root .lm-locker-form .menu_button { margin: 0; white-space: nowrap; }
 .lm-root .lm-locker-status { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px dashed var(--lm-line-strong); border-radius: var(--lm-r); }
 .lm-root .lm-locker-shead { display: flex; align-items: center; gap: 6px; font-size: 14px; }
 .lm-root .lm-locker-shead .lm-ic { width: 16px; height: 16px; color: var(--lm-muted); }
