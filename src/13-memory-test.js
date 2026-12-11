@@ -4,7 +4,7 @@
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.7';
+const EXT_VERSION = '2.7.8';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -290,7 +290,6 @@ async function importEvalFile(memory, data, fileName) {
 
 function memTestHtml(memory) {
     const set = memory.evalSet;
-    const s = getSettings();
     if (!set?.questions?.length) {
         return `
 <div class="lm-eval-empty">

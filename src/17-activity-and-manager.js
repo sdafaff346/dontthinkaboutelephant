@@ -259,7 +259,6 @@ function setPromptOverride(key, value) {
 function renderPromptEditors(root) {
     const host = root.querySelector('#lm_prompt_list');
     if (!host) return;
-    const s = getSettings();
     const open = new Set([...host.querySelectorAll('.lm-prompt-item[open]')].map(d => d.dataset.promptKey));
     host.innerHTML = Object.entries(PROMPT_DEFS).map(([key, def]) => `
       <details class="lm-prompt-item ${promptState(key) === 'edited' ? 'lm-modified' : ''} ${promptState(key) === 'style' ? 'lm-styled' : ''}" data-prompt-key="${key}" ${open.has(key) ? 'open' : ''}>

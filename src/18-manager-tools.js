@@ -985,6 +985,15 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     const selectTab = (name) => {
         root.querySelectorAll('.lm-tab').forEach(t => t.classList.toggle('active', t.dataset.lmTab === name));
         root.querySelectorAll('.lm-pane').forEach(pane => pane.classList.toggle('active', pane.dataset.lmPane === name));
+        // On a phone the tabs are one strip that scrolls sideways: keep the chosen tab in view (v2.7.8).
+        const strip = root.querySelector('.lm-tabs-line');
+        const on = strip?.querySelector('.lm-tab.active');
+        if (strip && on && strip.scrollWidth > strip.clientWidth) {
+            requestAnimationFrame(() => {
+                const s = strip.getBoundingClientRect(), t = on.getBoundingClientRect();
+                strip.scrollLeft += (t.left + t.width / 2) - (s.left + s.width / 2);
+            });
+        }
     };
     // Closes the manager without saving, then runs an action that changes memory.
     const closeThen = async (action) => {

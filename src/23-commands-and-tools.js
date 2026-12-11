@@ -131,7 +131,12 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-search',
         callback: async (_args, value) => {
-            const { results } = await runSearch(String(value || ''));
+            const query = String(value || '').trim();
+            if (!query) {
+                toastr.info('찾을 말을 함께 적어 주세요. 예: /lm-search 반지 | /echo', APP_NAME);
+                return '';
+            }
+            const { results } = await runSearch(query);
             return recallText(results) || '(no results)';
         },
         unnamedArgumentList: [

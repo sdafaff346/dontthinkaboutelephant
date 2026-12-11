@@ -349,7 +349,6 @@ async function saveHandoff() {
 }
 
 async function applyHandoff(data) {
-    const c = ctx();
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
     await restoreMemory({ ...data.memory, cursor: -1, hiddenRanges: [] }, '이어가기');
@@ -556,6 +555,7 @@ function syncSettingInputs() {
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
     syncRelayFields(root);
+    syncDependentFields(root);
 }
 
 // ---------------------------------------------------------------- questions about the story

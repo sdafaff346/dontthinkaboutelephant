@@ -792,6 +792,7 @@ function refreshSettingsInputs() {
     if (fallback) fallback.innerHTML = profileOptions(s.fallbackProfileId, '사용 안 함');
     syncTaskModels(root);
     syncThoughtFields(root);
+    syncDependentFields(root);
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
     try { renderPromptEditors(root); renderStyleList(root, s.promptStyle || 'default'); renderLoreList(); } catch (err) { console.warn(LOG_PREFIX, 'settings refresh', err); }
@@ -982,6 +983,29 @@ function syncRelayFields(root = document.getElementById('lm_settings')) {
     root?.querySelector('#lm_btn_relay_profile')?.closest('.lm-inline-action')?.classList.toggle('lm-relay-off', off);
 }
 
+// Options that do nothing while their parent switch is off: dimmed and locked, not hidden (v2.7.8).
+const SETTING_PARENTS = {
+    checkCharacter: 'checkContradictions',
+    checkDoubleCheck: 'checkContradictions',
+    checkContextTokens: 'checkContradictions',
+    autoCompressAt: 'autoCompress',
+    liveEvery: 'liveStateUpdate',
+    liveStateUndo: 'liveStateUpdate',
+    lockerInject: 'lockerEnabled',
+};
+
+function syncDependentFields(root = document.getElementById('lm_settings')) {
+    if (!root) return;
+    const s = getSettings();
+    for (const [key, parent] of Object.entries(SETTING_PARENTS)) {
+        const el = root.querySelector(`[data-lm-setting="${key}"]`);
+        if (!el) continue;
+        const off = !s[parent];
+        el.disabled = off;
+        el.closest('.lm-field')?.classList.toggle('lm-dep-off', off);
+    }
+}
+
 function bindSettings(root) {
     const s = getSettings();
     const { saveSettingsDebounced } = ctx();
@@ -1006,6 +1030,7 @@ function bindSettings(root) {
             if (key === 'bgCompress') closeQuickMenu();
             if (key === 'embedSource') syncRelayFields(root);
             if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
+            if (Object.values(SETTING_PARENTS).includes(key)) syncDependentFields(root);
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
@@ -1013,6 +1038,7 @@ function bindSettings(root) {
     });
     syncRelayFields(root);
     syncThoughtFields(root);
+    syncDependentFields(root);
     bindSettingsSearch(root);
     const showAll = root.querySelector('#lm_showall');
     if (showAll) {

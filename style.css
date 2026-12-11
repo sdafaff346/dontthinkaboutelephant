@@ -122,6 +122,15 @@
 
 .lm-root select.text_pole option { background: var(--lm-field); color: var(--lm-text); }
 
+/* ST paints checkboxes with the theme text color, so a light theme gives a black box with a black
+ * tick (the checked state is invisible). In day mode use our own field and ink instead (v2.7.8). */
+.lm-root[data-lm-mode="day"] input[type="checkbox"]:not(.lm-switch input) {
+    background-color: var(--lm-field);
+    border-color: var(--lm-line-strong);
+    filter: none;
+}
+.lm-root[data-lm-mode="day"] input[type="checkbox"]:not(.lm-switch input)::before { box-shadow: inset 1em 1em var(--lm-text); }
+
 .lm-root input[type="checkbox"]:not(.lm-switch input) {
     accent-color: var(--lm-accent);
     width: 16px;
@@ -868,7 +877,7 @@
 
 .lm-modes {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
     gap: 8px;
     margin-bottom: 12px;
 }
@@ -1947,6 +1956,9 @@
 /* simple settings view */
 .lm-root.lm-simple:not(.lm-searching) .lm-adv { display: none !important; }
 .lm-root:not(.lm-searching) .lm-relay-off { display: none !important; }
+/* v2.7.8: 위 스위치가 꺼져 있으면 아무 일도 안 하는 옵션은 흐리게, 못 누르게 */
+.lm-root .lm-field.lm-dep-off { opacity: .45; }
+.lm-root .lm-field.lm-dep-off .lm-switch, .lm-root .lm-field.lm-dep-off input { cursor: not-allowed; }
 .lm-root .lm-showall { display: flex; align-items: center; gap: 8px; margin: 0 2px 10px; font-size: 13px; color: var(--lm-muted); cursor: pointer; user-select: none; }
 .lm-root .lm-showall input { margin: 0; accent-color: var(--lm-accent); }
 .lm-root .lm-showall span { color: var(--lm-text); font-weight: 600; }
@@ -2231,6 +2243,10 @@
     font-size: 14px;
 }
 .popup:has(.lm-root) .popup-controls .popup-button-ok { filter: none; }
+/* v2.7.8: 내용이 짧은 탭에서도 기억장 배경이 창 끝까지 (반투명 테마에서 뒤 채팅이 비쳐 보이지 않게) */
+.popup .popup-content:has(> div > .lm-manager) { display: flex; flex-direction: column; }
+.popup .popup-content > div:has(> .lm-manager) { flex: 1 0 auto; display: flex; flex-direction: column; }
+.popup .popup-content > div > .lm-manager { flex: 1 0 auto; }
 
 @media (prefers-reduced-motion: reduce) {
     .lm-root *, .lm-root *::before, .lm-root *::after { transition: none !important; animation: none !important; }
@@ -3315,12 +3331,16 @@
 .lm-manager .lm-tabs-line { display: flex; flex-wrap: wrap; gap: 2px; }
 .lm-manager .lm-tabs-line .lm-tab { justify-content: center; min-width: 0; padding: 9px 7px 8px; gap: 4px; white-space: nowrap; letter-spacing: -0.01em; }
 @media (max-width: 600px) {
-    .lm-manager .lm-tabs-line { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 4px; }
-    /* 숫자는 아이콘 옆 같은 줄에 (모서리에 띄우면 세 자리 숫자가 아이콘을 덮어서) */
-    .lm-manager .lm-tabs-line .lm-tab { display: grid; grid-template-columns: auto auto; align-items: center; }
-    .lm-manager .lm-tabs-line .lm-tab > span:not(.lm-count) { grid-column: 1 / -1; grid-row: 2; }
+    /* v2.7.8: 휴대폰은 탭 11개를 한 줄로, 옆으로 밀어서 넘겨요 (3줄이 화면을 너무 차지해서).
+       끝 탭이 반쯤 잘려 보여서 더 있다는 걸 알 수 있고, 고른 탭은 JS가 가운데로 옮겨요. */
+    .lm-manager .lm-tabs-line {
+        display: flex; flex-wrap: nowrap; gap: 0; overflow-x: auto; overflow-y: hidden;
+        scrollbar-width: none; overscroll-behavior-x: contain; scroll-snap-type: x proximity;
+    }
+    .lm-manager .lm-tabs-line::-webkit-scrollbar { display: none; }
+    .lm-manager .lm-tabs-line .lm-tab { flex: none; flex-direction: row; align-items: center; scroll-snap-align: start; padding: 9px 9px 8px; gap: 4px; font-size: 13px; }
+    .lm-manager .lm-tabs-line .lm-tab > span:not(.lm-count) { max-width: none; overflow: visible; white-space: nowrap; letter-spacing: -0.01em; }
     .lm-manager .lm-tabs-line .lm-count { position: static; }
-    .lm-manager .lm-tabs-line .lm-tab { padding: 7px 2px 6px; gap: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* 요약 검수 줄: 타임라인 도구 바로 아래 */

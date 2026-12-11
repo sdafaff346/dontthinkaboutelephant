@@ -973,8 +973,10 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             const row = tdel.closest('.lm-lt-row');
             row.classList.toggle('del');
             const gone = row.classList.contains('del');
-            tdel.title = gone ? '지우기 취소' : '이 기록 지우기';
+            tdel.title = gone ? '되살리기' : '이 기록 지우기';
             tdel.setAttribute('aria-label', tdel.title);
+            // A struck row shows ↩ so it is clear that pressing again brings it back (v2.7.8).
+            tdel.innerHTML = icon(gone ? 'undo' : 'trash');
             row.querySelectorAll('input').forEach(x => { x.disabled = gone; });
             return;
         }

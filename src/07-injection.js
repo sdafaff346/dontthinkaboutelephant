@@ -195,7 +195,6 @@ async function openRepeatFinder() {
     const chatId = c.getCurrentChatId();
     const found = findRepeatedPhrases({ top: 30 });
     const current = new Set(bannedList().list.map(w => w.toLowerCase()));
-    const ai = repeatAi?.chatId === chatId ? repeatAi : null;
     const wrap = document.createElement('div');
     const rowHtml = (p, i, src) => `
     <label class="lm-repeat-row${p.kind ? ' ai' : ''}"><input type="checkbox" data-src="${src}" data-i="${i}" ${current.has(p.text.toLowerCase()) ? 'checked disabled' : ''}>

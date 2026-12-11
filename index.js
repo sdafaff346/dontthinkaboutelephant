@@ -6021,7 +6021,6 @@ async function openRepeatFinder() {
     const chatId = c.getCurrentChatId();
     const found = findRepeatedPhrases({ top: 30 });
     const current = new Set(bannedList().list.map(w => w.toLowerCase()));
-    const ai = repeatAi?.chatId === chatId ? repeatAi : null;
     const wrap = document.createElement('div');
     const rowHtml = (p, i, src) => `
     <label class="lm-repeat-row${p.kind ? ' ai' : ''}"><input type="checkbox" data-src="${src}" data-i="${i}" ${current.has(p.text.toLowerCase()) ? 'checked disabled' : ''}>
@@ -10499,7 +10498,6 @@ async function saveHandoff() {
 }
 
 async function applyHandoff(data) {
-    const c = ctx();
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
     await restoreMemory({ ...data.memory, cursor: -1, hiddenRanges: [] }, '이어가기');
@@ -10706,6 +10704,7 @@ function syncSettingInputs() {
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
     syncRelayFields(root);
+    syncDependentFields(root);
 }
 
 // ---------------------------------------------------------------- questions about the story
@@ -10766,7 +10765,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.7';
+const EXT_VERSION = '2.7.8';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -11052,7 +11051,6 @@ async function importEvalFile(memory, data, fileName) {
 
 function memTestHtml(memory) {
     const set = memory.evalSet;
-    const s = getSettings();
     if (!set?.questions?.length) {
         return `
 <div class="lm-eval-empty">
@@ -13409,6 +13407,7 @@ function refreshSettingsInputs() {
     if (fallback) fallback.innerHTML = profileOptions(s.fallbackProfileId, '사용 안 함');
     syncTaskModels(root);
     syncThoughtFields(root);
+    syncDependentFields(root);
     const desc = root.querySelector('#lm_preset_desc');
     if (desc) desc.textContent = INJECT_PRESETS[s.injectPreset]?.desc || '';
     try { renderPromptEditors(root); renderStyleList(root, s.promptStyle || 'default'); renderLoreList(); } catch (err) { console.warn(LOG_PREFIX, 'settings refresh', err); }
@@ -13599,6 +13598,29 @@ function syncRelayFields(root = document.getElementById('lm_settings')) {
     root?.querySelector('#lm_btn_relay_profile')?.closest('.lm-inline-action')?.classList.toggle('lm-relay-off', off);
 }
 
+// Options that do nothing while their parent switch is off: dimmed and locked, not hidden (v2.7.8).
+const SETTING_PARENTS = {
+    checkCharacter: 'checkContradictions',
+    checkDoubleCheck: 'checkContradictions',
+    checkContextTokens: 'checkContradictions',
+    autoCompressAt: 'autoCompress',
+    liveEvery: 'liveStateUpdate',
+    liveStateUndo: 'liveStateUpdate',
+    lockerInject: 'lockerEnabled',
+};
+
+function syncDependentFields(root = document.getElementById('lm_settings')) {
+    if (!root) return;
+    const s = getSettings();
+    for (const [key, parent] of Object.entries(SETTING_PARENTS)) {
+        const el = root.querySelector(`[data-lm-setting="${key}"]`);
+        if (!el) continue;
+        const off = !s[parent];
+        el.disabled = off;
+        el.closest('.lm-field')?.classList.toggle('lm-dep-off', off);
+    }
+}
+
 function bindSettings(root) {
     const s = getSettings();
     const { saveSettingsDebounced } = ctx();
@@ -13623,6 +13645,7 @@ function bindSettings(root) {
             if (key === 'bgCompress') closeQuickMenu();
             if (key === 'embedSource') syncRelayFields(root);
             if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
+            if (Object.values(SETTING_PARENTS).includes(key)) syncDependentFields(root);
         });
         if (el.type === 'number') {
             el.addEventListener('blur', () => { el.value = s[key]; });
@@ -13630,6 +13653,7 @@ function bindSettings(root) {
     });
     syncRelayFields(root);
     syncThoughtFields(root);
+    syncDependentFields(root);
     bindSettingsSearch(root);
     const showAll = root.querySelector('#lm_showall');
     if (showAll) {
@@ -14177,7 +14201,6 @@ function setPromptOverride(key, value) {
 function renderPromptEditors(root) {
     const host = root.querySelector('#lm_prompt_list');
     if (!host) return;
-    const s = getSettings();
     const open = new Set([...host.querySelectorAll('.lm-prompt-item[open]')].map(d => d.dataset.promptKey));
     host.innerHTML = Object.entries(PROMPT_DEFS).map(([key, def]) => `
       <details class="lm-prompt-item ${promptState(key) === 'edited' ? 'lm-modified' : ''} ${promptState(key) === 'style' ? 'lm-styled' : ''}" data-prompt-key="${key}" ${open.has(key) ? 'open' : ''}>
@@ -15687,6 +15710,15 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     const selectTab = (name) => {
         root.querySelectorAll('.lm-tab').forEach(t => t.classList.toggle('active', t.dataset.lmTab === name));
         root.querySelectorAll('.lm-pane').forEach(pane => pane.classList.toggle('active', pane.dataset.lmPane === name));
+        // On a phone the tabs are one strip that scrolls sideways: keep the chosen tab in view (v2.7.8).
+        const strip = root.querySelector('.lm-tabs-line');
+        const on = strip?.querySelector('.lm-tab.active');
+        if (strip && on && strip.scrollWidth > strip.clientWidth) {
+            requestAnimationFrame(() => {
+                const s = strip.getBoundingClientRect(), t = on.getBoundingClientRect();
+                strip.scrollLeft += (t.left + t.width / 2) - (s.left + s.width / 2);
+            });
+        }
     };
     // Closes the manager without saving, then runs an action that changes memory.
     const closeThen = async (action) => {
@@ -20078,8 +20110,10 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
             const row = tdel.closest('.lm-lt-row');
             row.classList.toggle('del');
             const gone = row.classList.contains('del');
-            tdel.title = gone ? '지우기 취소' : '이 기록 지우기';
+            tdel.title = gone ? '되살리기' : '이 기록 지우기';
             tdel.setAttribute('aria-label', tdel.title);
+            // A struck row shows ↩ so it is clear that pressing again brings it back (v2.7.8).
+            tdel.innerHTML = icon(gone ? 'undo' : 'trash');
             row.querySelectorAll('input').forEach(x => { x.disabled = gone; });
             return;
         }
@@ -20868,7 +20902,12 @@ function registerCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lm-search',
         callback: async (_args, value) => {
-            const { results } = await runSearch(String(value || ''));
+            const query = String(value || '').trim();
+            if (!query) {
+                toastr.info('찾을 말을 함께 적어 주세요. 예: /lm-search 반지 | /echo', APP_NAME);
+                return '';
+            }
+            const { results } = await runSearch(query);
             return recallText(results) || '(no results)';
         },
         unnamedArgumentList: [
