@@ -318,8 +318,11 @@ function stateAt(memory) {
 
 function messagesSince(index) {
     const chat = ctx().chat || [];
+    // v2.8.0: on a swipe the reply being replaced is not in the prompt, so it is not counted;
+    // the note then matches the first try word for word and the prompt cache still fits.
+    const end = statusCutoff !== null && statusCutoff >= 0 ? Math.min(statusCutoff, chat.length) : chat.length;
     let n = 0;
-    for (let i = Math.max(0, index + 1); i < chat.length; i++) {
+    for (let i = Math.max(0, index + 1); i < end; i++) {
         const m = chat[i];
         if (!m || m.is_system || isQrMessage(m)) continue;
         n++;

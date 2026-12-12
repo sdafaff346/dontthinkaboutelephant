@@ -294,12 +294,40 @@ function guarded(label, fn) {
     };
 }
 
+// v2.8.0 safe mode (?lm_safe=1): only the panel, to look at or back up the memory. Nothing goes in
+// prompts (macros stay empty), and no event handler, automatic compress, recap or background job runs.
+const SAFE_NOTE = '안전 모드로 켜졌어요. 코끼리가 AI에게 기억을 넣지 않고 자동 작업도 하지 않아요. 주소 끝의 ?lm_safe=1을 지우고 새로고침하면 원래대로 돌아와요.';
+
+function showSafeNote() {
+    const head = document.querySelector('#lm_settings .lm-head');
+    if (!head || document.getElementById('lm_safe_note')) return;
+    head.insertAdjacentHTML('afterend', `<div class="lm-callout" id="lm_safe_note" role="status"><div class="lm-callout-icon" aria-hidden="true">🛟</div><div class="lm-callout-text"><b>안전 모드</b><span>${esc(SAFE_NOTE)}</span></div></div>`);
+}
+
+function startSafeMode(eventSource, event_types) {
+    mountPanel();
+    showSafeNote();
+    eventSource.on(event_types.APP_READY, () => {
+        mountPanel();
+        showSafeNote();
+        // Registered so {{elephant…}} macros in a preset become empty instead of raw text.
+        if (!commandsRegistered) {
+            commandsRegistered = true;
+            try { registerMacros(); } catch (err) { console.error(LOG_PREFIX, 'macros failed', err); }
+        }
+        toastr.warning(esc(SAFE_NOTE), `${APP_NAME} · 안전 모드`, { timeOut: 15000 });
+    });
+    eventSource.on(event_types.CHAT_CHANGED, guarded('채팅 전환', () => { if (busy) runStop({ quiet: true }); updateStatus(); }));
+    console.log(LOG_PREFIX, 'loaded in safe mode');
+}
+
 (function init() {
     // A copy running inside the background frame only lends its functions.
     if (globalThis.__LM_DETACHED__) return;
     getSettings();
     try { checkLocalEmbedCrash(); } catch (err) { console.warn(LOG_PREFIX, 'local embed check failed', err); }
     const { eventSource, event_types } = ctx();
+    if (SAFE_MODE) return startSafeMode(eventSource, event_types);
     try { loadFont(); } catch { /* cosmetic only */ }
     try { exposeReadApi(); } catch (err) { console.warn(LOG_PREFIX, 'read api', err); }
     try { watchAwake(); } catch (err) { console.warn(LOG_PREFIX, 'wake lock', err); }

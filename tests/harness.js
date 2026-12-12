@@ -13,7 +13,7 @@ function makeChat(n, text = (i) => `Line ${i}`) {
     return chat;
 }
 
-function load({ chat = makeChat(30), reply = '', profiles = [], sources = {}, chatId = 'c', fetchImpl = null } = {}) {
+function load({ chat = makeChat(30), reply = '', profiles = [], sources = {}, chatId = 'c', fetchImpl = null, globals = {} } = {}) {
     const state = { reply, delay: 0, fail: null, calls: [], chatId };
     const prompts = {};
     const toasts = [];
@@ -61,6 +61,7 @@ function load({ chat = makeChat(30), reply = '', profiles = [], sources = {}, ch
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         setTimeout, clearTimeout, setInterval: () => 0, AbortController, structuredClone, queueMicrotask,
     };
+    Object.assign(sandbox, globals);
     sandbox.globalThis = sandbox;
     vm.createContext(sandbox);
     vm.runInContext(SOURCE, sandbox, { filename: 'index.js' });

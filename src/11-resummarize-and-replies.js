@@ -108,6 +108,7 @@ async function runFillGaps({ asked = false } = {}) {
             const left = summaryGaps(memory);
             toastr.success(`빈 구간을 에피소드 ${added}개로 채웠어요.${left.length ? ` 남은 구간: ${gapLabel(left)}` : ''}`, APP_NAME);
             logActivity('compress', `빈 구간 요약: 에피소드 ${added}개`);
+            notifyWorkDone(`빈 구간 요약이 끝났어요 · 에피소드 ${added}개`);
             syncAfter();
         }
     } catch (err) {
@@ -184,6 +185,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         applyLedgerOps(memory, ops, batch.to);
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
+        notifyWorkDone('다시 요약이 끝났어요.');
         syncAfter();
     } catch (err) {
         if (String(err?.message) === 'aborted') toastr.info('중지했습니다.');

@@ -180,6 +180,7 @@ const defaultSettings = Object.freeze({
     bgCompress: true,
     webFont: false,
     keepAwake: true,
+    doneNotify: false,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -200,6 +201,7 @@ const defaultSettings = Object.freeze({
     bannedInChat: true,
     bannedTellModel: false,
     recallMaxWaitMs: 3000,
+    recallReuseOnSwipe: false,
     qrMessages: 'aside',
     statusMode: 'auto',
     statusPattern: '',
@@ -503,6 +505,40 @@ function emitElephantEvent(name, detail = {}) {
         console.warn(LOG_PREFIX, `${name} not sent`, err);
     }
 }
+
+// v2.8.0: when a long job ends while the page is in the background (another app or tab on a
+// phone), a system notice and a short vibration say so. Off by default; nothing happens while
+// the page is in front, because the usual toast is already there.
+function notifyWorkDone(text) {
+    try {
+        if (!getSettings().doneNotify) return;
+        if (document.visibilityState === 'visible' && document.hasFocus?.() !== false) return;
+        try { navigator.vibrate?.([180, 90, 180]); } catch { /* not supported */ }
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        const options = { body: String(text || '').slice(0, 200), tag: 'elephant-done', icon: '/favicon.ico' };
+        // Phones refuse new Notification() in a page; a service worker, when there is one, can show it.
+        const show = () => { try { new Notification(APP_NAME, options); } catch { /* refused */ } };
+        const sw = navigator.serviceWorker?.getRegistration?.();
+        if (sw && typeof sw.then === 'function') {
+            sw.then(reg => (reg?.showNotification ? reg.showNotification(APP_NAME, options) : show())).catch(show);
+        } else show();
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'done notice failed', err);
+    }
+}
+
+// Asked when the setting is turned on (a click, which browsers require). Returns the result.
+async function askNotifyPermission() {
+    if (typeof Notification === 'undefined') return 'unsupported';
+    if (Notification.permission !== 'default') return Notification.permission;
+    try { return await Notification.requestPermission(); } catch { return 'denied'; }
+}
+
+// v2.8.0: opening SillyTavern with ?lm_safe=1 in the address starts this extension without
+// putting anything in prompts and without automatic work, for when the page breaks.
+const SAFE_MODE = (() => {
+    try { return /[?&]lm_safe=1(?:[&#]|$)/.test(String(globalThis.location?.search || '')); } catch { return false; }
+})();
 
 // Many saves come in a burst (a compress saves after every step), so one notice per burst.
 function notifyMemoryChanged() {

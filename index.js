@@ -180,6 +180,7 @@ const defaultSettings = Object.freeze({
     bgCompress: true,
     webFont: false,
     keepAwake: true,
+    doneNotify: false,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -200,6 +201,7 @@ const defaultSettings = Object.freeze({
     bannedInChat: true,
     bannedTellModel: false,
     recallMaxWaitMs: 3000,
+    recallReuseOnSwipe: false,
     qrMessages: 'aside',
     statusMode: 'auto',
     statusPattern: '',
@@ -503,6 +505,40 @@ function emitElephantEvent(name, detail = {}) {
         console.warn(LOG_PREFIX, `${name} not sent`, err);
     }
 }
+
+// v2.8.0: when a long job ends while the page is in the background (another app or tab on a
+// phone), a system notice and a short vibration say so. Off by default; nothing happens while
+// the page is in front, because the usual toast is already there.
+function notifyWorkDone(text) {
+    try {
+        if (!getSettings().doneNotify) return;
+        if (document.visibilityState === 'visible' && document.hasFocus?.() !== false) return;
+        try { navigator.vibrate?.([180, 90, 180]); } catch { /* not supported */ }
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        const options = { body: String(text || '').slice(0, 200), tag: 'elephant-done', icon: '/favicon.ico' };
+        // Phones refuse new Notification() in a page; a service worker, when there is one, can show it.
+        const show = () => { try { new Notification(APP_NAME, options); } catch { /* refused */ } };
+        const sw = navigator.serviceWorker?.getRegistration?.();
+        if (sw && typeof sw.then === 'function') {
+            sw.then(reg => (reg?.showNotification ? reg.showNotification(APP_NAME, options) : show())).catch(show);
+        } else show();
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'done notice failed', err);
+    }
+}
+
+// Asked when the setting is turned on (a click, which browsers require). Returns the result.
+async function askNotifyPermission() {
+    if (typeof Notification === 'undefined') return 'unsupported';
+    if (Notification.permission !== 'default') return Notification.permission;
+    try { return await Notification.requestPermission(); } catch { return 'denied'; }
+}
+
+// v2.8.0: opening SillyTavern with ?lm_safe=1 in the address starts this extension without
+// putting anything in prompts and without automatic work, for when the page breaks.
+const SAFE_MODE = (() => {
+    try { return /[?&]lm_safe=1(?:[&#]|$)/.test(String(globalThis.location?.search || '')); } catch { return false; }
+})();
 
 // Many saves come in a burst (a compress saves after every step), so one notice per burst.
 function notifyMemoryChanged() {
@@ -4106,8 +4142,11 @@ function stateAt(memory) {
 
 function messagesSince(index) {
     const chat = ctx().chat || [];
+    // v2.8.0: on a swipe the reply being replaced is not in the prompt, so it is not counted;
+    // the note then matches the first try word for word and the prompt cache still fits.
+    const end = statusCutoff !== null && statusCutoff >= 0 ? Math.min(statusCutoff, chat.length) : chat.length;
     let n = 0;
-    for (let i = Math.max(0, index + 1); i < chat.length; i++) {
+    for (let i = Math.max(0, index + 1); i < end; i++) {
         const m = chat[i];
         if (!m || m.is_system || isQrMessage(m)) continue;
         n++;
@@ -6222,7 +6261,7 @@ let macroNoticeShown = false;
 
 function macroValue(which) {
     const s = getSettings();
-    if (!s.enabled) return '';
+    if (!s.enabled || SAFE_MODE) return '';
     if (s.injectMode !== 'macro') {
         // Placed automatically as well: returning the text here would send it twice.
         if (!macroNoticeShown) {
@@ -6259,7 +6298,7 @@ function placeLayer(key, which, text, position, depth, role = ROLES.system) {
 
 function refreshInjection() {
     const s = getSettings();
-    const memory = s.enabled ? getMemory(false) : null;
+    const memory = s.enabled && !SAFE_MODE ? getMemory(false) : null;
     if (!memory) {
         placeLayer(PROMPT_KEY_MAIN, 'main', '', POSITIONS.in_prompt, 0);
         placeLayer(PROMPT_KEY_ANCHOR, 'anchor', '', POSITIONS.in_chat, 0);
@@ -6400,6 +6439,18 @@ async function expandQueries(memory, recentChat) {
         .slice(0, cross ? 8 : 4);
 }
 
+// v2.8.0: a swipe or regenerate asks for the same turn again. With the setting on, the last
+// search is used again when the user's side of the chat and the memory are unchanged: no query
+// expansion or meaning-search calls, and the recall block stays the same for the prompt cache.
+let lastRecallReuse = null;
+const RECALL_REUSE_TYPES = new Set(['swipe', 'regenerate']);
+
+function recallReuseKey(memory, base, noInput) {
+    const s = getSettings();
+    return [ctx().getCurrentChatId?.() ?? '', noInput ? 1 : 0, fnv1a(base), memoryFingerprint(memory), String(memory.recallMute || ''),
+        s.recallTopK, s.recallRawDialogue ? 1 : 0, s.queryExpansion ? 1 : 0, s.vectorEnabled ? 1 : 0].join('|');
+}
+
 async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
     lastRecallResults = [];
@@ -6421,7 +6472,10 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         // small and leaves out original dialogue, whose vivid lines the model tends to pick up.
         const noRaw = !s.recallRawDialogue || noInput;
         const topK = noInput ? Math.ceil(s.recallTopK / 2) : null;
-        const full = (async () => {
+        let reuseKey = null;
+        try { if (s.recallReuseOnSwipe) reuseKey = recallReuseKey(memory, base, noInput); } catch (err) { console.warn(LOG_PREFIX, 'recall reuse key', err); }
+        const reuse = reuseKey && RECALL_REUSE_TYPES.has(type) && lastRecallReuse?.key === reuseKey ? lastRecallReuse : null;
+        const full = reuse ? Promise.resolve({ ...reuse.outcome }) : (async () => {
             const queries = [base];
             try {
                 if (!noInput) queries.push(...await expandQueries(memory, recentChat));
@@ -6441,14 +6495,17 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
         const { dense, queries, reminisce = '', named = [] } = outcome;
+        lastRecallReuse = reuseKey && !late ? { key: reuseKey, outcome } : null;
         const results = withoutPicked(outcome.results, picks);
-        noteRecallTurn(results);
+        // The reused results were already counted for this turn when they were first found.
+        if (!reuse) noteRecallTurn(results);
         lastRecallResults = results;
         lastRecallInfo = { reminisce, named };
         text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
-        logActivity('recall', `${results.length
+        if (reuse) logActivity('recall', `${type === 'swipe' ? '스와이프' : '재생성'}이라 지난 회상 ${results.length}개를 그대로 썼어요 (새 검색·호출 없음)`, 'ok');
+        else logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
             : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
@@ -6479,7 +6536,7 @@ function maskBannedInPrompt(chat, type) {
 }
 
 globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, type) {
-    if (type === 'quiet') return;
+    if (type === 'quiet' || SAFE_MODE) return;
     try {
         // A swipe rewrites the last reply, so its old status bar must not count as "latest".
         statusCutoff = type === 'swipe' ? ctx().chat.length - 1 : null;
@@ -9543,6 +9600,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
             const last = batches[done - 1];
             logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);
+            notifyWorkDone(`압축이 끝났어요 · #${batches[0].from}~#${last.to} · ${done}개 구간`);
         }
         if (done && stillSameChat(chatId)) {
             await maybePickCanon(getMemory(true), chatId);
@@ -9757,6 +9815,7 @@ async function runFillGaps({ asked = false } = {}) {
             const left = summaryGaps(memory);
             toastr.success(`빈 구간을 에피소드 ${added}개로 채웠어요.${left.length ? ` 남은 구간: ${gapLabel(left)}` : ''}`, APP_NAME);
             logActivity('compress', `빈 구간 요약: 에피소드 ${added}개`);
+            notifyWorkDone(`빈 구간 요약이 끝났어요 · 에피소드 ${added}개`);
             syncAfter();
         }
     } catch (err) {
@@ -9833,6 +9892,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         applyLedgerOps(memory, ops, batch.to);
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
+        notifyWorkDone('다시 요약이 끝났어요.');
         syncAfter();
     } catch (err) {
         if (String(err?.message) === 'aborted') toastr.info('중지했습니다.');
@@ -10943,7 +11003,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.7.9';
+const EXT_VERSION = '2.8.0';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -13140,6 +13200,7 @@ function settingsHtml() {
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
             ${checkRow('keepAwake', '긴 작업 중 화면 켜 두기', '압축처럼 오래 걸리는 작업이 도는 동안만 휴대폰·태블릿 화면이 꺼지지 않게 해요. 끝나면 바로 풀려요. 지원하지 않는 브라우저에서는 아무 일도 안 해요')}
+            ${checkRow('doneNotify', '다른 앱에 있을 때 작업 끝 알림', '압축·다시 요약·백그라운드 압축이 끝났을 때 다른 앱이나 탭을 보고 있으면 알림과 짧은 진동으로 알려요. 켜면 브라우저가 알림 허용을 물어봐요. 휴대폰 브라우저에 따라 진동만 오거나 아무것도 안 올 수 있어요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -13197,6 +13258,7 @@ function settingsHtml() {
           ${checkRow('recallEnabled', '옛 장면 떠올리기 (회상)', '답변하기 직전에 지금 장면과 관련된 옛 기억을 찾아서 AI에게 같이 보여줘요. 켜 두는 걸 추천해요')}
           ${checkRow('queryExpansion', '돌려 말해도 찾기', '"그때 그 일" 같은 말을 구체적인 검색어로 바꿔요. 답변마다 짧은 호출이 1번 늘어요')}
           ${numberRow('recallMaxWaitMs', '답변 전 최대 대기', 1000, 60000, '답변을 생성하기 전 기억 검색에 쓰는 시간의 상한이에요. 넘으면 키워드 검색 결과만 넣고 바로 답변을 생성해요. 걸린 시간은 활동 기록에 남아요')}
+          ${checkRow('recallReuseOnSwipe', '스와이프·재생성 때 지난 회상 다시 쓰기', '내 메시지와 기억이 그대로면 직전 답변 때 찾은 옛 기억을 그대로 넣어요. 검색과 검색어 넓히기 호출이 없어 빨라지고, 넣는 기억이 안 바뀌어 캐시도 잘 맞아요. 스와이프마다 다른 기억을 보고 싶으면 꺼 두세요')}
           ${group('옛 문체·금지어', '오래된 기록은 사실만 참고하고 말투는 따라 하지 않게')}
           <div class="lm-field lm-field-stack" id="lm_recall_mute_row">
             <div class="lm-field-text"><span class="lm-field-label">이 채팅에서 회상하지 않을 말</span><span class="lm-hint">쉼표로 구분해요. 이 말이 들어간 지난 장면은 회상으로 넣지 않아요. AI가 같은 옛 일을 자꾸 꺼낼 때 그 장면의 말(예: 대게, 긴자)을 적어요. 기억에서 지우지는 않아요</span></div>
@@ -13824,6 +13886,12 @@ function bindSettings(root) {
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
             if (key === 'bgCompress') closeQuickMenu();
+            if (key === 'doneNotify' && el.checked) {
+                askNotifyPermission().then(r => {
+                    if (r === 'granted') toastr.success('알림을 허용했어요. 다른 앱에 있을 때 작업이 끝나면 알려 줄게요.', APP_NAME);
+                    else toastr.info(r === 'unsupported' ? '이 브라우저는 알림을 지원하지 않아요. 진동만 지원하면 진동으로 알려요.' : '알림이 허용되지 않았어요. 브라우저 사이트 설정에서 알림을 허용하면 알림이 와요. 그 전엔 진동만 해요.', APP_NAME, { timeOut: 9000 });
+                }).catch(() => {});
+            }
             if (key === 'embedSource') syncRelayFields(root);
             if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
             if (Object.values(SETTING_PARENTS).includes(key)) syncDependentFields(root);
@@ -14248,14 +14316,17 @@ function renderLive() {
 
     const tokens = memory ? estTokens(buildMemoryText(memory)) : 0;
     const inj = activity.last.inject;
-    if (!s.enabled) rows.push(liveRow('off', '기억 주입', '꺼짐 · AI에게 아무것도 보내지 않아요'));
+    if (SAFE_MODE) rows.push(liveRow('off', '기억 주입', '안전 모드라 쉬어요 · AI에게 아무것도 보내지 않아요'));
+    else if (!s.enabled) rows.push(liveRow('off', '기억 주입', '꺼짐 · AI에게 아무것도 보내지 않아요'));
     else if (!tokens) rows.push(liveRow('idle', '기억 주입', '아직 보낼 기억이 없어요. 압축을 눌러 시작하세요'));
     else rows.push(liveRow('on', '기억 주입', inj ? esc(inj.text) : `답변마다 약 ${tokens.toLocaleString()}토큰을 넣어요`, inj?.t));
 
     const indexAll = s.indexAllMessages;
     const scope = indexAll ? '숨긴 메시지 포함 전체' : '요약된 부분만';
     const count = memory ? corpusCount(memory) : 0;
-    if (!s.recallEnabled) {
+    if (SAFE_MODE) {
+        rows.push(liveRow('off', '회상', '안전 모드라 쉬어요'));
+    } else if (!s.recallEnabled) {
         rows.push(liveRow('off', '회상', '꺼짐'));
     } else {
         const rc = activity.last.recall;
@@ -14279,7 +14350,8 @@ function renderLive() {
     }
 
     const pending = unsummarizedRange().count;
-    if (!s.autoCompress) rows.push(liveRow('off', '자동 압축', `꺼짐 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
+    if (SAFE_MODE) rows.push(liveRow('off', '자동 압축', `안전 모드라 쉬어요 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
+    else if (!s.autoCompress) rows.push(liveRow('off', '자동 압축', `꺼짐 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
     else {
         const au = activity.last.auto;
         rows.push(liveRow('on', '자동 압축', `미요약 ${pending.toLocaleString()} / ${s.autoCompressAt.toLocaleString()}${au ? ` · 최근 ${esc(au.text)}` : ''}`, au?.t, 'autoCompress'));
@@ -22135,6 +22207,7 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
         try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
         logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
         if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
+        if (!stopped) notifyWorkDone(`${label} · 백그라운드 압축을 ${bgNotice.text}`);
         return;
     }
     const reached = result.memory.cursor;
@@ -22148,6 +22221,7 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
         }
         if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
         else bgNotice = { label, text: `요약이 끝나서 기억에 넣었어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
+        notifyWorkDone(`${label} · ${bgNotice.text}`);
         return;
     }
     if (outcome === 'ok') {
@@ -22163,6 +22237,7 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
         toastr.success(`${esc(label)} 채팅 요약이 끝났어요${esc(tail)}. 그 채팅을 열면 기억에 넣어요.`, APP_NAME, { timeOut: 12000 });
     }
     logActivity('compress', `백그라운드 압축 끝 · ${label} · ${bgNotice.text}`);
+    notifyWorkDone(`${label} · ${bgNotice.text}`);
 }
 
 function stopBackgroundCompress() {
@@ -22562,12 +22637,40 @@ function guarded(label, fn) {
     };
 }
 
+// v2.8.0 safe mode (?lm_safe=1): only the panel, to look at or back up the memory. Nothing goes in
+// prompts (macros stay empty), and no event handler, automatic compress, recap or background job runs.
+const SAFE_NOTE = '안전 모드로 켜졌어요. 코끼리가 AI에게 기억을 넣지 않고 자동 작업도 하지 않아요. 주소 끝의 ?lm_safe=1을 지우고 새로고침하면 원래대로 돌아와요.';
+
+function showSafeNote() {
+    const head = document.querySelector('#lm_settings .lm-head');
+    if (!head || document.getElementById('lm_safe_note')) return;
+    head.insertAdjacentHTML('afterend', `<div class="lm-callout" id="lm_safe_note" role="status"><div class="lm-callout-icon" aria-hidden="true">🛟</div><div class="lm-callout-text"><b>안전 모드</b><span>${esc(SAFE_NOTE)}</span></div></div>`);
+}
+
+function startSafeMode(eventSource, event_types) {
+    mountPanel();
+    showSafeNote();
+    eventSource.on(event_types.APP_READY, () => {
+        mountPanel();
+        showSafeNote();
+        // Registered so {{elephant…}} macros in a preset become empty instead of raw text.
+        if (!commandsRegistered) {
+            commandsRegistered = true;
+            try { registerMacros(); } catch (err) { console.error(LOG_PREFIX, 'macros failed', err); }
+        }
+        toastr.warning(esc(SAFE_NOTE), `${APP_NAME} · 안전 모드`, { timeOut: 15000 });
+    });
+    eventSource.on(event_types.CHAT_CHANGED, guarded('채팅 전환', () => { if (busy) runStop({ quiet: true }); updateStatus(); }));
+    console.log(LOG_PREFIX, 'loaded in safe mode');
+}
+
 (function init() {
     // A copy running inside the background frame only lends its functions.
     if (globalThis.__LM_DETACHED__) return;
     getSettings();
     try { checkLocalEmbedCrash(); } catch (err) { console.warn(LOG_PREFIX, 'local embed check failed', err); }
     const { eventSource, event_types } = ctx();
+    if (SAFE_MODE) return startSafeMode(eventSource, event_types);
     try { loadFont(); } catch { /* cosmetic only */ }
     try { exposeReadApi(); } catch (err) { console.warn(LOG_PREFIX, 'read api', err); }
     try { watchAwake(); } catch (err) { console.warn(LOG_PREFIX, 'wake lock', err); }

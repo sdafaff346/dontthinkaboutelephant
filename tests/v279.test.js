@@ -123,7 +123,7 @@ const msg = (mes, extra = {}) => ({ is_user: false, name: 'Rin', mes, is_system:
         assert.strictEqual(sent.length, 1, 'one notice per burst of saves');
         assert.strictEqual(sent[0][0], 'elephant:memoryChanged');
         assert.strictEqual(sent[0][1].chatId, 'c');
-        assert.strictEqual(sent[0][1].version, '2.7.9');
+        assert.match(sent[0][1].version, /^\d+\.\d+\.\d+$/);
         // a listener that throws never breaks the extension
         h.context.eventSource.emit = async () => { throw new Error('bad listener'); };
         T.emitElephantEvent(T.ELEPHANT_EVENTS.compressed, { upTo: 3 });

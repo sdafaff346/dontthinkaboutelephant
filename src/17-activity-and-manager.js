@@ -125,14 +125,17 @@ function renderLive() {
 
     const tokens = memory ? estTokens(buildMemoryText(memory)) : 0;
     const inj = activity.last.inject;
-    if (!s.enabled) rows.push(liveRow('off', '기억 주입', '꺼짐 · AI에게 아무것도 보내지 않아요'));
+    if (SAFE_MODE) rows.push(liveRow('off', '기억 주입', '안전 모드라 쉬어요 · AI에게 아무것도 보내지 않아요'));
+    else if (!s.enabled) rows.push(liveRow('off', '기억 주입', '꺼짐 · AI에게 아무것도 보내지 않아요'));
     else if (!tokens) rows.push(liveRow('idle', '기억 주입', '아직 보낼 기억이 없어요. 압축을 눌러 시작하세요'));
     else rows.push(liveRow('on', '기억 주입', inj ? esc(inj.text) : `답변마다 약 ${tokens.toLocaleString()}토큰을 넣어요`, inj?.t));
 
     const indexAll = s.indexAllMessages;
     const scope = indexAll ? '숨긴 메시지 포함 전체' : '요약된 부분만';
     const count = memory ? corpusCount(memory) : 0;
-    if (!s.recallEnabled) {
+    if (SAFE_MODE) {
+        rows.push(liveRow('off', '회상', '안전 모드라 쉬어요'));
+    } else if (!s.recallEnabled) {
         rows.push(liveRow('off', '회상', '꺼짐'));
     } else {
         const rc = activity.last.recall;
@@ -156,7 +159,8 @@ function renderLive() {
     }
 
     const pending = unsummarizedRange().count;
-    if (!s.autoCompress) rows.push(liveRow('off', '자동 압축', `꺼짐 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
+    if (SAFE_MODE) rows.push(liveRow('off', '자동 압축', `안전 모드라 쉬어요 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
+    else if (!s.autoCompress) rows.push(liveRow('off', '자동 압축', `꺼짐 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
     else {
         const au = activity.last.auto;
         rows.push(liveRow('on', '자동 압축', `미요약 ${pending.toLocaleString()} / ${s.autoCompressAt.toLocaleString()}${au ? ` · 최근 ${esc(au.text)}` : ''}`, au?.t, 'autoCompress'));

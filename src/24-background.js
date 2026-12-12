@@ -488,6 +488,7 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
         try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
         logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
         if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
+        if (!stopped) notifyWorkDone(`${label} · 백그라운드 압축을 ${bgNotice.text}`);
         return;
     }
     const reached = result.memory.cursor;
@@ -501,6 +502,7 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
         }
         if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
         else bgNotice = { label, text: `요약이 끝나서 기억에 넣었어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
+        notifyWorkDone(`${label} · ${bgNotice.text}`);
         return;
     }
     if (outcome === 'ok') {
@@ -516,6 +518,7 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
         toastr.success(`${esc(label)} 채팅 요약이 끝났어요${esc(tail)}. 그 채팅을 열면 기억에 넣어요.`, APP_NAME, { timeOut: 12000 });
     }
     logActivity('compress', `백그라운드 압축 끝 · ${label} · ${bgNotice.text}`);
+    notifyWorkDone(`${label} · ${bgNotice.text}`);
 }
 
 function stopBackgroundCompress() {

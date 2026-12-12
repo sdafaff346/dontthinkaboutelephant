@@ -347,6 +347,7 @@ function settingsHtml() {
             ${checkRow('includePreset', '프로필의 샘플링 설정 사용', '프롬프트는 늘 이 확장 전용이에요. 프리셋의 온도 같은 생성 설정만 가져와요')}
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
             ${checkRow('keepAwake', '긴 작업 중 화면 켜 두기', '압축처럼 오래 걸리는 작업이 도는 동안만 휴대폰·태블릿 화면이 꺼지지 않게 해요. 끝나면 바로 풀려요. 지원하지 않는 브라우저에서는 아무 일도 안 해요')}
+            ${checkRow('doneNotify', '다른 앱에 있을 때 작업 끝 알림', '압축·다시 요약·백그라운드 압축이 끝났을 때 다른 앱이나 탭을 보고 있으면 알림과 짧은 진동으로 알려요. 켜면 브라우저가 알림 허용을 물어봐요. 휴대폰 브라우저에 따라 진동만 오거나 아무것도 안 올 수 있어요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -404,6 +405,7 @@ function settingsHtml() {
           ${checkRow('recallEnabled', '옛 장면 떠올리기 (회상)', '답변하기 직전에 지금 장면과 관련된 옛 기억을 찾아서 AI에게 같이 보여줘요. 켜 두는 걸 추천해요')}
           ${checkRow('queryExpansion', '돌려 말해도 찾기', '"그때 그 일" 같은 말을 구체적인 검색어로 바꿔요. 답변마다 짧은 호출이 1번 늘어요')}
           ${numberRow('recallMaxWaitMs', '답변 전 최대 대기', 1000, 60000, '답변을 생성하기 전 기억 검색에 쓰는 시간의 상한이에요. 넘으면 키워드 검색 결과만 넣고 바로 답변을 생성해요. 걸린 시간은 활동 기록에 남아요')}
+          ${checkRow('recallReuseOnSwipe', '스와이프·재생성 때 지난 회상 다시 쓰기', '내 메시지와 기억이 그대로면 직전 답변 때 찾은 옛 기억을 그대로 넣어요. 검색과 검색어 넓히기 호출이 없어 빨라지고, 넣는 기억이 안 바뀌어 캐시도 잘 맞아요. 스와이프마다 다른 기억을 보고 싶으면 꺼 두세요')}
           ${group('옛 문체·금지어', '오래된 기록은 사실만 참고하고 말투는 따라 하지 않게')}
           <div class="lm-field lm-field-stack" id="lm_recall_mute_row">
             <div class="lm-field-text"><span class="lm-field-label">이 채팅에서 회상하지 않을 말</span><span class="lm-hint">쉼표로 구분해요. 이 말이 들어간 지난 장면은 회상으로 넣지 않아요. AI가 같은 옛 일을 자꾸 꺼낼 때 그 장면의 말(예: 대게, 긴자)을 적어요. 기억에서 지우지는 않아요</span></div>
@@ -1031,6 +1033,12 @@ function bindSettings(root) {
             if (key === 'webFont') loadFont();
             if (key === 'quickButton' || key === 'enabled') addQuickButton();
             if (key === 'bgCompress') closeQuickMenu();
+            if (key === 'doneNotify' && el.checked) {
+                askNotifyPermission().then(r => {
+                    if (r === 'granted') toastr.success('알림을 허용했어요. 다른 앱에 있을 때 작업이 끝나면 알려 줄게요.', APP_NAME);
+                    else toastr.info(r === 'unsupported' ? '이 브라우저는 알림을 지원하지 않아요. 진동만 지원하면 진동으로 알려요.' : '알림이 허용되지 않았어요. 브라우저 사이트 설정에서 알림을 허용하면 알림이 와요. 그 전엔 진동만 해요.', APP_NAME, { timeOut: 9000 });
+                }).catch(() => {});
+            }
             if (key === 'embedSource') syncRelayFields(root);
             if (key === 'summaryThoughts' || key === 'thoughtOpen' || key === 'thoughtClose') syncThoughtFields(root);
             if (Object.values(SETTING_PARENTS).includes(key)) syncDependentFields(root);

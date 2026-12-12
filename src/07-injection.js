@@ -272,7 +272,7 @@ let macroNoticeShown = false;
 
 function macroValue(which) {
     const s = getSettings();
-    if (!s.enabled) return '';
+    if (!s.enabled || SAFE_MODE) return '';
     if (s.injectMode !== 'macro') {
         // Placed automatically as well: returning the text here would send it twice.
         if (!macroNoticeShown) {
@@ -309,7 +309,7 @@ function placeLayer(key, which, text, position, depth, role = ROLES.system) {
 
 function refreshInjection() {
     const s = getSettings();
-    const memory = s.enabled ? getMemory(false) : null;
+    const memory = s.enabled && !SAFE_MODE ? getMemory(false) : null;
     if (!memory) {
         placeLayer(PROMPT_KEY_MAIN, 'main', '', POSITIONS.in_prompt, 0);
         placeLayer(PROMPT_KEY_ANCHOR, 'anchor', '', POSITIONS.in_chat, 0);
@@ -450,6 +450,18 @@ async function expandQueries(memory, recentChat) {
         .slice(0, cross ? 8 : 4);
 }
 
+// v2.8.0: a swipe or regenerate asks for the same turn again. With the setting on, the last
+// search is used again when the user's side of the chat and the memory are unchanged: no query
+// expansion or meaning-search calls, and the recall block stays the same for the prompt cache.
+let lastRecallReuse = null;
+const RECALL_REUSE_TYPES = new Set(['swipe', 'regenerate']);
+
+function recallReuseKey(memory, base, noInput) {
+    const s = getSettings();
+    return [ctx().getCurrentChatId?.() ?? '', noInput ? 1 : 0, fnv1a(base), memoryFingerprint(memory), String(memory.recallMute || ''),
+        s.recallTopK, s.recallRawDialogue ? 1 : 0, s.queryExpansion ? 1 : 0, s.vectorEnabled ? 1 : 0].join('|');
+}
+
 async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
     lastRecallResults = [];
@@ -471,7 +483,10 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         // small and leaves out original dialogue, whose vivid lines the model tends to pick up.
         const noRaw = !s.recallRawDialogue || noInput;
         const topK = noInput ? Math.ceil(s.recallTopK / 2) : null;
-        const full = (async () => {
+        let reuseKey = null;
+        try { if (s.recallReuseOnSwipe) reuseKey = recallReuseKey(memory, base, noInput); } catch (err) { console.warn(LOG_PREFIX, 'recall reuse key', err); }
+        const reuse = reuseKey && RECALL_REUSE_TYPES.has(type) && lastRecallReuse?.key === reuseKey ? lastRecallReuse : null;
+        const full = reuse ? Promise.resolve({ ...reuse.outcome }) : (async () => {
             const queries = [base];
             try {
                 if (!noInput) queries.push(...await expandQueries(memory, recentChat));
@@ -491,14 +506,17 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
         const { dense, queries, reminisce = '', named = [] } = outcome;
+        lastRecallReuse = reuseKey && !late ? { key: reuseKey, outcome } : null;
         const results = withoutPicked(outcome.results, picks);
-        noteRecallTurn(results);
+        // The reused results were already counted for this turn when they were first found.
+        if (!reuse) noteRecallTurn(results);
         lastRecallResults = results;
         lastRecallInfo = { reminisce, named };
         text = recallText(results, { noInput });
         const raw = results.filter(r => r.item?.kind === 'raw').length;
         const secs = ((Date.now() - started) / 1000).toFixed(1);
-        logActivity('recall', `${results.length
+        if (reuse) logActivity('recall', `${type === 'swipe' ? '스와이프' : '재생성'}이라 지난 회상 ${results.length}개를 그대로 썼어요 (새 검색·호출 없음)`, 'ok');
+        else logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
             : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
@@ -529,7 +547,7 @@ function maskBannedInPrompt(chat, type) {
 }
 
 globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, type) {
-    if (type === 'quiet') return;
+    if (type === 'quiet' || SAFE_MODE) return;
     try {
         // A swipe rewrites the last reply, so its old status bar must not count as "latest".
         statusCutoff = type === 'swipe' ? ctx().chat.length - 1 : null;

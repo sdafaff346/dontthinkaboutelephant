@@ -921,6 +921,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
             const last = batches[done - 1];
             logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);
+            notifyWorkDone(`압축이 끝났어요 · #${batches[0].from}~#${last.to} · ${done}개 구간`);
         }
         if (done && stillSameChat(chatId)) {
             await maybePickCanon(getMemory(true), chatId);
