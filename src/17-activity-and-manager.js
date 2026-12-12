@@ -505,15 +505,25 @@ async function openSearchTest() {
     const { results, dense, reminisce, named, explain: ex } = out;
     const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
     const range = (item) => (item.from >= 0 ? `#${item.from}~#${item.to ?? item.from}` : '');
+    // v2.8.2: a long summary shows its first lines and opens on a tap, so the phone view
+    // reaches the left-out candidates without a long scroll. The reason comes first.
+    const SHORT = 120;
+    const body = (text) => {
+        const t = String(text || '');
+        return t.length <= SHORT + 20
+            ? `<p>${esc(t)}</p>`
+            : `<details class="lm-result-more"><summary><span class="lm-sum-text">${esc(t.slice(0, SHORT))}… </span><span class="lm-result-open lm-open-more">펼쳐 보기</span><span class="lm-result-open lm-open-less">접기</span></summary><p>${esc(t.slice(0, 1500))}</p></details>`;
+    };
     const card = (item, right, note = '') => `
 <article class="lm-result">
   <header><span class="lm-chip lm-chip-${item.kind}">${kind[item.kind] || item.kind}</span><span class="lm-range">${range(item)}</span>${right}</header>
-  <p>${esc(String(item.display || '').slice(0, 400))}</p>${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}
+  ${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}${body(item.display)}
 </article>`;
+    const scoreTag = (score) => `<span class="lm-score" title="관련도·중요도·최근성을 합친 정렬 점수. 높을수록 먼저 들어가요">점수 ${Math.round(score * 100)}</span>`;
     const picked = results.length
-        ? results.map(({ item, score, why }) => card(item, `<span class="lm-score" title="정렬 점수">${Math.round(score * 100)}</span>`, why ? (/^이름:/.test(why) ? `오랜만에 부른 ${why}` : `겹친 말: ${why}`) : '')).join('')
+        ? results.map(({ item, score, why }) => card(item, scoreTag(score), why ? (/^이름:/.test(why) ? `오랜만에 부른 ${why}` : `겹친 말: ${why}`) : '')).join('')
         : '<div class="lm-empty">이 메시지로는 떠오르는 옛 기억이 없어요. 그냥 이어지는 대화로 보고 회상을 넣지 않아요.</div>';
-    const dropped = [...(ex?.dropped || []).map(d => card(d.item, `<span class="lm-score" title="정렬 점수">${Math.round(d.score * 100)}</span>`, `빠진 이유: ${d.reason}`)),
+    const dropped = [...(ex?.dropped || []).map(d => card(d.item, scoreTag(d.score), `빠진 이유: ${d.reason}`)),
         ...(ex?.gated || []).map(d => card(d.item, '', `빠진 이유: ${d.reason}`))].join('');
     const left = ex?.left || {};
     const leftLines = [

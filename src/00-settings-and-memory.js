@@ -615,6 +615,13 @@ function getMemory(create = true) {
         }
         memory.verifyV252 = true;
     }
+    // v2.8.2: chapter and story-so-far times were joined as "A ~ B ~ C ~ D" or "X ~ X".
+    if (!memory.whenV282) {
+        for (const n of [...memory.timeline, ...(memory.saga.parts || [])]) {
+            if (n && typeof n.when === 'string' && n.when.includes('~')) n.when = joinWhen(n.when, n.when);
+        }
+        memory.whenV282 = true;
+    }
     return memory;
 }
 

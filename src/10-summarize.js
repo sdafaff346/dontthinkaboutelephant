@@ -277,7 +277,24 @@ function relationTag(cat, op) {
     return { label, tone: REL_TONES[tone] ? tone : '' };
 }
 
-function applyLedgerOps(memory, ops, atIndex) {
+// Joins two versions of one fact sheet value: the old one first, then the sentences of the new
+// one it does not already say. Used when the model could not see the old value (v2.8.2).
+function mergeLedgerValue(oldValue, newValue) {
+    const a = String(oldValue || '').trim();
+    const b = String(newValue || '').trim();
+    if (!a) return b;
+    if (!b || a.includes(b)) return a;
+    if (b.includes(a)) return b;
+    const norm = (x) => x.replace(/[\s.。．!！?？,，、'"“”‘’]/g, '');
+    const have = norm(a);
+    const extra = b.split(/(?<=[.。．!！?？])\s+/).map(x => x.trim()).filter(x => x && !have.includes(norm(x)));
+    return extra.length ? `${a}${/[.。．!！?？]$/.test(a) ? '' : '.'} ${extra.join(' ')}`.slice(0, 1200) : a;
+}
+
+// unseen: keys (ledgerKey) that changed after the prompt for these ops was built, so the model
+// never saw them. That happens when several stretches are summarized at once: a "set" there is
+// merged into the entry instead of replacing it, and a "delete" of it is ignored (v2.8.2).
+function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     let applied = 0;
     const entries = memory.ledger.entries;
@@ -308,14 +325,24 @@ function applyLedgerOps(memory, ops, atIndex) {
             if (!value) continue;
             if (existing) {
                 if (existing.pinned) continue;
-                existing.value = value;
-                existing.importance = clampInt(op.importance, 1, 5, existing.importance);
+                const blind = !!unseen?.has(ledgerKey(existing.cat, existing.key));
+                if (blind) {
+                    existing.value = mergeLedgerValue(existing.value, value);
+                    existing.importance = Math.max(existing.importance || 1, clampInt(op.importance, 1, 5, existing.importance));
+                    if (knownBy) existing.knownBy = [...new Set([...(existing.knownBy || []), ...knownBy])];
+                    if (due) existing.due = due;
+                    if (rel.label && !existing.label) existing.label = rel.label;
+                    if (rel.tone && !existing.tone) existing.tone = rel.tone;
+                } else {
+                    existing.value = value;
+                    existing.importance = clampInt(op.importance, 1, 5, existing.importance);
+                    if (knownBy) existing.knownBy = knownBy;
+                    if (due !== null) existing.due = due;
+                    if (rel.label) existing.label = rel.label;
+                    if (rel.tone) existing.tone = rel.tone;
+                }
                 existing.updatedAt = atIndex;
                 existing.status = 'open';
-                if (knownBy) existing.knownBy = knownBy;
-                if (due !== null) existing.due = due;
-                if (rel.label) existing.label = rel.label;
-                if (rel.tone) existing.tone = rel.tone;
                 if (cat === 'item') applyItemFields(existing, op, atIndex);
             } else {
                 entries.push({
@@ -339,7 +366,7 @@ function applyLedgerOps(memory, ops, atIndex) {
             existing.status = 'closed';
             existing.updatedAt = atIndex;
             applied++;
-        } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual) {
+        } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual && !unseen?.has(ledgerKey(existing.cat, existing.key))) {
             archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
             entries.splice(entries.indexOf(existing), 1);
             applied++;
@@ -641,7 +668,7 @@ async function summarizeBatch(memory, batch, depth = 0) {
                 blocked: real.length === 0,
                 stale: ra.node.blocked || rb.node.blocked || !!ra.node.stale || !!rb.node.stale,
                 title: (real[0] || ra).node.title,
-                when: [ra.node.when, rb.node.when].filter(Boolean).join(' ~ '),
+                when: joinWhen(ra.node.when, rb.node.when),
                 importance: Math.max(ra.node.importance, rb.node.importance),
                 keywords: [...new Set([...ra.node.keywords, ...rb.node.keywords])].slice(0, 16),
                 text: `${ra.node.text}\n\n${rb.node.text}`,
@@ -837,6 +864,10 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             const memory = getMemory(true);
             const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
             const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
+            // Fact sheet keys and hooks the earlier answers of this wave changed: the later
+            // stretches were written without seeing them.
+            const waveKeys = new Set();
+            const waveHooks = [];
             const settled = wave.length > 1 ? await Promise.allSettled(wave.map(one)) : [await one(wave[0]).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }))];
             for (let k = 0; k < wave.length; k++) {
                 const batch = wave[k];
@@ -902,8 +933,13 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
                 else if (node.review) hints++;
-                applyLedgerOps(memory, ops, batch.to);
-                if (s.hooksEnabled) applyHookOps(memory, hooks, batch, hooksShown);
+                applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? waveKeys : null });
+                for (const op of Array.isArray(ops) ? ops : []) if (op && typeof op === 'object' && (op.cat ?? op.category) && op.key) waveKeys.add(ledgerKey(op.cat ?? op.category, op.key));
+                if (s.hooksEnabled) {
+                    const before = new Set((memory.hooks || []).map(h => h.id));
+                    applyHookOps(memory, hooks, batch, hooksShown, { sameWave: k > 0 ? waveHooks : null });
+                    for (const h of memory.hooks || []) if (!before.has(h.id)) waveHooks.push(h);
+                }
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
                 memory.cursor = batch.to;
                 tagMessages(rangeIndices(batch.from, batch.to), episodeId);

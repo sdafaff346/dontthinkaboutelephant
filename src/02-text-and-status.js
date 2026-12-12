@@ -1222,3 +1222,14 @@ function parseJsonLenient(str) {
     return ops.length ? ops : null;
 }
 
+
+
+// The in-story time of something made from several pieces: from the start of the first to the
+// end of the last, written once ("며칠 뒤", not "며칠 뒤 ~ 며칠 뒤"; no "A ~ B ~ C ~ D") (v2.8.2).
+function joinWhen(first, last) {
+    const ends = (w) => String(w || '').split(/\s*~\s*/).map(x => x.trim()).filter(Boolean);
+    const a = ends(first), b = ends(last);
+    const start = a[0] || b[0] || '';
+    const end = b[b.length - 1] || a[a.length - 1] || '';
+    return !start ? end : !end || start === end ? start : `${start} ~ ${end}`;
+}

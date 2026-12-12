@@ -1288,6 +1288,29 @@ function rootTokens(word) {
     return tokenize(word).filter(t => [...t].length >= 2 && !KO_FILLER.has(t) && !STOPWORDS.has(t) && (!hangul || word.startsWith(t)));
 }
 
+// Words of one syllable that say nothing about a topic (pronouns, adverbs, "do", "thing").
+const KO_ONE_STOP = new Set([...'나너저그이것뭐왜좀잘더또안못다한할수때거게걸건데줄일날번등중내네제니걔쟤얘해참꼭막곧늘딱확쭉오와응음아어요자뿐듯척체양만도']);
+
+// The one-syllable root of a Korean word: the word itself (검) or its stem before a particle (검을).
+function oneSyllableRoots(word) {
+    if (!HANGUL_WORD_RE.test(word)) return [];
+    const chars = [...word];
+    const st = chars.length === 1 ? word : koStem(word);
+    return st && [...st].length === 1 && !KO_ONE_STOP.has(st) ? [st] : [];
+}
+
+const oneCache = new Map();
+function docOnes(item) {
+    let ones = oneCache.get(item.hash);
+    if (!ones) {
+        ones = new Set();
+        for (const w of wordsOf(item.text)) for (const t of oneSyllableRoots(w)) ones.add(t);
+        oneCache.set(item.hash, ones);
+        if (oneCache.size > 20000) oneCache.clear();
+    }
+    return ones;
+}
+
 const rootCache = new Map();
 function docRoots(item) {
     let roots = rootCache.get(item.hash);
@@ -1300,7 +1323,7 @@ function docRoots(item) {
     return roots;
 }
 
-function turnTopicGate(memory, focus, recentChat, corpus, { extra = '' } = {}) {
+function turnTopicGate(memory, focus, recentChat, corpus, { extra = '', user = '' } = {}) {
     const tokens = turnTopicTokens(memory, `${focus}\n${extra}`, recentChat);
     const df = (t) => { let n = 0; for (const x of corpus) if (docRoots(x).has(t)) n++; return n; };
     // Words found in most notes (a name the cast list misses, the narrator's habits) are no topic.
@@ -1311,11 +1334,34 @@ function turnTopicGate(memory, focus, recentChat, corpus, { extra = '' } = {}) {
         // nearly all of them. Such a rare name counts as a topic word.
         for (const t of rareNameTokens(memory, focus, recentChat)) if (df(t) <= Math.max(1, corpus.length * RARE_NAME_SHARE)) tokens.add(t);
     }
+    // v2.8.2: a one-syllable word with its particle (해가, 눈이, 길을) said by the other side of the
+    // exchange is too common to carry a memory alone: "해가 나무 사이로 올라왔다" in the reply
+    // before brought back three unrelated scenes with "해가" in them. Such a word still counts
+    // when the user wrote it, or together with a second shared word.
+    const userWords = new Set(wordsOf(user).map(w => w.toLowerCase()));
+    const weak = new Set();
+    for (const w of wordsOf(focus)) {
+        const st = HANGUL_WORD_RE.test(w) ? koStem(w) : '';
+        if (st && [...st].length === 1 && !userWords.has(w.toLowerCase())) for (const t of rootTokens(w)) weak.add(t);
+    }
+    for (const w of userWords) for (const t of rootTokens(w)) weak.delete(t);
+    // v2.8.2: a one-syllable noun the user wrote (검, 빚, 집, 꿈) is often the whole topic
+    // ("내 검 어디 뒀지?") but was never a topic word. It counts now, from the user's own line only.
+    const ones = new Set();
+    const names = personNameKeys(memory, recentChat);
+    for (const w of wordsOf(user)) for (const t of oneSyllableRoots(w)) if (!names.has(normName(t))) ones.add(t);
+    if (corpus.length >= 8) for (const t of [...ones]) { let n = 0; for (const x of corpus) if (docOnes(x).has(t)) n++; if (n > corpus.length * 0.5) ones.delete(t); }
     return (item) => {
-        if (!tokens.size) return false;
+        if (!tokens.size && !ones.size) return false;
         const roots = docRoots(item);
-        for (const t of tokens) if (roots.has(t)) return t;
-        return false;
+        if (ones.size) { const o = docOnes(item); for (const t of ones) if (o.has(t)) return t; }
+        const soft = [];
+        for (const t of tokens) {
+            if (!roots.has(t)) continue;
+            if (!weak.has(t)) return t;
+            soft.push(t);
+        }
+        return soft.length >= 2 ? soft.slice(0, 2).join(', ') : false;
     };
 }
 
@@ -1596,7 +1642,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // Queries the model wrote from the latest messages (search expansion) say the same topic in
     // other words, so their words count for the check too: "처음 만난 날" can then reach a note
     // about "카페에서 우연히 마주친 일" through the expansion's "카페".
-    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable, { extra: queries.slice(1).join('\n') }) : null;
+    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable, { extra: queries.slice(1).join('\n'), user: userText }) : null;
     queries.forEach((q, i) => {
         const items = denseLists[i];
         if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);

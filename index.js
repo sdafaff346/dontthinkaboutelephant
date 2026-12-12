@@ -615,6 +615,13 @@ function getMemory(create = true) {
         }
         memory.verifyV252 = true;
     }
+    // v2.8.2: chapter and story-so-far times were joined as "A ~ B ~ C ~ D" or "X ~ X".
+    if (!memory.whenV282) {
+        for (const n of [...memory.timeline, ...(memory.saga.parts || [])]) {
+            if (n && typeof n.when === 'string' && n.when.includes('~')) n.when = joinWhen(n.when, n.when);
+        }
+        memory.whenV282 = true;
+    }
     return memory;
 }
 
@@ -2424,6 +2431,17 @@ function parseJsonLenient(str) {
     return ops.length ? ops : null;
 }
 
+
+
+// The in-story time of something made from several pieces: from the start of the first to the
+// end of the last, written once ("며칠 뒤", not "며칠 뒤 ~ 며칠 뒤"; no "A ~ B ~ C ~ D") (v2.8.2).
+function joinWhen(first, last) {
+    const ends = (w) => String(w || '').split(/\s*~\s*/).map(x => x.trim()).filter(Boolean);
+    const a = ends(first), b = ends(last);
+    const start = a[0] || b[0] || '';
+    const end = b[b.length - 1] || a[a.length - 1] || '';
+    return !start ? end : !end || start === end ? start : `${start} ~ ${end}`;
+}
 // ---------------------------------------------------------------- prompt rendering
 
 function frameText(frame) {
@@ -5573,6 +5591,29 @@ function rootTokens(word) {
     return tokenize(word).filter(t => [...t].length >= 2 && !KO_FILLER.has(t) && !STOPWORDS.has(t) && (!hangul || word.startsWith(t)));
 }
 
+// Words of one syllable that say nothing about a topic (pronouns, adverbs, "do", "thing").
+const KO_ONE_STOP = new Set([...'나너저그이것뭐왜좀잘더또안못다한할수때거게걸건데줄일날번등중내네제니걔쟤얘해참꼭막곧늘딱확쭉오와응음아어요자뿐듯척체양만도']);
+
+// The one-syllable root of a Korean word: the word itself (검) or its stem before a particle (검을).
+function oneSyllableRoots(word) {
+    if (!HANGUL_WORD_RE.test(word)) return [];
+    const chars = [...word];
+    const st = chars.length === 1 ? word : koStem(word);
+    return st && [...st].length === 1 && !KO_ONE_STOP.has(st) ? [st] : [];
+}
+
+const oneCache = new Map();
+function docOnes(item) {
+    let ones = oneCache.get(item.hash);
+    if (!ones) {
+        ones = new Set();
+        for (const w of wordsOf(item.text)) for (const t of oneSyllableRoots(w)) ones.add(t);
+        oneCache.set(item.hash, ones);
+        if (oneCache.size > 20000) oneCache.clear();
+    }
+    return ones;
+}
+
 const rootCache = new Map();
 function docRoots(item) {
     let roots = rootCache.get(item.hash);
@@ -5585,7 +5626,7 @@ function docRoots(item) {
     return roots;
 }
 
-function turnTopicGate(memory, focus, recentChat, corpus, { extra = '' } = {}) {
+function turnTopicGate(memory, focus, recentChat, corpus, { extra = '', user = '' } = {}) {
     const tokens = turnTopicTokens(memory, `${focus}\n${extra}`, recentChat);
     const df = (t) => { let n = 0; for (const x of corpus) if (docRoots(x).has(t)) n++; return n; };
     // Words found in most notes (a name the cast list misses, the narrator's habits) are no topic.
@@ -5596,11 +5637,34 @@ function turnTopicGate(memory, focus, recentChat, corpus, { extra = '' } = {}) {
         // nearly all of them. Such a rare name counts as a topic word.
         for (const t of rareNameTokens(memory, focus, recentChat)) if (df(t) <= Math.max(1, corpus.length * RARE_NAME_SHARE)) tokens.add(t);
     }
+    // v2.8.2: a one-syllable word with its particle (해가, 눈이, 길을) said by the other side of the
+    // exchange is too common to carry a memory alone: "해가 나무 사이로 올라왔다" in the reply
+    // before brought back three unrelated scenes with "해가" in them. Such a word still counts
+    // when the user wrote it, or together with a second shared word.
+    const userWords = new Set(wordsOf(user).map(w => w.toLowerCase()));
+    const weak = new Set();
+    for (const w of wordsOf(focus)) {
+        const st = HANGUL_WORD_RE.test(w) ? koStem(w) : '';
+        if (st && [...st].length === 1 && !userWords.has(w.toLowerCase())) for (const t of rootTokens(w)) weak.add(t);
+    }
+    for (const w of userWords) for (const t of rootTokens(w)) weak.delete(t);
+    // v2.8.2: a one-syllable noun the user wrote (검, 빚, 집, 꿈) is often the whole topic
+    // ("내 검 어디 뒀지?") but was never a topic word. It counts now, from the user's own line only.
+    const ones = new Set();
+    const names = personNameKeys(memory, recentChat);
+    for (const w of wordsOf(user)) for (const t of oneSyllableRoots(w)) if (!names.has(normName(t))) ones.add(t);
+    if (corpus.length >= 8) for (const t of [...ones]) { let n = 0; for (const x of corpus) if (docOnes(x).has(t)) n++; if (n > corpus.length * 0.5) ones.delete(t); }
     return (item) => {
-        if (!tokens.size) return false;
+        if (!tokens.size && !ones.size) return false;
         const roots = docRoots(item);
-        for (const t of tokens) if (roots.has(t)) return t;
-        return false;
+        if (ones.size) { const o = docOnes(item); for (const t of ones) if (o.has(t)) return t; }
+        const soft = [];
+        for (const t of tokens) {
+            if (!roots.has(t)) continue;
+            if (!weak.has(t)) return t;
+            soft.push(t);
+        }
+        return soft.length >= 2 ? soft.slice(0, 2).join(', ') : false;
     };
 }
 
@@ -5881,7 +5945,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // Queries the model wrote from the latest messages (search expansion) say the same topic in
     // other words, so their words count for the check too: "처음 만난 날" can then reach a note
     // about "카페에서 우연히 마주친 일" through the expansion's "카페".
-    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable, { extra: queries.slice(1).join('\n') }) : null;
+    const onTopic = forTurn && focus != null ? turnTopicGate(memory, focus, recentChat, searchable, { extra: queries.slice(1).join('\n'), user: userText }) : null;
     queries.forEach((q, i) => {
         const items = denseLists[i];
         if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);
@@ -7441,7 +7505,7 @@ function cjkNote(text, profileId = '') {
     // how much CJK there is, not by its share alone (a CJK character holds a word's worth).
     const cjk = ko + ja + han;
     if (cjk < 150 || cjk / total < 0.08) return '';
-    const parts = ['Subjects and objects are often left unstated in Korean, Japanese and Chinese lines. Work out from the context (who is speaking, to whom, what just happened) who did and said each thing, and write that name in the note. Do not assume the nearest name mentioned is the one acting; if it cannot be told, leave it open instead of guessing.'];
+    const parts = ['Subjects and objects are often left unstated in Korean, Japanese and Chinese lines. Work out from the context (who is speaking, to whom, what just happened) who did and said each thing, and write that name in your answer. Do not assume the nearest name mentioned is the one acting; if it cannot be told, leave it open instead of guessing.'];
     const lang = fixedSummaryLanguage();
     const chatLang = ko > ja + han ? 'Korean' : ja > 0 ? 'Japanese' : 'Chinese';
     if (lang && !lang.includes(chatLang)) {
@@ -8982,7 +9046,24 @@ function relationTag(cat, op) {
     return { label, tone: REL_TONES[tone] ? tone : '' };
 }
 
-function applyLedgerOps(memory, ops, atIndex) {
+// Joins two versions of one fact sheet value: the old one first, then the sentences of the new
+// one it does not already say. Used when the model could not see the old value (v2.8.2).
+function mergeLedgerValue(oldValue, newValue) {
+    const a = String(oldValue || '').trim();
+    const b = String(newValue || '').trim();
+    if (!a) return b;
+    if (!b || a.includes(b)) return a;
+    if (b.includes(a)) return b;
+    const norm = (x) => x.replace(/[\s.。．!！?？,，、'"“”‘’]/g, '');
+    const have = norm(a);
+    const extra = b.split(/(?<=[.。．!！?？])\s+/).map(x => x.trim()).filter(x => x && !have.includes(norm(x)));
+    return extra.length ? `${a}${/[.。．!！?？]$/.test(a) ? '' : '.'} ${extra.join(' ')}`.slice(0, 1200) : a;
+}
+
+// unseen: keys (ledgerKey) that changed after the prompt for these ops was built, so the model
+// never saw them. That happens when several stretches are summarized at once: a "set" there is
+// merged into the entry instead of replacing it, and a "delete" of it is ignored (v2.8.2).
+function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     let applied = 0;
     const entries = memory.ledger.entries;
@@ -9013,14 +9094,24 @@ function applyLedgerOps(memory, ops, atIndex) {
             if (!value) continue;
             if (existing) {
                 if (existing.pinned) continue;
-                existing.value = value;
-                existing.importance = clampInt(op.importance, 1, 5, existing.importance);
+                const blind = !!unseen?.has(ledgerKey(existing.cat, existing.key));
+                if (blind) {
+                    existing.value = mergeLedgerValue(existing.value, value);
+                    existing.importance = Math.max(existing.importance || 1, clampInt(op.importance, 1, 5, existing.importance));
+                    if (knownBy) existing.knownBy = [...new Set([...(existing.knownBy || []), ...knownBy])];
+                    if (due) existing.due = due;
+                    if (rel.label && !existing.label) existing.label = rel.label;
+                    if (rel.tone && !existing.tone) existing.tone = rel.tone;
+                } else {
+                    existing.value = value;
+                    existing.importance = clampInt(op.importance, 1, 5, existing.importance);
+                    if (knownBy) existing.knownBy = knownBy;
+                    if (due !== null) existing.due = due;
+                    if (rel.label) existing.label = rel.label;
+                    if (rel.tone) existing.tone = rel.tone;
+                }
                 existing.updatedAt = atIndex;
                 existing.status = 'open';
-                if (knownBy) existing.knownBy = knownBy;
-                if (due !== null) existing.due = due;
-                if (rel.label) existing.label = rel.label;
-                if (rel.tone) existing.tone = rel.tone;
                 if (cat === 'item') applyItemFields(existing, op, atIndex);
             } else {
                 entries.push({
@@ -9044,7 +9135,7 @@ function applyLedgerOps(memory, ops, atIndex) {
             existing.status = 'closed';
             existing.updatedAt = atIndex;
             applied++;
-        } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual) {
+        } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual && !unseen?.has(ledgerKey(existing.cat, existing.key))) {
             archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
             entries.splice(entries.indexOf(existing), 1);
             applied++;
@@ -9346,7 +9437,7 @@ async function summarizeBatch(memory, batch, depth = 0) {
                 blocked: real.length === 0,
                 stale: ra.node.blocked || rb.node.blocked || !!ra.node.stale || !!rb.node.stale,
                 title: (real[0] || ra).node.title,
-                when: [ra.node.when, rb.node.when].filter(Boolean).join(' ~ '),
+                when: joinWhen(ra.node.when, rb.node.when),
                 importance: Math.max(ra.node.importance, rb.node.importance),
                 keywords: [...new Set([...ra.node.keywords, ...rb.node.keywords])].slice(0, 16),
                 text: `${ra.node.text}\n\n${rb.node.text}`,
@@ -9542,6 +9633,10 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             const memory = getMemory(true);
             const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
             const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
+            // Fact sheet keys and hooks the earlier answers of this wave changed: the later
+            // stretches were written without seeing them.
+            const waveKeys = new Set();
+            const waveHooks = [];
             const settled = wave.length > 1 ? await Promise.allSettled(wave.map(one)) : [await one(wave[0]).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }))];
             for (let k = 0; k < wave.length; k++) {
                 const batch = wave[k];
@@ -9607,8 +9702,13 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
                 else if (node.review) hints++;
-                applyLedgerOps(memory, ops, batch.to);
-                if (s.hooksEnabled) applyHookOps(memory, hooks, batch, hooksShown);
+                applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? waveKeys : null });
+                for (const op of Array.isArray(ops) ? ops : []) if (op && typeof op === 'object' && (op.cat ?? op.category) && op.key) waveKeys.add(ledgerKey(op.cat ?? op.category, op.key));
+                if (s.hooksEnabled) {
+                    const before = new Set((memory.hooks || []).map(h => h.id));
+                    applyHookOps(memory, hooks, batch, hooksShown, { sameWave: k > 0 ? waveHooks : null });
+                    for (const h of memory.hooks || []) if (!before.has(h.id)) waveHooks.push(h);
+                }
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
                 memory.cursor = batch.to;
                 tagMessages(rangeIndices(batch.from, batch.to), episodeId);
@@ -11048,7 +11148,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.1';
+const EXT_VERSION = '2.8.2';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -12216,7 +12316,7 @@ summary:
         id: chapterId,
         tier: 'chapter',
         msgCount: run.reduce((sum, n) => sum + (n.msgCount || (n.to - n.from + 1)), 0),
-        when: [run[0].when, run[run.length - 1].when].filter(Boolean).join(' ~ '),
+        when: parsed.when || joinWhen(run[0].when, run[run.length - 1].when),
         from: run[0].from,
         to: run[run.length - 1].to,
         title: parsed.title,
@@ -12280,7 +12380,7 @@ Reply with exactly this block and nothing else:
     for (const a of memory.archive) if (runIds.includes(a.ownerId)) a.ownerId = SAGA_OWNER;
     const from = run.reduce((m, n) => (n.from >= 0 && (m < 0 || n.from < m) ? n.from : m), -1);
     const to = run[run.length - 1].to;
-    setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: [run[0].when, run[run.length - 1].when].filter(Boolean).join(' ~ ') }], to);
+    setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: joinWhen(run[0].when, run[run.length - 1].when) }], to);
     memory.timeline = memory.timeline.filter(n => !runIds.includes(n.id));
     return true;
 }
@@ -12333,11 +12433,14 @@ function trimLedger(memory, share = 0.4, { deep = false, deepest = false, last =
     // The deepest pass is the last resort: anything not pinned and not touched recently may move,
     // including facts about the characters in the scene.
     const movable = (e) => e.importance < 5 || deepest || (deep && (e.updatedAt ?? -1) < oldFrom);
+    // Open threads with a deadline and important items still held move last (v2.8.2): losing the
+    // debt due in spring costs more than an old line about someone's mood.
+    const keepLonger = (e) => ((e.cat === 'thread' && String(e.due || '').trim()) || (e.cat === 'item' && e.importance >= 4 && !e.gone) ? 1 : 0);
     const shielded = (e) => (!deepest || last) && ['character', 'relation'].includes(e.cat) && mentionsPresent(e) && !(last && e.importance < 5);
     const candidates = memory.ledger.entries
         .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && movable(e) && e.status !== 'closed'
             && (e.updatedAt ?? -1) < recentFrom && !shielded(e))
-        .sort((a, b) => (a.importance - b.importance) || ((a.updatedAt ?? -1) - (b.updatedAt ?? -1)));
+        .sort((a, b) => (keepLonger(a) - keepLonger(b)) || (a.importance - b.importance) || ((a.updatedAt ?? -1) - (b.updatedAt ?? -1)));
     let moved = 0;
     for (const e of candidates) {
         if (estTokens(ledgerText(memory.ledger)) <= limit) break;
@@ -14742,15 +14845,25 @@ async function openSearchTest() {
     const { results, dense, reminisce, named, explain: ex } = out;
     const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
     const range = (item) => (item.from >= 0 ? `#${item.from}~#${item.to ?? item.from}` : '');
+    // v2.8.2: a long summary shows its first lines and opens on a tap, so the phone view
+    // reaches the left-out candidates without a long scroll. The reason comes first.
+    const SHORT = 120;
+    const body = (text) => {
+        const t = String(text || '');
+        return t.length <= SHORT + 20
+            ? `<p>${esc(t)}</p>`
+            : `<details class="lm-result-more"><summary><span class="lm-sum-text">${esc(t.slice(0, SHORT))}… </span><span class="lm-result-open lm-open-more">펼쳐 보기</span><span class="lm-result-open lm-open-less">접기</span></summary><p>${esc(t.slice(0, 1500))}</p></details>`;
+    };
     const card = (item, right, note = '') => `
 <article class="lm-result">
   <header><span class="lm-chip lm-chip-${item.kind}">${kind[item.kind] || item.kind}</span><span class="lm-range">${range(item)}</span>${right}</header>
-  <p>${esc(String(item.display || '').slice(0, 400))}</p>${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}
+  ${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}${body(item.display)}
 </article>`;
+    const scoreTag = (score) => `<span class="lm-score" title="관련도·중요도·최근성을 합친 정렬 점수. 높을수록 먼저 들어가요">점수 ${Math.round(score * 100)}</span>`;
     const picked = results.length
-        ? results.map(({ item, score, why }) => card(item, `<span class="lm-score" title="정렬 점수">${Math.round(score * 100)}</span>`, why ? (/^이름:/.test(why) ? `오랜만에 부른 ${why}` : `겹친 말: ${why}`) : '')).join('')
+        ? results.map(({ item, score, why }) => card(item, scoreTag(score), why ? (/^이름:/.test(why) ? `오랜만에 부른 ${why}` : `겹친 말: ${why}`) : '')).join('')
         : '<div class="lm-empty">이 메시지로는 떠오르는 옛 기억이 없어요. 그냥 이어지는 대화로 보고 회상을 넣지 않아요.</div>';
-    const dropped = [...(ex?.dropped || []).map(d => card(d.item, `<span class="lm-score" title="정렬 점수">${Math.round(d.score * 100)}</span>`, `빠진 이유: ${d.reason}`)),
+    const dropped = [...(ex?.dropped || []).map(d => card(d.item, scoreTag(d.score), `빠진 이유: ${d.reason}`)),
         ...(ex?.gated || []).map(d => card(d.item, '', `빠진 이유: ${d.reason}`))].join('');
     const left = ex?.left || {};
     const leftLines = [
@@ -16711,7 +16824,19 @@ function openHooksText(memory, limit = 30) {
         .join('\n');
 }
 
-function applyHookOps(memory, ops, batch, shownThen = null) {
+// How much two short texts share, by two-character pieces (0 to 1).
+function textOverlap(a, b) {
+    const grams = (t) => { const x = String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''); const g = new Set(); for (let i = 0; i < x.length - 1; i++) g.add(x.slice(i, i + 2)); return g; };
+    const A = grams(a), B = grams(b);
+    if (!A.size || !B.size) return 0;
+    let both = 0;
+    for (const g of A) if (B.has(g)) both++;
+    return (2 * both) / (A.size + B.size);
+}
+
+// sameWave: hooks added by stretches summarized at the same time, which this answer did not see.
+// A new hook that says much the same as one of them is left out (v2.8.2).
+function applyHookOps(memory, ops, batch, shownThen = null, { sameWave = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     memory.hooks = memory.hooks || [];
     // H-numbers mean the list the model was shown. When several stretches were summarized at
@@ -16729,6 +16854,7 @@ function applyHookOps(memory, ops, batch, shownThen = null) {
         if (kind === 'add') {
             const text = String(op.text || '').trim();
             if (!text || memory.hooks.some(h => normQuote(h.text) === normQuote(text))) continue;
+            if (sameWave?.some(h => textOverlap(h.text, text) >= 0.45)) continue;
             memory.hooks.push({
                 id: newId(),
                 kind: HOOK_KINDS[op.kind] ? op.kind : 'hint',

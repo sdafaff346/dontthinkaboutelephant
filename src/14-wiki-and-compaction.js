@@ -513,7 +513,7 @@ summary:
         id: chapterId,
         tier: 'chapter',
         msgCount: run.reduce((sum, n) => sum + (n.msgCount || (n.to - n.from + 1)), 0),
-        when: [run[0].when, run[run.length - 1].when].filter(Boolean).join(' ~ '),
+        when: parsed.when || joinWhen(run[0].when, run[run.length - 1].when),
         from: run[0].from,
         to: run[run.length - 1].to,
         title: parsed.title,
@@ -577,7 +577,7 @@ Reply with exactly this block and nothing else:
     for (const a of memory.archive) if (runIds.includes(a.ownerId)) a.ownerId = SAGA_OWNER;
     const from = run.reduce((m, n) => (n.from >= 0 && (m < 0 || n.from < m) ? n.from : m), -1);
     const to = run[run.length - 1].to;
-    setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: [run[0].when, run[run.length - 1].when].filter(Boolean).join(' ~ ') }], to);
+    setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: joinWhen(run[0].when, run[run.length - 1].when) }], to);
     memory.timeline = memory.timeline.filter(n => !runIds.includes(n.id));
     return true;
 }
@@ -630,11 +630,14 @@ function trimLedger(memory, share = 0.4, { deep = false, deepest = false, last =
     // The deepest pass is the last resort: anything not pinned and not touched recently may move,
     // including facts about the characters in the scene.
     const movable = (e) => e.importance < 5 || deepest || (deep && (e.updatedAt ?? -1) < oldFrom);
+    // Open threads with a deadline and important items still held move last (v2.8.2): losing the
+    // debt due in spring costs more than an old line about someone's mood.
+    const keepLonger = (e) => ((e.cat === 'thread' && String(e.due || '').trim()) || (e.cat === 'item' && e.importance >= 4 && !e.gone) ? 1 : 0);
     const shielded = (e) => (!deepest || last) && ['character', 'relation'].includes(e.cat) && mentionsPresent(e) && !(last && e.importance < 5);
     const candidates = memory.ledger.entries
         .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && movable(e) && e.status !== 'closed'
             && (e.updatedAt ?? -1) < recentFrom && !shielded(e))
-        .sort((a, b) => (a.importance - b.importance) || ((a.updatedAt ?? -1) - (b.updatedAt ?? -1)));
+        .sort((a, b) => (keepLonger(a) - keepLonger(b)) || (a.importance - b.importance) || ((a.updatedAt ?? -1) - (b.updatedAt ?? -1)));
     let moved = 0;
     for (const e of candidates) {
         if (estTokens(ledgerText(memory.ledger)) <= limit) break;

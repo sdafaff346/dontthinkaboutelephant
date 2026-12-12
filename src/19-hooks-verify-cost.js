@@ -33,7 +33,19 @@ function openHooksText(memory, limit = 30) {
         .join('\n');
 }
 
-function applyHookOps(memory, ops, batch, shownThen = null) {
+// How much two short texts share, by two-character pieces (0 to 1).
+function textOverlap(a, b) {
+    const grams = (t) => { const x = String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''); const g = new Set(); for (let i = 0; i < x.length - 1; i++) g.add(x.slice(i, i + 2)); return g; };
+    const A = grams(a), B = grams(b);
+    if (!A.size || !B.size) return 0;
+    let both = 0;
+    for (const g of A) if (B.has(g)) both++;
+    return (2 * both) / (A.size + B.size);
+}
+
+// sameWave: hooks added by stretches summarized at the same time, which this answer did not see.
+// A new hook that says much the same as one of them is left out (v2.8.2).
+function applyHookOps(memory, ops, batch, shownThen = null, { sameWave = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     memory.hooks = memory.hooks || [];
     // H-numbers mean the list the model was shown. When several stretches were summarized at
@@ -51,6 +63,7 @@ function applyHookOps(memory, ops, batch, shownThen = null) {
         if (kind === 'add') {
             const text = String(op.text || '').trim();
             if (!text || memory.hooks.some(h => normQuote(h.text) === normQuote(text))) continue;
+            if (sameWave?.some(h => textOverlap(h.text, text) >= 0.45)) continue;
             memory.hooks.push({
                 id: newId(),
                 kind: HOOK_KINDS[op.kind] ? op.kind : 'hint',

@@ -490,7 +490,7 @@ function cjkNote(text, profileId = '') {
     // how much CJK there is, not by its share alone (a CJK character holds a word's worth).
     const cjk = ko + ja + han;
     if (cjk < 150 || cjk / total < 0.08) return '';
-    const parts = ['Subjects and objects are often left unstated in Korean, Japanese and Chinese lines. Work out from the context (who is speaking, to whom, what just happened) who did and said each thing, and write that name in the note. Do not assume the nearest name mentioned is the one acting; if it cannot be told, leave it open instead of guessing.'];
+    const parts = ['Subjects and objects are often left unstated in Korean, Japanese and Chinese lines. Work out from the context (who is speaking, to whom, what just happened) who did and said each thing, and write that name in your answer. Do not assume the nearest name mentioned is the one acting; if it cannot be told, leave it open instead of guessing.'];
     const lang = fixedSummaryLanguage();
     const chatLang = ko > ja + han ? 'Korean' : ja > 0 ? 'Japanese' : 'Chinese';
     if (lang && !lang.includes(chatLang)) {
