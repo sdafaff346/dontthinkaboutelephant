@@ -331,6 +331,7 @@ function settingsHtml() {
           ${advanced(`
             ${numberRow('batchTokens', '한 구간 최대 토큰', 1000, 2000000, '요약 모델이 감당하는 만큼 크게 잡으면 호출이 줄어요')}
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}
+            ${checkRow('sceneBreakCut', '장면이 바뀌는 곳에서 끊기', '구간이 60% 넘게 찼을 때 구분선(---, ***)이나 "다음 날", "몇 시간 뒤" 같은 말로 시작하는 메시지가 나오면 거기서 끊어요. 장면 한가운데서 잘린 반쪽 요약이 줄어요. 최대 메시지 수는 넘지 않아요')}
             ${numberRow('maxOutputTokens', '응답 최대 토큰', 256, 131072, '생각(추론) 모델은 8000 이상을 추천해요')}
             ${numberRow('retries', '재시도 횟수', 0, 10)}
             ${textRow('summaryOnlyTags', '요약할 본문 태그', '프리셋이 이야기를 &lt;content&gt; 같은 태그 안에 쓴다면 그 이름을 적어요. 그 안만 요약해요. 태그가 없는 메시지는 전체를 요약해요. 여러 개는 쉼표로', 'content')}
@@ -435,7 +436,7 @@ function settingsHtml() {
           <div class="lm-actions lm-actions-inline">
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_reindex">${icon('db')}<span>전체 색인</span></button>
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_embed_test">${icon('plug')}<span>임베딩 테스트</span></button>
-            <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_search">${icon('search')}<span>검색 테스트</span></button>
+            <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_search">${icon('search')}<span>회상 시험기</span></button>
           </div>
           ${advanced(`
             ${checkRow('indexRawMessages', '요약된 원본 대사 검색', '전부 색인을 끈 경우에만 의미가 있어요')}

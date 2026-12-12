@@ -101,6 +101,7 @@ const defaultSettings = Object.freeze({
     detail: 'detailed',
     keepRecent: 24,
     batchMessages: 40,
+    sceneBreakCut: false,
     batchTokens: 24000,
     maxOutputTokens: 4096,
     retries: 2,
@@ -5814,7 +5815,7 @@ function mentionsMember(item, keys) {
     return textNames(item.text, keys);
 }
 
-async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null } = {}) {
+async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null, explain = false } = {}) {
     const s = getSettings();
     // A turn where the user asks about the past gets a little more room (v2.6.0).
     const userText = forTurn ? latestUserText(recentChat) : '';
@@ -5848,6 +5849,18 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     const inFullNode = (x) => (x.kind === 'event' || x.kind === 'raw') && Number.isInteger(x.from)
         && fullNodes.some(n => x.from >= n.from && (x.to ?? x.from) <= n.to);
     const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !inFullNode(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    // v2.8.1 recall tester: why things were left out. Only counted when asked for.
+    const why = explain ? {
+        left: {
+            block: corpus.filter(nodeOut).length,
+            recent: corpus.filter(x => !nodeOut(x) && visibleRaw(x)).length,
+            fullNode: corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && inFullNode(x)).length,
+            noRaw: noRaw ? corpus.filter(x => x.kind === 'raw').length : 0,
+            muted: muted.length ? corpus.filter(x => isMutedRecall(x, muted)).length : 0,
+        },
+        gated: [],
+        skip: new Map(),
+    } : null;
     const byHash = new Map(searchable.map(x => [x.hash, x]));
     const lists = [];
     let dense = false;
@@ -5874,6 +5887,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);
         const keyword = bm25Search(searchable, withNameVariants(memory, q), pool);
         lists.push(onTopic ? keyword.filter(onTopic) : keyword);
+        if (why && onTopic) for (const x of keyword) if (!onTopic(x) && !why.gated.some(g => g.hash === x.hash)) why.gated.push(x);
     });
 
     // Reciprocal rank fusion, then rerank by relevance, importance and recency.
@@ -5936,10 +5950,10 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     let nodeTokens = 0;
     for (const r of ranked) {
         if (r.item.kind === 'node') {
-            if (nodes >= nodeMax) continue;
+            if (nodes >= nodeMax) { why?.skip.set(r.item.hash, nodeMax ? `옛 요약은 ${nodeMax}개까지` : '옛 요약은 기억 블록에 이미 들어 있음'); continue; }
             let cost = estTokens(r.item.display);
             if (nodeTokens + cost > nodeBudget) {
-                if (nodes) continue;
+                if (nodes) { why?.skip.set(r.item.hash, `옛 요약 토큰 예산(${nodeBudget}) 넘음`); continue; }
                 // One summary longer than the whole budget is cut at a sentence end.
                 const keep = Math.max(200, Math.floor(r.item.display.length * nodeBudget / cost));
                 const cut = r.item.display.slice(0, keep);
@@ -5952,17 +5966,29 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
             nodeTokens += cost;
             continue;
         }
-        if (count >= maxItems) continue;
-        if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) continue;
+        if (count >= maxItems) { why?.skip.set(r.item.hash, `개수 한도(${maxItems}개) 넘음`); continue; }
+        if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) { why?.skip.set(r.item.hash, '바로 옆 원본 대사가 이미 뽑힘'); continue; }
         const cost = estTokens(r.item.display);
-        if (count && tokens + cost > maxTokens) continue;
+        if (count && tokens + cost > maxTokens) { why?.skip.set(r.item.hash, `토큰 예산(${maxTokens}) 넘음`); continue; }
         picked.push(r);
         count++;
         tokens += cost;
         if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
     }
     picked.sort((a, b) => (a.item.from ?? 0) - (b.item.from ?? 0));
-    return { results: picked, dense, reminisce, named: named.map(x => memberNames(x.member)[0]) };
+    const out = { results: picked, dense, reminisce, named: named.map(x => memberNames(x.member)[0]) };
+    if (why) {
+        const pickedSet = new Set(picked.map(r => r.item.hash));
+        out.explain = {
+            left: why.left,
+            dropped: ranked.filter(r => !pickedSet.has(r.item.hash)).slice(0, 12)
+                .map(r => ({ item: r.item, score: r.score, reason: why.skip.get(r.item.hash) || (cool(r.item) < 1 ? '최근 답변에 넣었거나 답변이 이미 말함' : '점수가 낮음') })),
+            gated: why.gated.slice(0, 6).map(item => ({ item, reason: '지금 대화와 겹치는 말이 없음(이름만 겹침)' })),
+            gatedCount: why.gated.length,
+            maxItems, maxTokens,
+        };
+    }
+    return out;
 }
 
 function recallText(results, { noInput = false } = {}) {
@@ -9110,6 +9136,22 @@ function undoRemovedLiveTurns() {
     return restored;
 }
 
+// v2.8.1: a part that is mostly full ends where a new scene starts (a divider line, or the
+// message opening with a time skip like "다음 날"), instead of cutting a scene in half.
+const SCENE_BREAK_SHARE = 0.6;
+const SCENE_DIVIDER = /^[ \t]*(?:[-*_=~#·•◆◇★☆※]\s*){3,}[ \t]*$/m;
+const SCENE_SKIP_START = new RegExp('^\\s*[\\[(（【<]?\\s*(?:' + [
+    '다음\\s?날', '이튿날', '다음\\s?(?:아침|주|달)', '(?:몇|여러|한)\\s?(?:시간|주|달|해)\\s?(?:뒤|후)', '며칠\\s?(?:뒤|후)', '한참\\s?(?:뒤|후)', '그날\\s?(?:밤|저녁)', '장면\\s?전환',
+    'the\\s+next\\s+(?:day|morning|evening|night|week)', '(?:hours|days|weeks|months|years)\\s+later', 'later\\s+that\\s+(?:day|night|evening)', 'scene\\s+(?:break|change)',
+    '翌日', '翌朝', '翌週', '数時間後', '数日後', '次の日', '第二天', '次日', '几个小时后', '几天后', '数日后',
+].join('|') + ')', 'i');
+
+function isSceneBreak(msg) {
+    const text = stripMessage(msg?.mes).slice(0, 600);
+    if (!text) return false;
+    return SCENE_DIVIDER.test(text.slice(0, 200)) || SCENE_SKIP_START.test(text);
+}
+
 function planBatches(start, end, { includeHidden = false, noMessageCap = false } = {}) {
     const s = getSettings();
     const { chat } = ctx();
@@ -9127,7 +9169,10 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
         if (summaryBodyEmpty(msg)) continue;
         const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
-        if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
+        const sceneCut = s.sceneBreakCut && current && !noMessageCap
+            && (current.lines.length >= maxMessages * SCENE_BREAK_SHARE || current.tokens >= s.batchTokens * SCENE_BREAK_SHARE)
+            && isSceneBreak(msg);
+        if (current && (sceneCut || current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
             batches.push(current);
             current = null;
         }
@@ -11003,7 +11048,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.0';
+const EXT_VERSION = '2.8.1';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
@@ -13184,6 +13229,7 @@ function settingsHtml() {
           ${advanced(`
             ${numberRow('batchTokens', '한 구간 최대 토큰', 1000, 2000000, '요약 모델이 감당하는 만큼 크게 잡으면 호출이 줄어요')}
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}
+            ${checkRow('sceneBreakCut', '장면이 바뀌는 곳에서 끊기', '구간이 60% 넘게 찼을 때 구분선(---, ***)이나 "다음 날", "몇 시간 뒤" 같은 말로 시작하는 메시지가 나오면 거기서 끊어요. 장면 한가운데서 잘린 반쪽 요약이 줄어요. 최대 메시지 수는 넘지 않아요')}
             ${numberRow('maxOutputTokens', '응답 최대 토큰', 256, 131072, '생각(추론) 모델은 8000 이상을 추천해요')}
             ${numberRow('retries', '재시도 횟수', 0, 10)}
             ${textRow('summaryOnlyTags', '요약할 본문 태그', '프리셋이 이야기를 &lt;content&gt; 같은 태그 안에 쓴다면 그 이름을 적어요. 그 안만 요약해요. 태그가 없는 메시지는 전체를 요약해요. 여러 개는 쉼표로', 'content')}
@@ -13288,7 +13334,7 @@ function settingsHtml() {
           <div class="lm-actions lm-actions-inline">
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_reindex">${icon('db')}<span>전체 색인</span></button>
             <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_embed_test">${icon('plug')}<span>임베딩 테스트</span></button>
-            <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_search">${icon('search')}<span>검색 테스트</span></button>
+            <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_btn_search">${icon('search')}<span>회상 시험기</span></button>
           </div>
           ${advanced(`
             ${checkRow('indexRawMessages', '요약된 원본 대사 검색', '전부 색인을 끈 경우에만 의미가 있어요')}
@@ -14672,21 +14718,61 @@ async function runSearch(query) {
     return hybridRecall(memory, query);
 }
 
+// v2.8.1 recall tester: what would be recalled if this line were sent now, the way a reply does
+// it (same filters, limits and cooldown), and why the near misses were left out. Query expansion
+// is skipped so the test makes no model call; meaning search runs only if it is on.
+async function recallTest(query) {
+    const memory = getMemory(false);
+    if (!memory) return null;
+    const s = getSettings();
+    const chat = (ctx().chat || []).filter(m => m && !m.is_system);
+    const recentChat = [...chat, { name: ctx().name1 || 'User', is_user: true, is_system: false, mes: String(query), extra: {} }];
+    return hybridRecall(memory, [recallQuery(recentChat)], {
+        noRaw: !s.recallRawDialogue, forTurn: true, focus: turnFocus(recentChat), recentChat, explain: true,
+    });
+}
+
 async function openSearchTest() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const query = await lmInput('검색 테스트', '떠올리고 싶은 장면을 적어보세요. 예: 그때 받은 반지', '');
+    const query = await lmInput('회상 시험기', '다음에 보낼 메시지처럼 적어 보세요. 지금 보내면 어떤 옛 기억이 떠오르는지, 아깝게 빠진 건 왜 빠졌는지 보여 줘요. 예: 그때 받은 반지 아직 있어?', '');
     if (!query) return;
-    const { results, dense } = await runSearch(String(query));
+    const out = await recallTest(String(query));
+    if (!out) return toastr.info('이 채팅에는 아직 기억이 없어요. 압축을 먼저 해 보세요.', APP_NAME);
+    const { results, dense, reminisce, named, explain: ex } = out;
     const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
-    const body = results.length
-        ? results.map(({ item, score }) => `
+    const range = (item) => (item.from >= 0 ? `#${item.from}~#${item.to ?? item.from}` : '');
+    const card = (item, right, note = '') => `
 <article class="lm-result">
-  <header><span class="lm-chip lm-chip-${item.kind}">${kind[item.kind]}</span><span class="lm-range">#${item.from}~#${item.to}</span><span class="lm-score" title="정렬 점수">${Math.round(score * 100)}</span></header>
-  <p>${esc(item.display)}</p>
-</article>`).join('')
-        : '<div class="lm-empty">코끼리가 떠올린 장면이 없어요. 다른 단어로 찾거나, 압축을 먼저 해보세요.</div>';
-    const html = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3>“${esc(query)}” 검색 결과</h3><span class="lm-hint">${dense ? '의미 + 키워드 검색' : '키워드 검색만 사용됨'}</span></div><div class="lm-results">${body}</div></div>`;
+  <header><span class="lm-chip lm-chip-${item.kind}">${kind[item.kind] || item.kind}</span><span class="lm-range">${range(item)}</span>${right}</header>
+  <p>${esc(String(item.display || '').slice(0, 400))}</p>${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}
+</article>`;
+    const picked = results.length
+        ? results.map(({ item, score, why }) => card(item, `<span class="lm-score" title="정렬 점수">${Math.round(score * 100)}</span>`, why ? (/^이름:/.test(why) ? `오랜만에 부른 ${why}` : `겹친 말: ${why}`) : '')).join('')
+        : '<div class="lm-empty">이 메시지로는 떠오르는 옛 기억이 없어요. 그냥 이어지는 대화로 보고 회상을 넣지 않아요.</div>';
+    const dropped = [...(ex?.dropped || []).map(d => card(d.item, `<span class="lm-score" title="정렬 점수">${Math.round(d.score * 100)}</span>`, `빠진 이유: ${d.reason}`)),
+        ...(ex?.gated || []).map(d => card(d.item, '', `빠진 이유: ${d.reason}`))].join('');
+    const left = ex?.left || {};
+    const leftLines = [
+        left.block ? `기억 블록에 이미 늘 들어가는 요약 ${left.block}개` : '',
+        left.recent ? `최근 대화에 아직 원문이 보이는 것 ${left.recent}개` : '',
+        left.fullNode ? `최근 에피소드 요약에 이미 담긴 사건·대사 ${left.fullNode}개` : '',
+        left.noRaw ? `옛 원본 대사 ${left.noRaw}개 (설정에서 원본 대사 회상이 꺼져 있어요)` : '',
+        left.muted ? `"이 채팅에서 회상하지 않을 말"에 걸린 것 ${left.muted}개` : '',
+        ex?.gatedCount > (ex?.gated || []).length ? `지금 대화와 겹치는 말이 없는 것 ${ex.gatedCount}개 (위에는 ${ex.gated.length}개만 보여요)` : '',
+    ].filter(Boolean);
+    const head = [
+        dense ? '의미 + 키워드 검색' : '키워드 검색',
+        `한도 ${ex?.maxItems ?? '-'}개 · ${ex?.maxTokens ?? '-'}토큰`,
+        reminisce ? `회고 질문("${reminisce}")이라 넉넉히` : '',
+        named?.length ? `오랜만에 부른 이름: ${named.join(', ')}` : '',
+        '검색어 넓히기는 시험에서 쓰지 않아요',
+    ].filter(Boolean).map(esc).join(' · ');
+    const html = `<div class="lm-root lm-manager lm-recall-test"><div class="lm-manager-head"><h3>“${esc(query)}”를 보내면</h3><span class="lm-hint">${head}</span></div>
+<h4>떠올릴 기억 ${results.length}개</h4><div class="lm-results">${picked}</div>
+${dropped ? `<h4>아깝게 빠진 후보</h4><div class="lm-results">${dropped}</div>` : ''}
+${leftLines.length ? `<h4>처음부터 찾지 않은 것</h4><ul class="lm-hint">${leftLines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+<p class="lm-hint">시험만 하고 아무것도 보내거나 바꾸지 않아요. 실제 답변에서는 직접 고른 기억이 먼저 들어가고, 검색어 넓히기를 켰다면 결과가 조금 다를 수 있어요.</p></div>`;
     const wrap = document.createElement('div');
     wrap.innerHTML = html;
     applyThemeMode(wrap.firstElementChild);

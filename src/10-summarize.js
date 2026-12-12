@@ -431,6 +431,22 @@ function undoRemovedLiveTurns() {
     return restored;
 }
 
+// v2.8.1: a part that is mostly full ends where a new scene starts (a divider line, or the
+// message opening with a time skip like "다음 날"), instead of cutting a scene in half.
+const SCENE_BREAK_SHARE = 0.6;
+const SCENE_DIVIDER = /^[ \t]*(?:[-*_=~#·•◆◇★☆※]\s*){3,}[ \t]*$/m;
+const SCENE_SKIP_START = new RegExp('^\\s*[\\[(（【<]?\\s*(?:' + [
+    '다음\\s?날', '이튿날', '다음\\s?(?:아침|주|달)', '(?:몇|여러|한)\\s?(?:시간|주|달|해)\\s?(?:뒤|후)', '며칠\\s?(?:뒤|후)', '한참\\s?(?:뒤|후)', '그날\\s?(?:밤|저녁)', '장면\\s?전환',
+    'the\\s+next\\s+(?:day|morning|evening|night|week)', '(?:hours|days|weeks|months|years)\\s+later', 'later\\s+that\\s+(?:day|night|evening)', 'scene\\s+(?:break|change)',
+    '翌日', '翌朝', '翌週', '数時間後', '数日後', '次の日', '第二天', '次日', '几个小时后', '几天后', '数日后',
+].join('|') + ')', 'i');
+
+function isSceneBreak(msg) {
+    const text = stripMessage(msg?.mes).slice(0, 600);
+    if (!text) return false;
+    return SCENE_DIVIDER.test(text.slice(0, 200)) || SCENE_SKIP_START.test(text);
+}
+
 function planBatches(start, end, { includeHidden = false, noMessageCap = false } = {}) {
     const s = getSettings();
     const { chat } = ctx();
@@ -448,7 +464,10 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
         if (summaryBodyEmpty(msg)) continue;
         const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
-        if (current && (current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
+        const sceneCut = s.sceneBreakCut && current && !noMessageCap
+            && (current.lines.length >= maxMessages * SCENE_BREAK_SHARE || current.tokens >= s.batchTokens * SCENE_BREAK_SHARE)
+            && isSceneBreak(msg);
+        if (current && (sceneCut || current.lines.length >= maxMessages || current.tokens + tokens > s.batchTokens)) {
             batches.push(current);
             current = null;
         }

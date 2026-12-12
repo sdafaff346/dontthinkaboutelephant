@@ -481,21 +481,61 @@ async function runSearch(query) {
     return hybridRecall(memory, query);
 }
 
+// v2.8.1 recall tester: what would be recalled if this line were sent now, the way a reply does
+// it (same filters, limits and cooldown), and why the near misses were left out. Query expansion
+// is skipped so the test makes no model call; meaning search runs only if it is on.
+async function recallTest(query) {
+    const memory = getMemory(false);
+    if (!memory) return null;
+    const s = getSettings();
+    const chat = (ctx().chat || []).filter(m => m && !m.is_system);
+    const recentChat = [...chat, { name: ctx().name1 || 'User', is_user: true, is_system: false, mes: String(query), extra: {} }];
+    return hybridRecall(memory, [recallQuery(recentChat)], {
+        noRaw: !s.recallRawDialogue, forTurn: true, focus: turnFocus(recentChat), recentChat, explain: true,
+    });
+}
+
 async function openSearchTest() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const query = await lmInput('검색 테스트', '떠올리고 싶은 장면을 적어보세요. 예: 그때 받은 반지', '');
+    const query = await lmInput('회상 시험기', '다음에 보낼 메시지처럼 적어 보세요. 지금 보내면 어떤 옛 기억이 떠오르는지, 아깝게 빠진 건 왜 빠졌는지 보여 줘요. 예: 그때 받은 반지 아직 있어?', '');
     if (!query) return;
-    const { results, dense } = await runSearch(String(query));
+    const out = await recallTest(String(query));
+    if (!out) return toastr.info('이 채팅에는 아직 기억이 없어요. 압축을 먼저 해 보세요.', APP_NAME);
+    const { results, dense, reminisce, named, explain: ex } = out;
     const kind = { event: '사건', archive: '보관', raw: '원본 대사', node: '옛 요약' };
-    const body = results.length
-        ? results.map(({ item, score }) => `
+    const range = (item) => (item.from >= 0 ? `#${item.from}~#${item.to ?? item.from}` : '');
+    const card = (item, right, note = '') => `
 <article class="lm-result">
-  <header><span class="lm-chip lm-chip-${item.kind}">${kind[item.kind]}</span><span class="lm-range">#${item.from}~#${item.to}</span><span class="lm-score" title="정렬 점수">${Math.round(score * 100)}</span></header>
-  <p>${esc(item.display)}</p>
-</article>`).join('')
-        : '<div class="lm-empty">코끼리가 떠올린 장면이 없어요. 다른 단어로 찾거나, 압축을 먼저 해보세요.</div>';
-    const html = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3>“${esc(query)}” 검색 결과</h3><span class="lm-hint">${dense ? '의미 + 키워드 검색' : '키워드 검색만 사용됨'}</span></div><div class="lm-results">${body}</div></div>`;
+  <header><span class="lm-chip lm-chip-${item.kind}">${kind[item.kind] || item.kind}</span><span class="lm-range">${range(item)}</span>${right}</header>
+  <p>${esc(String(item.display || '').slice(0, 400))}</p>${note ? `<p class="lm-hint">${esc(note)}</p>` : ''}
+</article>`;
+    const picked = results.length
+        ? results.map(({ item, score, why }) => card(item, `<span class="lm-score" title="정렬 점수">${Math.round(score * 100)}</span>`, why ? (/^이름:/.test(why) ? `오랜만에 부른 ${why}` : `겹친 말: ${why}`) : '')).join('')
+        : '<div class="lm-empty">이 메시지로는 떠오르는 옛 기억이 없어요. 그냥 이어지는 대화로 보고 회상을 넣지 않아요.</div>';
+    const dropped = [...(ex?.dropped || []).map(d => card(d.item, `<span class="lm-score" title="정렬 점수">${Math.round(d.score * 100)}</span>`, `빠진 이유: ${d.reason}`)),
+        ...(ex?.gated || []).map(d => card(d.item, '', `빠진 이유: ${d.reason}`))].join('');
+    const left = ex?.left || {};
+    const leftLines = [
+        left.block ? `기억 블록에 이미 늘 들어가는 요약 ${left.block}개` : '',
+        left.recent ? `최근 대화에 아직 원문이 보이는 것 ${left.recent}개` : '',
+        left.fullNode ? `최근 에피소드 요약에 이미 담긴 사건·대사 ${left.fullNode}개` : '',
+        left.noRaw ? `옛 원본 대사 ${left.noRaw}개 (설정에서 원본 대사 회상이 꺼져 있어요)` : '',
+        left.muted ? `"이 채팅에서 회상하지 않을 말"에 걸린 것 ${left.muted}개` : '',
+        ex?.gatedCount > (ex?.gated || []).length ? `지금 대화와 겹치는 말이 없는 것 ${ex.gatedCount}개 (위에는 ${ex.gated.length}개만 보여요)` : '',
+    ].filter(Boolean);
+    const head = [
+        dense ? '의미 + 키워드 검색' : '키워드 검색',
+        `한도 ${ex?.maxItems ?? '-'}개 · ${ex?.maxTokens ?? '-'}토큰`,
+        reminisce ? `회고 질문("${reminisce}")이라 넉넉히` : '',
+        named?.length ? `오랜만에 부른 이름: ${named.join(', ')}` : '',
+        '검색어 넓히기는 시험에서 쓰지 않아요',
+    ].filter(Boolean).map(esc).join(' · ');
+    const html = `<div class="lm-root lm-manager lm-recall-test"><div class="lm-manager-head"><h3>“${esc(query)}”를 보내면</h3><span class="lm-hint">${head}</span></div>
+<h4>떠올릴 기억 ${results.length}개</h4><div class="lm-results">${picked}</div>
+${dropped ? `<h4>아깝게 빠진 후보</h4><div class="lm-results">${dropped}</div>` : ''}
+${leftLines.length ? `<h4>처음부터 찾지 않은 것</h4><ul class="lm-hint">${leftLines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+<p class="lm-hint">시험만 하고 아무것도 보내거나 바꾸지 않아요. 실제 답변에서는 직접 고른 기억이 먼저 들어가고, 검색어 넓히기를 켰다면 결과가 조금 다를 수 있어요.</p></div>`;
     const wrap = document.createElement('div');
     wrap.innerHTML = html;
     applyThemeMode(wrap.firstElementChild);

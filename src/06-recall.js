@@ -1530,7 +1530,7 @@ function mentionsMember(item, keys) {
     return textNames(item.text, keys);
 }
 
-async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null } = {}) {
+async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null, explain = false } = {}) {
     const s = getSettings();
     // A turn where the user asks about the past gets a little more room (v2.6.0).
     const userText = forTurn ? latestUserText(recentChat) : '';
@@ -1564,6 +1564,18 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     const inFullNode = (x) => (x.kind === 'event' || x.kind === 'raw') && Number.isInteger(x.from)
         && fullNodes.some(n => x.from >= n.from && (x.to ?? x.from) <= n.to);
     const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !inFullNode(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    // v2.8.1 recall tester: why things were left out. Only counted when asked for.
+    const why = explain ? {
+        left: {
+            block: corpus.filter(nodeOut).length,
+            recent: corpus.filter(x => !nodeOut(x) && visibleRaw(x)).length,
+            fullNode: corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && inFullNode(x)).length,
+            noRaw: noRaw ? corpus.filter(x => x.kind === 'raw').length : 0,
+            muted: muted.length ? corpus.filter(x => isMutedRecall(x, muted)).length : 0,
+        },
+        gated: [],
+        skip: new Map(),
+    } : null;
     const byHash = new Map(searchable.map(x => [x.hash, x]));
     const lists = [];
     let dense = false;
@@ -1590,6 +1602,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         if (Array.isArray(items) && items.length) lists.push(onTopic ? items.filter((x, rank) => rank < DENSE_FREE_RANKS || onTopic(x)) : items);
         const keyword = bm25Search(searchable, withNameVariants(memory, q), pool);
         lists.push(onTopic ? keyword.filter(onTopic) : keyword);
+        if (why && onTopic) for (const x of keyword) if (!onTopic(x) && !why.gated.some(g => g.hash === x.hash)) why.gated.push(x);
     });
 
     // Reciprocal rank fusion, then rerank by relevance, importance and recency.
@@ -1652,10 +1665,10 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     let nodeTokens = 0;
     for (const r of ranked) {
         if (r.item.kind === 'node') {
-            if (nodes >= nodeMax) continue;
+            if (nodes >= nodeMax) { why?.skip.set(r.item.hash, nodeMax ? `옛 요약은 ${nodeMax}개까지` : '옛 요약은 기억 블록에 이미 들어 있음'); continue; }
             let cost = estTokens(r.item.display);
             if (nodeTokens + cost > nodeBudget) {
-                if (nodes) continue;
+                if (nodes) { why?.skip.set(r.item.hash, `옛 요약 토큰 예산(${nodeBudget}) 넘음`); continue; }
                 // One summary longer than the whole budget is cut at a sentence end.
                 const keep = Math.max(200, Math.floor(r.item.display.length * nodeBudget / cost));
                 const cut = r.item.display.slice(0, keep);
@@ -1668,17 +1681,29 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
             nodeTokens += cost;
             continue;
         }
-        if (count >= maxItems) continue;
-        if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) continue;
+        if (count >= maxItems) { why?.skip.set(r.item.hash, `개수 한도(${maxItems}개) 넘음`); continue; }
+        if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) { why?.skip.set(r.item.hash, '바로 옆 원본 대사가 이미 뽑힘'); continue; }
         const cost = estTokens(r.item.display);
-        if (count && tokens + cost > maxTokens) continue;
+        if (count && tokens + cost > maxTokens) { why?.skip.set(r.item.hash, `토큰 예산(${maxTokens}) 넘음`); continue; }
         picked.push(r);
         count++;
         tokens += cost;
         if (r.item.kind === 'raw') usedRaw.push([r.item.from, r.item.to]);
     }
     picked.sort((a, b) => (a.item.from ?? 0) - (b.item.from ?? 0));
-    return { results: picked, dense, reminisce, named: named.map(x => memberNames(x.member)[0]) };
+    const out = { results: picked, dense, reminisce, named: named.map(x => memberNames(x.member)[0]) };
+    if (why) {
+        const pickedSet = new Set(picked.map(r => r.item.hash));
+        out.explain = {
+            left: why.left,
+            dropped: ranked.filter(r => !pickedSet.has(r.item.hash)).slice(0, 12)
+                .map(r => ({ item: r.item, score: r.score, reason: why.skip.get(r.item.hash) || (cool(r.item) < 1 ? '최근 답변에 넣었거나 답변이 이미 말함' : '점수가 낮음') })),
+            gated: why.gated.slice(0, 6).map(item => ({ item, reason: '지금 대화와 겹치는 말이 없음(이름만 겹침)' })),
+            gatedCount: why.gated.length,
+            maxItems, maxTokens,
+        };
+    }
+    return out;
 }
 
 function recallText(results, { noInput = false } = {}) {

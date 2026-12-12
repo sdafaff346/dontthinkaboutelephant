@@ -101,6 +101,7 @@ const defaultSettings = Object.freeze({
     detail: 'detailed',
     keepRecent: 24,
     batchMessages: 40,
+    sceneBreakCut: false,
     batchTokens: 24000,
     maxOutputTokens: 4096,
     retries: 2,
