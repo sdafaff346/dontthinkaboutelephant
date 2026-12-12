@@ -9,6 +9,13 @@ Each event is one retrievable memory: {"text":"<1-3 sentences: what happened, in
 Extract as many events as actually happened (zero for pure small talk, several for eventful scenes). Make each event self-contained: name the characters instead of using pronouns, so it is understandable on its own months later.
 `;
 
+// v2.8.3: role-play memory that keeps only neutral facts makes replies flat (DualMem, 2026):
+// each event also carries what it means to the AI-played character, in one line.
+function eventsMeaningNote() {
+    return `Also give each event "meaning": one short sentence on what this moment means to ${ctx().name2 || 'the AI-played character'} from their own point of view (how it changes what they feel, want, fear or believe about someone), naming the character. Base it only on what the transcript shows; write "" when it shows nothing clear. Write it in the same language as the event text.
+`;
+}
+
 // v2.4.0 사물함: an event that is a written or recorded message inside the story carries it.
 function eventsMailNote() {
     return `If an event is a message written, sent, received or read inside the story (a letter, text or chat message, note, card, e-mail, voicemail, call), add "message":{"kind":"letter|text|note|card|email|call|other","from":"<sender>","to":"<recipient>","quote":"<its most important line, copied exactly, character for character, in its original language, under 160 characters>"}. Use ${ctx().name1 || 'the user'} for the user's character. In a story told through a chat app or phone, give "message" only to messages with lasting weight (a promise, confession, address, plan or secret), not to everyday chatting.
@@ -136,7 +143,7 @@ Keep the labels title / when / importance / keywords / summary in English exactl
 <ledger>
 [JSON array of update operations]
 </ledger>
-${s.eventsEnabled ? EVENTS_FORMAT + (s.lockerEnabled ? eventsMailNote() : '') : ''}${s.changesEnabled ? CHANGES_FORMAT : ''}${s.voiceEnabled ? voicesFormat() : ''}${s.hooksEnabled ? hooksFormat() : ''}
+${s.eventsEnabled ? EVENTS_FORMAT + (s.eventMeaning ? eventsMeaningNote() : '') + (s.lockerEnabled ? eventsMailNote() : '') : ''}${s.changesEnabled ? CHANGES_FORMAT : ''}${s.voiceEnabled ? voicesFormat() : ''}${s.hooksEnabled ? hooksFormat() : ''}
 The ledger is a structured fact sheet (shown as <current_ledger>). Operations:
 {"op":"set","cat":"<category>","key":"<entity or short label>","value":"<concise current fact>","importance":<1-5>}
   Creates or replaces the entry with this cat + key. Write the complete updated value, merging old and new information.
@@ -534,6 +541,7 @@ function parseEvents(block) {
             tags: toList(e.tags).slice(0, 6),
             when: String(e.when || '').trim().slice(0, 80),
             importance: clampInt(e.importance, 1, 5, 3),
+            ...(String(e.meaning || '').trim() ? { meaning: String(e.meaning).replace(/\s+/g, ' ').trim().slice(0, 240) } : {}),
             ...(getSettings().lockerEnabled && normMail(e.message ?? e.mail) ? { mail: normMail(e.message ?? e.mail) } : {}),
         }));
 }
@@ -682,9 +690,40 @@ async function summarizeBatch(memory, batch, depth = 0) {
     }
 }
 
-async function summarizeBatchOnce(memory, batch) {
-    const system = summarySystemPrompt();
-    const user = summaryUserPrompt(memory, batch, await loreFor(batch.lines.join('\n')));
+// v2.8.3: models drift into another language in long or complex prompts (research on
+// "language confusion": it grows with prompt complexity). When the summary comes back mostly in
+// a language other than the one it should be in, it is asked again once with a firmer reminder.
+const SUMMARY_LANG_RETRY = '\n\nIMPORTANT: your previous reply was written in the wrong language. Write the summary, ledger values, events and every other note in {{lang}}, translating anything in another language. Only names and short exact quotes of dialogue stay in the original.';
+
+function summaryTargetLanguage(batch) {
+    const fixed = fixedSummaryLanguage();
+    if (fixed) return fixed;
+    const lang = scriptOf((batch?.lines || []).join('\n').slice(0, 6000));
+    return lang === 'Chinese' ? 'Simplified Chinese' : lang;
+}
+
+// True when text meant to be in Korean, Japanese or Chinese is mostly in another script.
+// Quoted dialogue is left out (it is copied in its original language on purpose), and short
+// text is never judged. English targets are not checked: names and quotes in Hangul or kana
+// make a correct English note look mixed.
+function summaryOffLanguage(text, target) {
+    const lang = String(target || '').replace('Simplified ', '');
+    if (!['Korean', 'Japanese', 'Chinese'].includes(lang)) return false;
+    const t = String(text || '').replace(/"[^"\n]{0,200}"|“[^”\n]{0,200}”|「[^」\n]{0,200}」|『[^』\n]{0,200}』/g, ' ');
+    const count = (re) => (t.match(re) || []).length;
+    const hangul = count(/[\uAC00-\uD7AF]/g);
+    const kana = count(/[\u3040-\u30FF]/g);
+    const han = count(/[\u4E00-\u9FFF]/g);
+    // About three Latin letters make one syllable's worth of text.
+    const latin = count(/[A-Za-z]/g) / 3;
+    const total = hangul + kana + han + latin;
+    if (total < 40) return false;
+    if (lang === 'Korean') return hangul / total < 0.35;
+    if (lang === 'Japanese') return (kana + han) / total < 0.35 || kana / total < 0.08;
+    return han / total < 0.35 || kana / total > 0.1;
+}
+
+async function summaryAttempts(system, user, batch) {
     let node = null;
     let ops = null;
     let events = [];
@@ -711,6 +750,20 @@ async function summarizeBatchOnce(memory, batch) {
         if (node && last && !new RegExp(`</${last}>`, 'i').test(out)) {
             logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 중간에 잘렸어요. 완성된 부분만 저장했어요. 자주 그러면 설정 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
         }
+    }
+    return { node, ops, events, voices, hooks, changes };
+}
+
+async function summarizeBatchOnce(memory, batch) {
+    const system = summarySystemPrompt();
+    const user = summaryUserPrompt(memory, batch, await loreFor(batch.lines.join('\n')));
+    let { node, ops, events, voices, hooks, changes } = await summaryAttempts(system, user, batch);
+    const target = summaryTargetLanguage(batch);
+    if (node && !node.blocked && summaryOffLanguage(node.text, target) && !abortController?.signal.aborted) {
+        logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다른 말로 나와서 한 번 더 요청해요`, 'warn');
+        const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch(() => null);
+        if (again?.node && !summaryOffLanguage(again.node.text, target)) ({ node, ops, events, voices, hooks, changes } = again);
+        else logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다시 해도 다른 말로 나왔어요. 설정 → 요약 → "요약 언어"를 정한 뒤 기억장 → 더보기 → "기억을 요약 언어로 맞추기"로 옮길 수 있어요.`, 'warn');
     }
     if (!node) throw new Error('요약 응답을 해석하지 못했습니다.');
     // The status bars written in the messages give the exact in-story time.

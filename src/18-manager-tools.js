@@ -9,7 +9,7 @@ function languageFields(memory) {
     const add = (obj, key) => { if (obj && typeof obj[key] === 'string' && obj[key].trim()) fields.push({ obj, key, text: obj[key] }); };
     add(memory.saga, 'text');
     for (const n of memory.timeline) { add(n, 'title'); add(n, 'text'); add(n, 'when'); }
-    for (const e of memory.events) { add(e, 'text'); add(e, 'place'); }
+    for (const e of memory.events) { add(e, 'text'); add(e, 'place'); add(e, 'meaning'); }
     for (const e of memory.ledger.entries) { add(e, 'value'); if (ALIGN_KEY_CATS.has(e.cat)) add(e, 'key'); }
     const scene = memory.ledger.scene || {};
     add(scene, 'time'); add(scene, 'place'); add(scene, 'mood');

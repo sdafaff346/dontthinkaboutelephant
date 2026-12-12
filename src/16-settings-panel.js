@@ -342,6 +342,7 @@ function settingsHtml() {
             ${checkRow('hideSummarized', '요약한 원본은 AI에게서 숨기기', '채팅창에는 흐리게 남고, 되돌리기로 복구돼요')}
             ${checkRow('stripHtml', 'HTML과 상태창 태그 빼고 요약')}
             ${checkRow('eventsEnabled', '사건도 따로 추출', '누가, 어디서, 무엇을, 왜. 회상 검색의 기본 단위가 돼요')}
+            ${checkRow('eventMeaning', '사건마다 캐릭터에게의 의미도 적기', '그 일로 캐릭터가 무엇을 느끼고 믿게 됐는지 한 줄 적어, 회상 때 사건 뒤에 붙여요. 요약 출력이 조금 늘어요')}
             ${checkRow('relLabelKorean', '관계도 사이 이름은 한국어로', '요약 언어가 English여도 관계도 선 위 이름(짝사랑, 오랜 앙숙…)만은 한국어로 받아요')}
             ${checkRow('changesEnabled', '관계·감정 변화도 기록', '요약할 때 관계도에 쓸 짧은 사이 이름(예: 짝사랑, 오랜 앙숙)과 감정·상황 변화를 함께 적어요. 기억장 → 관계·변화에서 봐요')}
             ${checkRow('splitOnBlock', '거부된 구간은 나눠서 다시 요약', '문제 되는 장면만 따로 떼어내서 나머지는 기억되게 해요')}

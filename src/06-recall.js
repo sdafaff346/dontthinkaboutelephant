@@ -64,6 +64,15 @@ function eventEmbedText(e) {
     return bits.join(' | ');
 }
 
+// What recall puts in the prompt for an event. v2.8.3: the line on what it means to the
+// character follows the event, so the reply keeps the character's side of it, not only the fact.
+function eventDisplay(e) {
+    let out = e.mail?.quote ? `${e.text} (${e.mail.from || '?'} -> ${e.mail.to || '?'}: "${e.mail.quote}")` : e.text;
+    const meaning = typeof e.meaning === 'string' ? e.meaning.trim() : '';
+    if (meaning && getSettings().eventMeaning !== false) out += ` — ${meaning}`;
+    return out;
+}
+
 function buildCorpus(memory) {
     const s = getSettings();
     const items = [];
@@ -72,7 +81,7 @@ function buildCorpus(memory) {
         // would break the list sent to the AI.
         if (!e || typeof e.text !== 'string' || !e.text.trim()) continue;
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: e.mail?.quote ? `${e.text} (${e.mail.from || '?'} -> ${e.mail.to || '?'}: "${e.mail.quote}")` : e.text, importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: eventDisplay(e), importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
     }
     // Summaries in the timeline. With layered memory the older ones are not in the always-on
     // block, so recall brings them back when the scene is about them; the ones in the block are
