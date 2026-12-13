@@ -253,6 +253,9 @@ function notesOnlyBlock(sections) {
     ].join('\n');
 }
 
+// v2.8.4: the card, not a twist made up in one reply, says who the characters are.
+const CARD_FIRST_NOTE = 'Who the characters are (background, habits, vices, tastes, temperament) comes from the character card: where this record contradicts it, follow the card. Do not invent hidden truths or twists that contradict the card, such as revealing that a habit or vice it gives a character was only an act. When someone objects to such a habit, the character reacts in character instead of turning out never to have had it.';
+
 function buildStableMemoryTextRaw(memory) {
     memory = layeredView(memory);
     const sections = [];
@@ -279,6 +282,7 @@ function buildStableMemoryTextRaw(memory) {
         cast || promptTemplate('header') !== PROMPT_DEFS.header.text
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
+        CARD_FIRST_NOTE,
         'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
         '',
         sections.join('\n\n'),

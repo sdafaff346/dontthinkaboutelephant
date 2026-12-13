@@ -169,11 +169,75 @@ The example is in English only to show the shape. ${exampleLanguageNote()}
 5. Guessing: if something is not in the transcript, leave it out.${extraRules()}`;
 }
 
+// v2.8.4: the summary used to see only the chat. When one reply suddenly declared that a trait
+// in the character card was "only an act" (a gap-moe twist the model made up on the spot), the
+// summary had no way to tell and wrote it down as a fact, and every later reply was then told
+// it. Now the card goes along (description and personality, kept short), and a twist that
+// contradicts it is recorded only as something said in that scene.
+const CARD_REFERENCE_CHARS = 3000;
+const CARD_FIRST_RULE = 'If a message suddenly contradicts <character_card> about a character\'s background, habits, tastes, past or nature (for example by revealing that a trait the card lists was only an act or a lie), do not record it as a fact in the ledger, the cast or the summary: record only that the character said or claimed it in that scene. Treat it as a real change only when later messages in the transcript keep to it.';
+
+// A real card is often 15,000+ characters, and the traits a twist contradicts (a scent of weed
+// smoke, a taste for tequila) sit deep inside it. So the start of the card goes along, plus the
+// lines that share words with the messages being summarized, in the card's own order.
+const CARD_HEAD_CHARS = 1000;
+const CARD_STOP = new Set('that this with have from they were what when your will just like about would there their been into more only over even back then them than some very also does done each such much make made know want need said says tell told look looks here where which while still really never always because before after could should being other these those again ever every'.split(' '));
+
+function cardStem(word) {
+    if (/[가-힣]/.test(word)) return word.slice(0, 2);
+    return word.replace(/(ing|ed|es|er|s|e)$/, '').slice(0, 6);
+}
+
+function cardTerms(text, skip) {
+    const out = new Set();
+    for (const w of String(text || '').toLowerCase().match(/[a-z]{4,}|[가-힣]{2,}/g) || []) {
+        if (CARD_STOP.has(w) || skip.has(w)) continue;
+        const st = cardStem(w);
+        if (st.length >= (/[가-힣]/.test(st) ? 2 : 4)) out.add(st);
+    }
+    return out;
+}
+
+function cardReferenceText(focus = '') {
+    const cards = cardCharacters();
+    if (!cards.length) return '';
+    const each = Math.floor(CARD_REFERENCE_CHARS / cards.length);
+    const c0 = ctx();
+    const skip = new Set([...cards.map(c => c.name), c0.name1 || ''].join(' ').toLowerCase().split(/\s+/).filter(Boolean));
+    const wanted = cardTerms(focus, skip);
+    return cards.map(c => {
+        // Only the description and personality: the first message and example dialogue are long and are not settings.
+        const text = [c.fields?.Description, c.fields?.Personality].filter(Boolean).join('\n').trim();
+        if (!text) return '';
+        if (text.length <= each) return `## ${c.name}\n${text}`;
+        const cut = text.slice(0, Math.min(CARD_HEAD_CHARS, Math.floor(each / 2)));
+        const head = cut.lastIndexOf('\n') > 0 ? cut.slice(0, cut.lastIndexOf('\n')) : cut;
+        const lines = text.slice(head.length).split('\n').map((line, i) => {
+            const terms = cardTerms(line, skip);
+            let score = 0;
+            for (const t of terms) if (wanted.has(t)) score++;
+            return { line: line.trim(), i, score };
+        }).filter(x => x.line && x.score > 0);
+        let room = each - head.length;
+        const picked = [];
+        for (const x of [...lines].sort((a, b) => b.score - a.score || a.i - b.i)) {
+            const line = x.line.slice(0, 400);
+            if (line.length + 1 > room) continue;
+            picked.push({ ...x, line });
+            room -= line.length + 1;
+        }
+        picked.sort((a, b) => a.i - b.i);
+        return `## ${c.name}\n${head.trim()}${picked.length ? `\n…\n${picked.map(x => x.line).join('\n')}` : ''}`;
+    }).filter(Boolean).join('\n\n');
+}
+
 function summaryUserPrompt(memory, batch, lore = '') {
     const parts = [];
     const frame = frameText(memory.frame);
     if (frame) parts.push(`<story_frame>\n${frame}\n</story_frame>`);
     if (lore) parts.push(`<lorebook_reference>\nReference only: use it for correct names, terms and world facts. Do not summarize it as events.\n${lore}\n</lorebook_reference>`);
+    const card = cardReferenceText(batch.lines.join('\n'));
+    if (card) parts.push(`<character_card>\nReference only: who the characters are, as the user wrote them. Do not summarize it as events.\n${card}\n</character_card>\n${CARD_FIRST_RULE}`);
     const before = [];
     if (memory.saga.text.trim()) before.push(memory.saga.text.trim());
     const recent = timelineText(memory, { lastN: 2 });

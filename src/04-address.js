@@ -644,6 +644,7 @@ function buildMemoryTextRaw(memory) {
         cast || promptTemplate('header') !== PROMPT_DEFS.header.text
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
+        CARD_FIRST_NOTE,
         '',
         sections.join('\n\n'),
         '</story_memory>',

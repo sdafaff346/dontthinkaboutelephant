@@ -209,7 +209,7 @@ function cardCharacters() {
             ['Example dialogue', ch.mes_example ?? d.mes_example],
         ].map(([k, v]) => [k, sub(v)]).filter(([, v]) => v);
         const text = fields.map(([k, v]) => `[${k}]\n${v.slice(0, 5000)}`).join('\n\n').slice(0, 12000);
-        return { name, text };
+        return { name, text, fields: Object.fromEntries(fields) };
     }).filter(x => x.name && x.text);
 }
 

@@ -350,9 +350,12 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         }
         const sc = memory.ledger.scene || {};
         const scene = [sc.time && `time: ${sc.time}`, sc.place && `place: ${sc.place}`, sc.present && `present: ${sc.present}`].filter(Boolean).join(' | ');
+        const card = doState ? cardReferenceText(`${recent.slice(-2).join('\n')}\n${replyLine}`) : '';
         const user = [
             frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
             lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
+            // v2.8.4: the scene notes write to the ledger too, so they also get the card and the twist rule.
+            doState && card && `<character_card>\nReference only: who the characters are, as the user wrote them.\n${card}\n</character_card>\nIf the new reply suddenly contradicts <character_card> about a character's background, habits, tastes, past or nature (for example by revealing that a trait the card lists was only an act or a lie), do not write it into the ledger as a fact.`,
             `<established_memory>\nSummary of the story up to message #${memory.cursor}. It is older than the recent messages below; where they differ, the recent messages are right.\n${scene ? `Last recorded scene: ${scene}\n\n` : ''}${(memoOnly ? ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, `${recent.join('\n')}\n${replyLine}`) }) : ledgerText(memory.ledger)) || '(empty)'}\n\n${timelineText(memory, { lastN: memoOnly ? 1 : 2 })}\n</established_memory>`,
             past && `<related_earlier_moments>\nOlder excerpts found by search, for background only. Anything later overrides them.\n${past}\n</related_earlier_moments>`,
             doVoice && `<cast>\n${castText(memory, { quotes: true })}\n</cast>`,

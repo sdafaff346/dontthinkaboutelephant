@@ -3434,6 +3434,7 @@ function buildMemoryTextRaw(memory) {
         cast || promptTemplate('header') !== PROMPT_DEFS.header.text
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
+        CARD_FIRST_NOTE,
         '',
         sections.join('\n\n'),
         '</story_memory>',
@@ -4097,6 +4098,9 @@ function notesOnlyBlock(sections) {
     ].join('\n');
 }
 
+// v2.8.4: the card, not a twist made up in one reply, says who the characters are.
+const CARD_FIRST_NOTE = 'Who the characters are (background, habits, vices, tastes, temperament) comes from the character card: where this record contradicts it, follow the card. Do not invent hidden truths or twists that contradict the card, such as revealing that a habit or vice it gives a character was only an act. When someone objects to such a habit, the character reacts in character instead of turning out never to have had it.';
+
 function buildStableMemoryTextRaw(memory) {
     memory = layeredView(memory);
     const sections = [];
@@ -4123,6 +4127,7 @@ function buildStableMemoryTextRaw(memory) {
         cast || promptTemplate('header') !== PROMPT_DEFS.header.text
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
+        CARD_FIRST_NOTE,
         'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
         '',
         sections.join('\n\n'),
@@ -8255,7 +8260,7 @@ function cardCharacters() {
             ['Example dialogue', ch.mes_example ?? d.mes_example],
         ].map(([k, v]) => [k, sub(v)]).filter(([, v]) => v);
         const text = fields.map(([k, v]) => `[${k}]\n${v.slice(0, 5000)}`).join('\n\n').slice(0, 12000);
-        return { name, text };
+        return { name, text, fields: Object.fromEntries(fields) };
     }).filter(x => x.name && x.text);
 }
 
@@ -8948,11 +8953,75 @@ The example is in English only to show the shape. ${exampleLanguageNote()}
 5. Guessing: if something is not in the transcript, leave it out.${extraRules()}`;
 }
 
+// v2.8.4: the summary used to see only the chat. When one reply suddenly declared that a trait
+// in the character card was "only an act" (a gap-moe twist the model made up on the spot), the
+// summary had no way to tell and wrote it down as a fact, and every later reply was then told
+// it. Now the card goes along (description and personality, kept short), and a twist that
+// contradicts it is recorded only as something said in that scene.
+const CARD_REFERENCE_CHARS = 3000;
+const CARD_FIRST_RULE = 'If a message suddenly contradicts <character_card> about a character\'s background, habits, tastes, past or nature (for example by revealing that a trait the card lists was only an act or a lie), do not record it as a fact in the ledger, the cast or the summary: record only that the character said or claimed it in that scene. Treat it as a real change only when later messages in the transcript keep to it.';
+
+// A real card is often 15,000+ characters, and the traits a twist contradicts (a scent of weed
+// smoke, a taste for tequila) sit deep inside it. So the start of the card goes along, plus the
+// lines that share words with the messages being summarized, in the card's own order.
+const CARD_HEAD_CHARS = 1000;
+const CARD_STOP = new Set('that this with have from they were what when your will just like about would there their been into more only over even back then them than some very also does done each such much make made know want need said says tell told look looks here where which while still really never always because before after could should being other these those again ever every'.split(' '));
+
+function cardStem(word) {
+    if (/[가-힣]/.test(word)) return word.slice(0, 2);
+    return word.replace(/(ing|ed|es|er|s|e)$/, '').slice(0, 6);
+}
+
+function cardTerms(text, skip) {
+    const out = new Set();
+    for (const w of String(text || '').toLowerCase().match(/[a-z]{4,}|[가-힣]{2,}/g) || []) {
+        if (CARD_STOP.has(w) || skip.has(w)) continue;
+        const st = cardStem(w);
+        if (st.length >= (/[가-힣]/.test(st) ? 2 : 4)) out.add(st);
+    }
+    return out;
+}
+
+function cardReferenceText(focus = '') {
+    const cards = cardCharacters();
+    if (!cards.length) return '';
+    const each = Math.floor(CARD_REFERENCE_CHARS / cards.length);
+    const c0 = ctx();
+    const skip = new Set([...cards.map(c => c.name), c0.name1 || ''].join(' ').toLowerCase().split(/\s+/).filter(Boolean));
+    const wanted = cardTerms(focus, skip);
+    return cards.map(c => {
+        // Only the description and personality: the first message and example dialogue are long and are not settings.
+        const text = [c.fields?.Description, c.fields?.Personality].filter(Boolean).join('\n').trim();
+        if (!text) return '';
+        if (text.length <= each) return `## ${c.name}\n${text}`;
+        const cut = text.slice(0, Math.min(CARD_HEAD_CHARS, Math.floor(each / 2)));
+        const head = cut.lastIndexOf('\n') > 0 ? cut.slice(0, cut.lastIndexOf('\n')) : cut;
+        const lines = text.slice(head.length).split('\n').map((line, i) => {
+            const terms = cardTerms(line, skip);
+            let score = 0;
+            for (const t of terms) if (wanted.has(t)) score++;
+            return { line: line.trim(), i, score };
+        }).filter(x => x.line && x.score > 0);
+        let room = each - head.length;
+        const picked = [];
+        for (const x of [...lines].sort((a, b) => b.score - a.score || a.i - b.i)) {
+            const line = x.line.slice(0, 400);
+            if (line.length + 1 > room) continue;
+            picked.push({ ...x, line });
+            room -= line.length + 1;
+        }
+        picked.sort((a, b) => a.i - b.i);
+        return `## ${c.name}\n${head.trim()}${picked.length ? `\n…\n${picked.map(x => x.line).join('\n')}` : ''}`;
+    }).filter(Boolean).join('\n\n');
+}
+
 function summaryUserPrompt(memory, batch, lore = '') {
     const parts = [];
     const frame = frameText(memory.frame);
     if (frame) parts.push(`<story_frame>\n${frame}\n</story_frame>`);
     if (lore) parts.push(`<lorebook_reference>\nReference only: use it for correct names, terms and world facts. Do not summarize it as events.\n${lore}\n</lorebook_reference>`);
+    const card = cardReferenceText(batch.lines.join('\n'));
+    if (card) parts.push(`<character_card>\nReference only: who the characters are, as the user wrote them. Do not summarize it as events.\n${card}\n</character_card>\n${CARD_FIRST_RULE}`);
     const before = [];
     if (memory.saga.text.trim()) before.push(memory.saga.text.trim());
     const recent = timelineText(memory, { lastN: 2 });
@@ -10265,9 +10334,12 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         }
         const sc = memory.ledger.scene || {};
         const scene = [sc.time && `time: ${sc.time}`, sc.place && `place: ${sc.place}`, sc.present && `present: ${sc.present}`].filter(Boolean).join(' | ');
+        const card = doState ? cardReferenceText(`${recent.slice(-2).join('\n')}\n${replyLine}`) : '';
         const user = [
             frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
             lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
+            // v2.8.4: the scene notes write to the ledger too, so they also get the card and the twist rule.
+            doState && card && `<character_card>\nReference only: who the characters are, as the user wrote them.\n${card}\n</character_card>\nIf the new reply suddenly contradicts <character_card> about a character's background, habits, tastes, past or nature (for example by revealing that a trait the card lists was only an act or a lie), do not write it into the ledger as a fact.`,
             `<established_memory>\nSummary of the story up to message #${memory.cursor}. It is older than the recent messages below; where they differ, the recent messages are right.\n${scene ? `Last recorded scene: ${scene}\n\n` : ''}${(memoOnly ? ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, `${recent.join('\n')}\n${replyLine}`) }) : ledgerText(memory.ledger)) || '(empty)'}\n\n${timelineText(memory, { lastN: memoOnly ? 1 : 2 })}\n</established_memory>`,
             past && `<related_earlier_moments>\nOlder excerpts found by search, for background only. Anything later overrides them.\n${past}\n</related_earlier_moments>`,
             doVoice && `<cast>\n${castText(memory, { quotes: true })}\n</cast>`,
@@ -11211,7 +11283,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.3';
+const EXT_VERSION = '2.8.4';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
