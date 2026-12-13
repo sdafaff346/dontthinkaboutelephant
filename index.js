@@ -5520,6 +5520,19 @@ async function denseSearch(query, limit) {
 
 // ---------------------------------------------------------------- hybrid recall
 
+// v2.8.5: 전개지시M (DenBzs/Direction-Manager-DB) puts its direction into the prompt after this
+// extension has run, as a system message, so the chat never shows it. With full impersonation the
+// user's lines live there and the send is empty. Its world-info scan copy is readable here (no
+// prompt position, text of the character, story and chat tabs by default), so the direction counts
+// as this turn's input: it steers the search and the turn is not treated as "no input".
+const DIRECTION_PROMPT_KEY = 'Direction-Manager-DB-wi-scan';
+const DIRECTION_MAX_CHARS = 1500;
+
+function directionText() {
+    const value = ctx().extensionPrompts?.[DIRECTION_PROMPT_KEY]?.value;
+    return typeof value === 'string' ? value.trim().slice(-DIRECTION_MAX_CHARS) : '';
+}
+
 function recallQuery(recentChat, { noInput = false } = {}) {
     const s = getSettings();
     // With no new message from the user, the turn continues the latest message, so only that
@@ -5530,6 +5543,8 @@ function recallQuery(recentChat, { noInput = false } = {}) {
     const lines = msgs.map(m => stripMessage(m.mes));
     if (lines.length) lines.push(lines[lines.length - 1]);
     if (noInput && lines.length) lines.push(lines[lines.length - 1]);
+    const direction = directionText();
+    if (direction) lines.push(direction);
     return lines.join('\n').slice(-3000);
 }
 
@@ -5538,6 +5553,7 @@ function recallQuery(recentChat, { noInput = false } = {}) {
 function isNoInputTurn(chat, type) {
     if (type === 'continue') return true;
     if (type === 'impersonate') return false;
+    if (directionText()) return false;
     const list = Array.isArray(chat) ? chat : [];
     for (let i = list.length - 1; i >= 0; i--) {
         const m = list[i];
@@ -5559,7 +5575,7 @@ const DENSE_FREE_RANKS = 2;
 
 function turnFocus(recentChat) {
     return (recentChat || []).filter(m => m && !m.is_system).slice(-TURN_FOCUS_MESSAGES)
-        .map(m => stripMessage(m.mes)).join('\n').slice(-3000);
+        .map(m => stripMessage(m.mes)).concat(directionText() || []).join('\n').slice(-3000);
 }
 
 function personNameKeys(memory, recentChat) {
@@ -6085,7 +6101,7 @@ function recallText(results, { noInput = false } = {}) {
     });
     return [
         '<recalled_memories>',
-        ...(noInput ? ['There is no new message from the user this turn: carry on directly from the latest message in the conversation, in the same scene, mood and topic. Nothing below is a cue to change the scene or go back to an earlier one.'] : []),
+        ...(noInput ? ['There is no new message from the user this turn: carry on directly from the latest message in the conversation, in the same scene, mood and topic. Nothing below is a cue to change the scene or go back to an earlier one. If other instructions in this prompt set out what happens next, follow them.'] : []),
         'Moments from earlier in this story that may be relevant right now. They already happened, some of them long ago: compare their in-story time with the current one and treat them as that far in the past; use them for facts and continuity only where they fit, and do not mention this list. Most replies need none of them: do not work them in as reminiscence, flashbacks or comparisons ("like that time years ago") unless the current scene is actually about that moment, and never bring the same past moment up again and again. They are reference notes, not a style guide: write in the current voice of the conversation, and never copy their wording, phrasing or recurring expressions.',
         ...lines,
         '</recalled_memories>',
@@ -6612,7 +6628,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         if (reuse) logActivity('recall', `${type === 'swipe' ? '스와이프' : '재생성'}이라 지난 회상 ${results.length}개를 그대로 썼어요 (새 검색·호출 없음)`, 'ok');
         else logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
-            : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+            : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''}${directionText() ? ' · 전개 지시도 검색어로 씀' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     if (picks.length) {
         text = [picksText(picks), text].filter(Boolean).join('\n\n');
@@ -11283,7 +11299,7 @@ async function askMemory(question) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.4';
+const EXT_VERSION = '2.8.5';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };

@@ -1211,6 +1211,19 @@ async function denseSearch(query, limit) {
 
 // ---------------------------------------------------------------- hybrid recall
 
+// v2.8.5: 전개지시M (DenBzs/Direction-Manager-DB) puts its direction into the prompt after this
+// extension has run, as a system message, so the chat never shows it. With full impersonation the
+// user's lines live there and the send is empty. Its world-info scan copy is readable here (no
+// prompt position, text of the character, story and chat tabs by default), so the direction counts
+// as this turn's input: it steers the search and the turn is not treated as "no input".
+const DIRECTION_PROMPT_KEY = 'Direction-Manager-DB-wi-scan';
+const DIRECTION_MAX_CHARS = 1500;
+
+function directionText() {
+    const value = ctx().extensionPrompts?.[DIRECTION_PROMPT_KEY]?.value;
+    return typeof value === 'string' ? value.trim().slice(-DIRECTION_MAX_CHARS) : '';
+}
+
 function recallQuery(recentChat, { noInput = false } = {}) {
     const s = getSettings();
     // With no new message from the user, the turn continues the latest message, so only that
@@ -1221,6 +1234,8 @@ function recallQuery(recentChat, { noInput = false } = {}) {
     const lines = msgs.map(m => stripMessage(m.mes));
     if (lines.length) lines.push(lines[lines.length - 1]);
     if (noInput && lines.length) lines.push(lines[lines.length - 1]);
+    const direction = directionText();
+    if (direction) lines.push(direction);
     return lines.join('\n').slice(-3000);
 }
 
@@ -1229,6 +1244,7 @@ function recallQuery(recentChat, { noInput = false } = {}) {
 function isNoInputTurn(chat, type) {
     if (type === 'continue') return true;
     if (type === 'impersonate') return false;
+    if (directionText()) return false;
     const list = Array.isArray(chat) ? chat : [];
     for (let i = list.length - 1; i >= 0; i--) {
         const m = list[i];
@@ -1250,7 +1266,7 @@ const DENSE_FREE_RANKS = 2;
 
 function turnFocus(recentChat) {
     return (recentChat || []).filter(m => m && !m.is_system).slice(-TURN_FOCUS_MESSAGES)
-        .map(m => stripMessage(m.mes)).join('\n').slice(-3000);
+        .map(m => stripMessage(m.mes)).concat(directionText() || []).join('\n').slice(-3000);
 }
 
 function personNameKeys(memory, recentChat) {
@@ -1776,7 +1792,7 @@ function recallText(results, { noInput = false } = {}) {
     });
     return [
         '<recalled_memories>',
-        ...(noInput ? ['There is no new message from the user this turn: carry on directly from the latest message in the conversation, in the same scene, mood and topic. Nothing below is a cue to change the scene or go back to an earlier one.'] : []),
+        ...(noInput ? ['There is no new message from the user this turn: carry on directly from the latest message in the conversation, in the same scene, mood and topic. Nothing below is a cue to change the scene or go back to an earlier one. If other instructions in this prompt set out what happens next, follow them.'] : []),
         'Moments from earlier in this story that may be relevant right now. They already happened, some of them long ago: compare their in-story time with the current one and treat them as that far in the past; use them for facts and continuity only where they fit, and do not mention this list. Most replies need none of them: do not work them in as reminiscence, flashbacks or comparisons ("like that time years ago") unless the current scene is actually about that moment, and never bring the same past moment up again and again. They are reference notes, not a style guide: write in the current voice of the conversation, and never copy their wording, phrasing or recurring expressions.',
         ...lines,
         '</recalled_memories>',

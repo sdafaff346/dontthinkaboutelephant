@@ -518,7 +518,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         if (reuse) logActivity('recall', `${type === 'swipe' ? '스와이프' : '재생성'}이라 지난 회상 ${results.length}개를 그대로 썼어요 (새 검색·호출 없음)`, 'ok');
         else logActivity('recall', `${results.length
             ? `${results.length}개 찾아 넣음${raw ? ` (원본 대사 ${raw})` : ''} · ${dense ? '의미+키워드' : '키워드'}${queries > 1 ? ` · 검색어 ${queries}개` : ''}`
-            : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
+            : '관련된 과거를 찾지 못했어요'}${reminisce ? ` · 회고 질문("${reminisce}")이라 넉넉히` : ''}${named.length ? ` · 오랜만에 부른 이름: ${named.join(', ')}` : ''}${noInput ? ' · 입력 없이 이어 쓰기라 적게' : ''}${directionText() ? ' · 전개 지시도 검색어로 씀' : ''} · ${secs}초${late ? ` · 시간 제한(${(s.recallMaxWaitMs / 1000).toFixed(0)}초)을 넘어서 키워드 검색만 썼어요` : ''}`, late ? 'warn' : 'ok');
     }
     if (picks.length) {
         text = [picksText(picks), text].filter(Boolean).join('\n\n');
