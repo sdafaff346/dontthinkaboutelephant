@@ -613,38 +613,150 @@ function syncSettingInputs() {
 // ---------------------------------------------------------------- questions about the story
 
 let askBusy = false;
+let askCtl = null;
 
-async function askMemory(question) {
+// v2.8.6: 묻기 used to wait without any limit for meaning search, translation and the lorebook,
+// so a slow embedding or proxy left it at "기억을 찾아보는 중…" for minutes. Each extra step now
+// has a short limit and the keyword search (instant, no network) is always there to fall back on.
+const ASK_STEP_MS = 6000;
+const ASK_SEARCH_MS = 8000;
+
+// Spoken question words and endings that only say "I forgot" or "tell me": 뭐더라, 누구였지,
+// 있잖아. As search words they matched nothing in the notes and pushed real words down.
+const KO_ASK_ENDINGS = ['이었더라', '였더라', '었더라', '았더라', '했더라', '더라고', '더라', '이었지', '였지', '었지', '았지', '했지', '이었나', '였나', '었나', '았나', '했나', '였던가', '었던가', '던가', '잖아요', '잖아'];
+const KO_ASK_WORDS = new Set(['뭐', '뭔', '뭘', '뭐지', '뭐야', '무엇', '무슨', '누구', '누가', '언제', '어디', '어디서', '어떻게', '어땠', '왜', '몇', '어느', '그거', '그게', '그때', '있잖아', '알려줘', '말해줘', '혹시', '근데', '좀', '기억나', '기억나니', '기억해', '맞지', '맞나']);
+
+function askSearchText(question) {
+    const words = String(question || '').replace(/[?？!.,~…]+/g, ' ').split(/\s+/).filter(Boolean);
+    const out = [];
+    for (let w of words) {
+        if (HANGUL_WORD_RE.test(w)) {
+            for (const e of KO_ASK_ENDINGS) {
+                if (w.length > e.length && w.endsWith(e)) { w = w.slice(0, -e.length); break; }
+            }
+            if (KO_ASK_WORDS.has(w) || KO_ASK_WORDS.has(koStem(w))) continue;
+        }
+        out.push(w);
+    }
+    return out.join(' ').trim() || String(question || '').trim();
+}
+
+// Names the memory knows, each with its other spellings: cast, wiki, and the two chat names.
+function askKnownNames(memory) {
+    const groups = [];
+    for (const m of memory.cast || []) groups.push(memberNames(m));
+    for (const p of memory.wiki?.pages || []) groups.push([p.title, ...(Array.isArray(p.aliases) ? p.aliases : [])]);
+    const c = ctx();
+    for (const n of [c.name1, c.name2]) if (n) groups.push([n]);
+    return groups.map(g => [...new Set(g.map(x => String(x || '').trim()).filter(Boolean))]).filter(g => g.length);
+}
+
+// "준" in a question is "준 하트" in the notes, and their other names too. A word of the question
+// that is a whole word of a known name (or the start of one, two syllables or more) brings in
+// every spelling of that name, so keyword search meets the notes however they wrote it.
+function askNameHints(memory, text) {
+    const words = new Set();
+    for (const w of String(text || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []) {
+        words.add(w);
+        const stem = koStem(w);
+        if (stem) words.add(stem);
+    }
+    const hints = [];
+    for (const group of askKnownNames(memory)) {
+        const hit = group.some(name => (name.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
+            .some(part => [...words].some(w => part === w || (w.length >= 2 && part.length > w.length && part.startsWith(w)))));
+        if (hit) hints.push(...group);
+        if (hints.length >= 8) break;
+    }
+    return [...new Set(hints)].slice(0, 8);
+}
+
+// One short call turns a casual question into the words the notes would use (Ye et al. 2023:
+// standalone rewrites help keyword search most). Past the limit the question is used as it is.
+async function askRewriteQueries(memory, question, signal) {
+    const memLang = memoryLanguage(memory);
+    const names = askKnownNames(memory).slice(0, 40).map(g => g.join(' / ')).join('\n');
+    const system = `You turn a user's casual question about their role-play story into search queries for the story's memory notes. The question may use slang, a shortened name or nickname, typos or missing spaces. Write 1 to 3 short standalone queries: use full names from known_names, and add the words the notes would likely use (for example a "fake name" may be written as an alias, a disguise or a false identity). Write the queries in ${memLang || 'the language of the question'}. Reply with only: <queries>one query per line</queries>`;
+    const user = `${names ? `<known_names>\n${names}\n</known_names>\n\n` : ''}<question>\n${question}\n</question>`;
+    const out = await withTimeout(callModel(system, user, { task: 'recall', retries: 0, signal }), ASK_STEP_MS);
+    return (extractTag(out, 'queries') || '').split('\n')
+        .map(q => q.replace(/^[-*\d.)\s]+/, '').trim())
+        .filter(q => q.length >= 2)
+        .slice(0, 3);
+}
+
+// Meaning search with a time limit; past it, the same search with keywords only.
+async function askRecall(memory, queries, opts, { log = true } = {}) {
+    try {
+        return await withTimeout(hybridRecall(memory, queries, opts), ASK_SEARCH_MS);
+    } catch (err) {
+        if (err?.message !== 'timeout') throw err;
+        if (log) logActivity('recall', `묻기: 의미 검색이 ${ASK_SEARCH_MS / 1000}초 넘게 걸려서 키워드 검색으로 찾았어요`, 'warn');
+        return hybridRecall(memory, queries, { ...opts, useDense: false });
+    }
+}
+
+async function askMemory(question, { signal = null, onStep = null } = {}) {
     const s = getSettings();
+    const step = (text) => { try { onStep?.(text); } catch { /* display only */ } };
+    const stopped = () => { if (signal?.aborted) throw new Error('aborted'); };
     const memory = getMemory(false);
     if (!memory || (!hasContent(memory) && !memory.events?.length)) {
         return { answer: '아직 코끼리가 기억한 이야기가 없어요. 먼저 압축해 주세요.', sources: [] };
     }
-    const queries = [question];
-    // A Korean question about notes in another language finds little by keywords;
-    // search with a translated copy too. The answer is still written in Korean.
+    step('질문 읽는 중');
+    const plain = askSearchText(question);
+    const hints = askNameHints(memory, plain);
+    const queries = [[plain, ...hints].join(' ')];
     const memLang = memoryLanguage(memory);
-    if (memLang && !sameLanguage(memLang, scriptOf(question))) {
+    let rewritten = false;
+    if (s.askRewrite) {
         try {
-            const [translated] = await translateTexts([question], memLang, { signal: abortController?.signal });
-            if (translated && translated !== question) queries.push(translated);
+            const more = await askRewriteQueries(memory, question, signal);
+            queries.push(...more);
+            rewritten = more.length > 0;
         } catch (err) {
-            console.warn(LOG_PREFIX, 'question translation skipped', err);
+            stopped();
+            console.warn(LOG_PREFIX, 'question rewrite skipped', err);
         }
     }
-    if (s.queryExpansion) {
-        try {
-            queries.push(...await expandQueries(memory, [{ mes: question, name: ctx().name1, is_system: false }]));
-        } catch (err) {
-            console.warn(LOG_PREFIX, 'query expansion skipped', err);
+    if (!rewritten) {
+        // A Korean question about notes in another language finds little by keywords;
+        // search with a translated copy too. The answer is still written in Korean.
+        if (memLang && !sameLanguage(memLang, scriptOf(question))) {
+            try {
+                const [translated] = await withTimeout(translateTexts([plain], memLang, { signal }), ASK_STEP_MS);
+                if (translated && translated !== plain) queries.push(translated);
+            } catch (err) {
+                stopped();
+                console.warn(LOG_PREFIX, 'question translation skipped', err);
+            }
+        }
+        if (s.queryExpansion && !s.askRewrite) {
+            try {
+                queries.push(...await withTimeout(expandQueries(memory, [{ mes: question, name: ctx().name1, is_system: false }]), ASK_STEP_MS));
+            } catch (err) {
+                stopped();
+                console.warn(LOG_PREFIX, 'query expansion skipped', err);
+            }
         }
     }
-    const { results } = await hybridRecall(memory, queries, { topK: s.qnaTopK, budget: 3500 });
+    stopped();
+    step('기억 찾는 중');
+    const { results } = await askRecall(memory, queries, { topK: s.qnaTopK, budget: 3500 });
+    stopped();
     const index = memory.timeline
         .map(n => `- ${n.title} (${rangeLabel(n.from, n.to)}${n.when ? `; in-story ${n.when}` : ''})`)
         .join('\n');
     const relevant = results.map(({ item }) => `- (${rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2)}${item.when ? `; in-story ${item.when}` : ''}) ${item.display.replace(/\n+/g, ' / ')}`).join('\n');
-    const lore = await loreFor(`${question}\n${relevant}`, 1000);
+    let lore = '';
+    try {
+        lore = await withTimeout(loreFor(`${question}\n${relevant}`, 1000), ASK_STEP_MS);
+    } catch (err) {
+        console.warn(LOG_PREFIX, 'lorebook skipped for the question', err);
+    }
+    stopped();
+    step('답 쓰는 중');
     const system = getPrompt('ask');
     const user = [
         frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
@@ -655,7 +767,7 @@ async function askMemory(question) {
         lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
         `<question>\n${question}\n</question>`,
     ].filter(Boolean).join('\n\n');
-    const answer = cleanOutput(await callModel(system, user, { task: 'recall', retries: 1 }));
+    const answer = cleanOutput(await callModel(system, user, { task: 'recall', retries: 1, signal }));
     const sources = results.map(({ item }) => ({ kind: item.kind, from: item.from, to: item.to, when: item.when || '', text: item.display.slice(0, 300) }));
     memory.qna = [...(memory.qna || []), { q: question, a: answer, at: Date.now(), sources }].slice(-30);
     ctx().saveMetadataDebounced?.();

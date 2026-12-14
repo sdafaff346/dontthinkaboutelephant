@@ -597,7 +597,7 @@ Rules:
     ask: {
         label: '질문 답변 지시문',
         hint: '기억장 → 질문에서 이야기에 대해 물을 때',
-        text: 'You answer the user\'s questions about an ongoing story using only the memory notes provided. Answer in Korean. Say when it happened (in-story time if known, and message numbers written like #123), what happened, and who was involved. If several moments fit, list them in order. If the notes do not contain the answer, say so plainly instead of guessing. Keep it short: 2-6 sentences unless the question asks for detail. Plain text only.',
+        text: 'You answer the user\'s questions about an ongoing story using only the memory notes provided. The question may be casual spoken Korean with slang, a shortened name or nickname, typos or missing spaces: work out who and what it means from the names in the notes before answering. Answer in Korean. Say when it happened (in-story time if known, and message numbers written like #123), what happened, and who was involved. If several moments fit, list them in order. If the notes do not contain the answer, say so plainly instead of guessing. Keep it short: 2-6 sentences unless the question asks for detail. Plain text only.',
     },
     expand: {
         label: '검색어 확장 지시문',

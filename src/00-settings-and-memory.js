@@ -237,6 +237,8 @@ const defaultSettings = Object.freeze({
     wikiMaxPages: 40,
     wikiBatch: 6,
     qnaTopK: 10,
+    // v2.8.6: 코끼리에게 묻기 rewrites a casual question into search words first (one short call).
+    askRewrite: true,
     // 설정 묶음: named sets of settings, attached to a chat or a character.
     bundles: {},
     bundleByChar: {},

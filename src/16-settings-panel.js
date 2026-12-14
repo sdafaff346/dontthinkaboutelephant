@@ -454,7 +454,8 @@ function settingsHtml() {
             ${numberRow('eventMax', '사건 최대 보관', 10, 1000000)}
             ${numberRow('queryTimeoutMs', '검색 시간 제한', 500, 120000, '넘으면 키워드 검색 결과만 써요')}
             ${numberRow('expansionTimeoutMs', '검색어 확장 시간 제한', 1000, 120000)}
-            ${numberRow('qnaTopK', '질문에 참고할 기억 수', 1, 50, '기억장 → 질문에서 답을 찾을 때 가져오는 기억 개수')}`)}
+            ${numberRow('qnaTopK', '질문에 참고할 기억 수', 1, 50, '기억장 → 질문에서 답을 찾을 때 가져오는 기억 개수')}
+            ${checkRow('askRewrite', '묻기에서 질문을 검색어로 바꿔 찾기', '"준 가짜 이름 뭐더라" 같은 말투·줄임말 질문을 기억에 쓰인 말로 바꿔서 찾아요. 질문마다 짧은 호출이 1번 늘고, 6초 안에 안 오면 건너뛰어요')}`)}
           ${resetFoot()}
         </section>
 
