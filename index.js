@@ -9083,6 +9083,13 @@ function relevantLedgerEntries(memory, transcript) {
     return keep.slice(0, 80);
 }
 
+// v2.8.7: the keys of the entries relevantLedgerEntries leaves out of the prompt. A "set" for one
+// of them was written without seeing its value, so it is merged like the parallel case above.
+function unshownLedgerKeys(memory, transcript) {
+    const shown = new Set(relevantLedgerEntries(memory, transcript));
+    return new Set(memory.ledger.entries.filter(e => !shown.has(e)).map(e => ledgerKey(e.cat, e.key)));
+}
+
 function relevantCast(memory, transcript) {
     const cast = memory.cast || [];
     if (cast.length <= 4) return cast;
@@ -9272,13 +9279,15 @@ function ledgerSnapshot(memory, ops) {
     return { scene: structuredClone(memory.ledger.scene || {}), entries };
 }
 
-function recordLiveTurn(memory, msg, messageId, ops, before) {
+function recordLiveTurn(memory, msg, messageId, ops, before, unseen = null) {
     if (!getSettings().liveStateUndo) return;
     const after = ledgerSnapshot(memory, ops);
     const id = newId();
     msg.extra = msg.extra || {};
     msg.extra.lm_turn = id;
-    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after }].slice(-40);
+    // Only the unseen keys this memo touched, so a swipe back merges them again instead of replacing.
+    const blind = Object.keys(after.entries).filter(k => unseen?.has(k));
+    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after, ...(blind.length ? { unseen: blind } : {}) }].slice(-40);
 }
 
 function undoRemovedLiveTurns() {
@@ -9290,7 +9299,7 @@ function undoRemovedLiveTurns() {
     for (const t of memory.liveTurns) {
         if (!t.reverted || !shown.has(t.id) || !Array.isArray(t.ops)) continue;
         t.before = ledgerSnapshot(memory, t.ops);
-        applyLedgerOps(memory, t.ops, t.at);
+        applyLedgerOps(memory, t.ops, t.at, { unseen: Array.isArray(t.unseen) ? new Set(t.unseen) : null });
         t.after = ledgerSnapshot(memory, t.ops);
         t.reverted = false;
         redone++;
@@ -9627,7 +9636,11 @@ async function summarizeBatchOnce(memory, batch) {
     const target = summaryTargetLanguage(batch);
     if (node && !node.blocked && summaryOffLanguage(node.text, target) && !abortController?.signal.aborted) {
         logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다른 말로 나와서 한 번 더 요청해요`, 'warn');
-        const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch(() => null);
+        // A failed retry keeps the first summary, but 중지 still stops (v2.8.7).
+        const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch((err) => {
+            if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
+            return null;
+        });
         if (again?.node && !summaryOffLanguage(again.node.text, target)) ({ node, ops, events, voices, hooks, changes } = again);
         else logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다시 해도 다른 말로 나왔어요. 설정 → 요약 → "요약 언어"를 정한 뒤 기억장 → 더보기 → "기억을 요약 언어로 맞추기"로 옮길 수 있어요.`, 'warn');
     }
@@ -9787,6 +9800,8 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             // stretches were written without seeing them.
             const waveKeys = new Set();
             const waveHooks = [];
+            // Fact sheet entries left out of each prompt (a big sheet sends only what matters here).
+            const unshown = wave.map(b => unshownLedgerKeys(memory, b.lines.join('\n')));
             const settled = wave.length > 1 ? await Promise.allSettled(wave.map(one)) : [await one(wave[0]).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }))];
             for (let k = 0; k < wave.length; k++) {
                 const batch = wave[k];
@@ -9852,7 +9867,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
                 else if (node.review) hints++;
-                applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? waveKeys : null });
+                applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? new Set([...unshown[k], ...waveKeys]) : unshown[k] });
                 for (const op of Array.isArray(ops) ? ops : []) if (op && typeof op === 'object' && (op.cat ?? op.category) && op.key) waveKeys.add(ledgerKey(op.cat ?? op.category, op.key));
                 if (s.hooksEnabled) {
                     const before = new Set((memory.hooks || []).map(h => h.id));
@@ -10142,6 +10157,13 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
     const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices, notes };
+    // v2.8.7: only the newest memory may update the fact sheet, scene and foreshadowing. An older
+    // stretch describes how things were back then (strangers, the first place they met), and
+    // writing that over the present turned a married couple back into strangers. This is what
+    // filling a gap already did.
+    const newest = !memory.timeline.some(n => n !== node && n.from > node.from);
+    const unseen = newest ? unshownLedgerKeys(memory, lines.join('\n')) : null;
+    if (unseen) for (const e of memory.ledger.entries) if ((e.updatedAt ?? -1) > batch.to) unseen.add(ledgerKey(e.cat, e.key));
     const chatId = ctx().getCurrentChatId();
     busy = true;
     abortController = new AbortController();
@@ -10181,10 +10203,15 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
-        if (getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
+        if (newest && getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
         addEvents(memory, events, batch, nodeId);
         addShifts(memory, changes, batch, nodeId);
-        applyLedgerOps(memory, ops, batch.to);
+        if (newest) {
+            // A scene noted after this stretch (the light memo) is newer than it: keep that one.
+            const sceneNewer = (memory.ledger.scene?.at ?? -1) > batch.to;
+            const own = (Array.isArray(ops) ? ops : []).filter(op => !(sceneNewer && op && typeof op === 'object' && ledgerOpKind(op) === 'scene'));
+            applyLedgerOps(memory, own, batch.to, { unseen });
+        }
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
         notifyWorkDone('다시 요약이 끝났어요.');
@@ -10353,6 +10380,8 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         const sc = memory.ledger.scene || {};
         const scene = [sc.time && `time: ${sc.time}`, sc.place && `place: ${sc.place}`, sc.present && `present: ${sc.present}`].filter(Boolean).join(' | ');
         const card = doState ? cardReferenceText(`${recent.slice(-2).join('\n')}\n${replyLine}`) : '';
+        // v2.8.7: a memo sees only part of a big fact sheet; what it did not see is merged, not replaced.
+        const unseen = memoOnly ? unshownLedgerKeys(memory, `${recent.join('\n')}\n${replyLine}`) : null;
         const user = [
             frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
             lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
@@ -10428,18 +10457,20 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             if (issues.length) turnLevel = 'warn';
         }
         if (doState && !moved()) {
+            // v2.8.7: read op and category names the way summaries do ("update", "characters").
             const ops = (parseJsonLenient(extractTag(out, 'ledger') || '') || []).filter(op => {
-                const kind = String(op?.op || '').toLowerCase();
+                if (!op || typeof op !== 'object') return false;
+                const kind = ledgerOpKind(op);
                 if (kind === 'scene') return true;
-                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(String(op.cat || '').toLowerCase());
+                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
             });
             const before = ledgerSnapshot(memory, ops);
             // "Nothing changed" is an answer too: the notes are up to date as of this reply, so
             // the next memo waits its turn instead of asking again after every reply.
             memory.ledger.scene = memory.ledger.scene || {};
             memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, messageId);
-            if (applyLedgerOps(memory, ops, messageId)) {
-                recordLiveTurn(memory, msg, messageId, ops, before);
+            if (applyLedgerOps(memory, ops, messageId, { unseen })) {
+                recordLiveTurn(memory, msg, messageId, ops, before, unseen);
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();
@@ -11413,9 +11444,13 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.6';
+const EXT_VERSION = '2.8.7';
 const EVAL_MISSING = '기억에 없음';
-const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
+const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
+// What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
+// or the grading call failed) says nothing about the memory, so it is left out of the score (v2.8.7).
+const EVAL_GRADES = new Set(['right', 'partial', 'wrong', 'missing']);
+const evalScored = (results) => results.filter(r => r.verdict !== 'skipped');
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
 
 // Evenly spread windows of summarized messages, oldest first.
@@ -11591,6 +11626,8 @@ Reply with only:
             answers.set(q.id, await answerFromMemory(memory, q.q));
         } catch (err) {
             if (String(err?.message) === 'aborted') throw err;
+            // null: no answer because of an error, not because the memory does not know.
+            answers.set(q.id, null);
             logActivity('recall', `시험 문제에 답하지 못했어요: ${errorDetail(err)}`, 'warn');
         }
     }
@@ -11605,7 +11642,8 @@ async function gradeEvalAnswers(items) {
     const grades = new Map();
     const ask = [];
     for (const it of items) {
-        if (isMissingAnswer(it.answer)) grades.set(it.id, it.type === 'trap' ? { verdict: 'right', why: '없던 일이라 모른다고 했어요' } : { verdict: 'missing', why: '' });
+        if (it.failed) grades.set(it.id, { verdict: 'skipped', why: '연결 오류로 답을 받지 못했어요' });
+        else if (isMissingAnswer(it.answer)) grades.set(it.id, it.type === 'trap' ? { verdict: 'right', why: '없던 일이라 모른다고 했어요' } : { verdict: 'missing', why: '' });
         else ask.push(it);
     }
     const system = `You grade a memory quiz. For each item compare ANSWER with REFERENCE (the truth from the original chat).
@@ -11620,7 +11658,8 @@ Reply with only:
 </grades>`;
     const groups = [];
     for (let i = 0; i < ask.length; i += 10) groups.push(ask.slice(i, i + 10));
-    await Promise.all(groups.map(async (group) => {
+    // One failed grading call no longer throws the whole test away: its questions are left out.
+    const settled = await Promise.allSettled(groups.map(async (group) => {
         const user = group.map((it, k) => `Q${k + 1}${it.type === 'trap' ? ' (TRAP)' : ''}\nQUESTION: ${it.q}\nREFERENCE: ${it.a}\nANSWER: ${it.answer}`).join('\n\n');
         const out = await callModel(system, user, { task: 'check', expectTag: 'grades' });
         for (const g of parseJsonLenient(extractTag(out, 'grades') || '') || []) {
@@ -11629,26 +11668,30 @@ Reply with only:
             let verdict = String(g?.verdict || '').toLowerCase().trim();
             // A trap answered with "I don't know" is the right answer.
             if (it?.type === 'trap' && verdict === 'missing') verdict = 'right';
-            if (it && EVAL_VERDICTS[verdict]) grades.set(it.id, { verdict, why: String(g.why || '').trim().slice(0, 200) });
+            if (it && EVAL_GRADES.has(verdict)) grades.set(it.id, { verdict, why: String(g.why || '').trim().slice(0, 200) });
         }
     }));
+    if (abortController?.signal.aborted || settled.some(x => x.status === 'rejected' && String(x.reason?.message) === 'aborted')) throw new Error('aborted');
+    for (const x of settled) if (x.status === 'rejected') logActivity('recall', `시험 채점 한 묶음을 하지 못했어요: ${errorDetail(x.reason)}`, 'warn');
     return grades;
 }
 
 function evalScore(results) {
-    if (!results.length) return 0;
-    const pts = results.reduce((n, r) => n + (r.verdict === 'right' ? 1 : r.verdict === 'partial' ? 0.5 : 0), 0);
-    return Math.round((pts / results.length) * 100);
+    const scored = evalScored(results);
+    if (!scored.length) return 0;
+    const pts = scored.reduce((n, r) => n + (r.verdict === 'right' ? 1 : r.verdict === 'partial' ? 0.5 : 0), 0);
+    return Math.round((pts / scored.length) * 100);
 }
 
 async function runEvalTest(memory) {
     const set = memory.evalSet;
     const s = getSettings();
     const answers = await answerAllFromMemory(memory, set.questions);
-    const items = set.questions.map(q => ({ ...q, answer: answers.get(q.id) || '' }));
+    const items = set.questions.map(q => ({ ...q, answer: answers.get(q.id) || '', ...(answers.get(q.id) === null ? { failed: true } : {}) }));
     setProgress('채점하는 중');
     const grades = await gradeEvalAnswers(items);
-    const results = items.map(it => ({ qid: it.id, answer: it.answer, ...(grades.get(it.id) || { verdict: 'wrong', why: '채점하지 못했어요' }) }));
+    const results = items.map(it => ({ qid: it.id, answer: it.answer, ...(grades.get(it.id) || { verdict: 'skipped', why: '채점하지 못했어요' }) }));
+    if (!evalScored(results).length) throw new Error('연결 오류로 한 문제도 채점하지 못했어요. 잠시 뒤 다시 시험 보기를 눌러 주세요.');
     const run = {
         id: newId(),
         at: Date.now(),
@@ -11668,15 +11711,17 @@ async function runEvalTest(memory) {
 
 function evalTips(set, run) {
     const tips = [];
-    const n = run.results.length || 1;
+    const n = evalScored(run.results).length || 1;
     const count = (v) => run.results.filter(r => r.verdict === v).length;
     const byAge = (age) => {
         const ids = new Set(set.questions.filter(q => q.age === age && q.type !== 'trap').map(q => q.id));
-        return evalScore(run.results.filter(r => ids.has(r.qid)));
+        const rs = evalScored(run.results.filter(r => ids.has(r.qid)));
+        return rs.length ? evalScore(rs) : null;
     };
+    if (count('skipped')) tips.push(`연결 오류로 ${count('skipped')}문제는 채점하지 못해서 점수에서 뺐어요. 기억 탓이 아니에요. 다시 시험 보기로 확인해 보세요.`);
     if (count('missing') / n >= 0.3) tips.push('"기억에 없음"이 많아요. 요약이 사건을 빠뜨리고 있어요. 설정에서 상세도를 "상세"로 올리거나, 고급 설정의 "한 구간 최대 메시지"를 줄여 보세요.');
     if (count('wrong') / n >= 0.2) tips.push('틀린 답이 많아요. 요약이 사실을 잘못 적었을 수 있어요. "요약 자동 검수"를 켜거나 압축 모델을 더 좋은 모델로 바꿔 보세요.');
-    if (set.questions.some(q => q.age === 'early') && byAge('early') + 25 < byAge('late')) tips.push('초반 기억이 최근보다 많이 흐려요. 챕터와 줄거리로 합치면서 세부가 빠진 거예요. 중요한 장면에 ★를 달거나 "핵심 사실"을 켜면 오래 남아요.');
+    if (byAge('early') !== null && byAge('late') !== null && byAge('early') + 25 < byAge('late')) tips.push('초반 기억이 최근보다 많이 흐려요. 챕터와 줄거리로 합치면서 세부가 빠진 거예요. 중요한 장면에 ★를 달거나 "핵심 사실"을 켜면 오래 남아요.');
     const trapIds = new Set(set.questions.filter(q => q.type === 'trap').map(q => q.id));
     if (run.results.some(r => trapIds.has(r.qid) && r.verdict !== 'right')) tips.push('없던 일을 물었더니 있었던 것처럼 답했어요. 기억에 없는 걸 지어내는 거예요. 설정의 "회상·질문" 모델을 더 꼼꼼한 모델로 바꿔 보세요.');
     if (!tips.length && run.score >= 80) tips.push('기억이 잘 지켜지고 있어요.');
@@ -11729,7 +11774,7 @@ function compareRuns(set, a, b) {
     for (const q of set.questions) {
         const x = ra.get(q.id);
         const y = rb.get(q.id);
-        if (!x || !y) continue;
+        if (!x || !y || x.verdict === 'skipped' || y.verdict === 'skipped') continue;
         const d = pts[y.verdict] - pts[x.verdict];
         rows.push({ q, from: x.verdict, to: y.verdict, delta: d, answerFrom: x.answer, answerTo: y.answer });
     }
@@ -11820,11 +11865,12 @@ function memTestHtml(memory) {
     const byQ = new Map((last?.results || []).map(r => [r.qid, r]));
     const ageScore = (age) => {
         const ids = new Set(set.questions.filter(q => q.age === age && q.type !== 'trap').map(q => q.id));
-        const rs = (last?.results || []).filter(r => ids.has(r.qid));
+        const rs = evalScored((last?.results || []).filter(r => ids.has(r.qid)));
         return rs.length ? `${evalScore(rs)}점` : '-';
     };
-    const traps = set.questions.filter(q => q.type === 'trap');
+    const traps = set.questions.filter(q => q.type === 'trap' && byQ.get(q.id)?.verdict !== 'skipped');
     const trapsKept = traps.filter(q => byQ.get(q.id)?.verdict === 'right').length;
+    const skipped = (last?.results || []).filter(r => r.verdict === 'skipped').length;
     const cards = set.questions.map((q, i) => {
         const r = byQ.get(q.id);
         return `
@@ -11840,7 +11886,7 @@ function memTestHtml(memory) {
   <div class="lm-eval-big">${last ? `<b>${last.score}</b><span>점</span>` : '<span class="lm-muted">아직 안 봤어요</span>'}</div>
   <div class="lm-eval-sub">
     <span>문제 ${set.questions.length}개 · #0~#${set.cursor}에서 만듦${runs.length > 1 ? ` · 최고 ${best}점` : ''}</span>
-    ${last ? `<span>초반 ${ageScore('early')} · 중반 ${ageScore('mid')} · 최근 ${ageScore('late')}${traps.length ? ` · 함정 ${trapsKept}/${traps.length} 피함` : ''}</span>` : ''}
+    ${last ? `<span>초반 ${ageScore('early')} · 중반 ${ageScore('mid')} · 최근 ${ageScore('late')}${traps.length ? ` · 함정 ${trapsKept}/${traps.length} 피함` : ''}${skipped ? ` · 채점 못 함 ${skipped}` : ''}</span>` : ''}
   </div>
   <div class="lm-eval-actions">
     ${busy ? `<button type="button" class="menu_button lm-btn" data-eval="stop" data-always>${icon('stop')}<span>중지</span></button>` : `<button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="run">${icon('play')}<span>${last ? '다시 시험 보기' : '시험 보기'}</span></button>`}
@@ -12832,7 +12878,8 @@ async function condenseLedger(memory, forced = null, { again = false } = {}) {
     const limit = forced ?? Math.floor(s.memoryBudget * 0.4);
     if (estTokens(ledgerText(memory.ledger)) <= limit) return false;
     const picks = memory.ledger.entries
-        .filter(e => !e.pinned && e.cat !== 'note' && (Number(e.shortened) || 0) < (again ? 2 : 1) && e.status !== 'closed' && estTokens(e.value) > (again ? 30 : 45))
+        // Items the user wrote or fixed by hand keep their words, as in every other clean-up step (v2.8.7).
+        .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && (Number(e.shortened) || 0) < (again ? 2 : 1) && e.status !== 'closed' && estTokens(e.value) > (again ? 30 : 45))
         .sort((a, b) => estTokens(b.value) - estTokens(a.value))
         .slice(0, 20);
     if (!picks.length) return false;
@@ -12844,7 +12891,8 @@ Reply with one block per entry, using the same id, and nothing else:
     const out = await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'entry' });
     let changed = 0;
     for (const { id, text } of extractAllTags(out, 'entry')) {
-        const e = memory.ledger.entries.find(x => x.id === id);
+        // Only entries that were sent: a model echoing another id must not rewrite it.
+        const e = picks.find(x => x.id === id);
         if (!e || !text || text.length >= e.value.length) continue;
         e.value = text;
         changed++;

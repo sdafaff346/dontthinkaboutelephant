@@ -281,6 +281,13 @@ function relevantLedgerEntries(memory, transcript) {
     return keep.slice(0, 80);
 }
 
+// v2.8.7: the keys of the entries relevantLedgerEntries leaves out of the prompt. A "set" for one
+// of them was written without seeing its value, so it is merged like the parallel case above.
+function unshownLedgerKeys(memory, transcript) {
+    const shown = new Set(relevantLedgerEntries(memory, transcript));
+    return new Set(memory.ledger.entries.filter(e => !shown.has(e)).map(e => ledgerKey(e.cat, e.key)));
+}
+
 function relevantCast(memory, transcript) {
     const cast = memory.cast || [];
     if (cast.length <= 4) return cast;
@@ -470,13 +477,15 @@ function ledgerSnapshot(memory, ops) {
     return { scene: structuredClone(memory.ledger.scene || {}), entries };
 }
 
-function recordLiveTurn(memory, msg, messageId, ops, before) {
+function recordLiveTurn(memory, msg, messageId, ops, before, unseen = null) {
     if (!getSettings().liveStateUndo) return;
     const after = ledgerSnapshot(memory, ops);
     const id = newId();
     msg.extra = msg.extra || {};
     msg.extra.lm_turn = id;
-    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after }].slice(-40);
+    // Only the unseen keys this memo touched, so a swipe back merges them again instead of replacing.
+    const blind = Object.keys(after.entries).filter(k => unseen?.has(k));
+    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after, ...(blind.length ? { unseen: blind } : {}) }].slice(-40);
 }
 
 function undoRemovedLiveTurns() {
@@ -488,7 +497,7 @@ function undoRemovedLiveTurns() {
     for (const t of memory.liveTurns) {
         if (!t.reverted || !shown.has(t.id) || !Array.isArray(t.ops)) continue;
         t.before = ledgerSnapshot(memory, t.ops);
-        applyLedgerOps(memory, t.ops, t.at);
+        applyLedgerOps(memory, t.ops, t.at, { unseen: Array.isArray(t.unseen) ? new Set(t.unseen) : null });
         t.after = ledgerSnapshot(memory, t.ops);
         t.reverted = false;
         redone++;
@@ -825,7 +834,11 @@ async function summarizeBatchOnce(memory, batch) {
     const target = summaryTargetLanguage(batch);
     if (node && !node.blocked && summaryOffLanguage(node.text, target) && !abortController?.signal.aborted) {
         logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다른 말로 나와서 한 번 더 요청해요`, 'warn');
-        const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch(() => null);
+        // A failed retry keeps the first summary, but 중지 still stops (v2.8.7).
+        const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch((err) => {
+            if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
+            return null;
+        });
         if (again?.node && !summaryOffLanguage(again.node.text, target)) ({ node, ops, events, voices, hooks, changes } = again);
         else logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다시 해도 다른 말로 나왔어요. 설정 → 요약 → "요약 언어"를 정한 뒤 기억장 → 더보기 → "기억을 요약 언어로 맞추기"로 옮길 수 있어요.`, 'warn');
     }
@@ -985,6 +998,8 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             // stretches were written without seeing them.
             const waveKeys = new Set();
             const waveHooks = [];
+            // Fact sheet entries left out of each prompt (a big sheet sends only what matters here).
+            const unshown = wave.map(b => unshownLedgerKeys(memory, b.lines.join('\n')));
             const settled = wave.length > 1 ? await Promise.allSettled(wave.map(one)) : [await one(wave[0]).then(value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }))];
             for (let k = 0; k < wave.length; k++) {
                 const batch = wave[k];
@@ -1050,7 +1065,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
                 else if (node.review) hints++;
-                applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? waveKeys : null });
+                applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? new Set([...unshown[k], ...waveKeys]) : unshown[k] });
                 for (const op of Array.isArray(ops) ? ops : []) if (op && typeof op === 'object' && (op.cat ?? op.category) && op.key) waveKeys.add(ledgerKey(op.cat ?? op.category, op.key));
                 if (s.hooksEnabled) {
                     const before = new Set((memory.hooks || []).map(h => h.id));

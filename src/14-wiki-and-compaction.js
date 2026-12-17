@@ -655,7 +655,8 @@ async function condenseLedger(memory, forced = null, { again = false } = {}) {
     const limit = forced ?? Math.floor(s.memoryBudget * 0.4);
     if (estTokens(ledgerText(memory.ledger)) <= limit) return false;
     const picks = memory.ledger.entries
-        .filter(e => !e.pinned && e.cat !== 'note' && (Number(e.shortened) || 0) < (again ? 2 : 1) && e.status !== 'closed' && estTokens(e.value) > (again ? 30 : 45))
+        // Items the user wrote or fixed by hand keep their words, as in every other clean-up step (v2.8.7).
+        .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && (Number(e.shortened) || 0) < (again ? 2 : 1) && e.status !== 'closed' && estTokens(e.value) > (again ? 30 : 45))
         .sort((a, b) => estTokens(b.value) - estTokens(a.value))
         .slice(0, 20);
     if (!picks.length) return false;
@@ -667,7 +668,8 @@ Reply with one block per entry, using the same id, and nothing else:
     const out = await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'entry' });
     let changed = 0;
     for (const { id, text } of extractAllTags(out, 'entry')) {
-        const e = memory.ledger.entries.find(x => x.id === id);
+        // Only entries that were sent: a model echoing another id must not rewrite it.
+        const e = picks.find(x => x.id === id);
         if (!e || !text || text.length >= e.value.length) continue;
         e.value = text;
         changed++;

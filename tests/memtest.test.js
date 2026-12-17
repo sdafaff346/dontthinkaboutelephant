@@ -38,7 +38,10 @@ const { load, makeChat } = require('./harness');
     assert.strictEqual(v[0], 'right');
     assert.strictEqual(v[1], 'missing', '"기억에 없음" graded without a model call');
     assert.strictEqual(v[2], 'partial');
-    assert.strictEqual(run.score, Math.round((1 + 0.5) / 5 * 100));
+    // v2.8.7: the two items the grader left out are not graded, so they are left out of the score.
+    assert.strictEqual(v[3], 'skipped');
+    assert.strictEqual(v[4], 'skipped');
+    assert.strictEqual(run.score, Math.round((1 + 0.5) / 3 * 100));
     assert.strictEqual(T.evalScore([{ verdict: 'right' }, { verdict: 'wrong' }]), 50);
     const T2 = h.get('({ runEvalTest, compareRuns, compareHtml, evalFileData, evalReport, importEvalFile })');
     const html = T.memTestHtml(m);
@@ -53,7 +56,8 @@ const { load, makeChat } = require('./harness');
     const run2 = await T2.runEvalTest(m);
     const cmp = T2.compareRuns(m.evalSet, run, run2);
     assert.strictEqual(cmp.worse, 1, 'Q1: right -> missing');
-    assert.ok(cmp.better >= 3, 'others got better');
+    // Q2 missing -> right, Q3 partial -> right; Q4 and Q5 were not graded the first time (v2.8.7), so they are not compared.
+    assert.strictEqual(cmp.better, 2, 'others got better');
     assert.strictEqual(cmp.scoreDelta, run2.score - run.score);
     assert.ok(T2.compareHtml(m.evalSet, run, run2).includes('나빠진 문제'));
     const file = JSON.parse(JSON.stringify(T2.evalFileData(m)));

@@ -3420,3 +3420,6 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
   .lm-pick-results .lm-card-foot { justify-content: stretch; }
   .lm-pick-results .lm-pick-toggle { flex: 1 1 auto; justify-content: center; }
 }
+
+/* v2.8.7: a question lost to an error (not graded) */
+.lm-root .lm-eval-q.v-skipped { --v: var(--lm-muted); border-left-style: dashed; }

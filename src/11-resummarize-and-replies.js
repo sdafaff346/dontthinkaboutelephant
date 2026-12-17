@@ -140,6 +140,13 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
     const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices, notes };
+    // v2.8.7: only the newest memory may update the fact sheet, scene and foreshadowing. An older
+    // stretch describes how things were back then (strangers, the first place they met), and
+    // writing that over the present turned a married couple back into strangers. This is what
+    // filling a gap already did.
+    const newest = !memory.timeline.some(n => n !== node && n.from > node.from);
+    const unseen = newest ? unshownLedgerKeys(memory, lines.join('\n')) : null;
+    if (unseen) for (const e of memory.ledger.entries) if ((e.updatedAt ?? -1) > batch.to) unseen.add(ledgerKey(e.cat, e.key));
     const chatId = ctx().getCurrentChatId();
     busy = true;
     abortController = new AbortController();
@@ -179,10 +186,15 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
-        if (getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
+        if (newest && getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
         addEvents(memory, events, batch, nodeId);
         addShifts(memory, changes, batch, nodeId);
-        applyLedgerOps(memory, ops, batch.to);
+        if (newest) {
+            // A scene noted after this stretch (the light memo) is newer than it: keep that one.
+            const sceneNewer = (memory.ledger.scene?.at ?? -1) > batch.to;
+            const own = (Array.isArray(ops) ? ops : []).filter(op => !(sceneNewer && op && typeof op === 'object' && ledgerOpKind(op) === 'scene'));
+            applyLedgerOps(memory, own, batch.to, { unseen });
+        }
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
         notifyWorkDone('다시 요약이 끝났어요.');
@@ -351,6 +363,8 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         const sc = memory.ledger.scene || {};
         const scene = [sc.time && `time: ${sc.time}`, sc.place && `place: ${sc.place}`, sc.present && `present: ${sc.present}`].filter(Boolean).join(' | ');
         const card = doState ? cardReferenceText(`${recent.slice(-2).join('\n')}\n${replyLine}`) : '';
+        // v2.8.7: a memo sees only part of a big fact sheet; what it did not see is merged, not replaced.
+        const unseen = memoOnly ? unshownLedgerKeys(memory, `${recent.join('\n')}\n${replyLine}`) : null;
         const user = [
             frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
             lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
@@ -426,18 +440,20 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             if (issues.length) turnLevel = 'warn';
         }
         if (doState && !moved()) {
+            // v2.8.7: read op and category names the way summaries do ("update", "characters").
             const ops = (parseJsonLenient(extractTag(out, 'ledger') || '') || []).filter(op => {
-                const kind = String(op?.op || '').toLowerCase();
+                if (!op || typeof op !== 'object') return false;
+                const kind = ledgerOpKind(op);
                 if (kind === 'scene') return true;
-                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(String(op.cat || '').toLowerCase());
+                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
             });
             const before = ledgerSnapshot(memory, ops);
             // "Nothing changed" is an answer too: the notes are up to date as of this reply, so
             // the next memo waits its turn instead of asking again after every reply.
             memory.ledger.scene = memory.ledger.scene || {};
             memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, messageId);
-            if (applyLedgerOps(memory, ops, messageId)) {
-                recordLiveTurn(memory, msg, messageId, ops, before);
+            if (applyLedgerOps(memory, ops, messageId, { unseen })) {
+                recordLiveTurn(memory, msg, messageId, ops, before, unseen);
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();

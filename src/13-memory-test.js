@@ -4,9 +4,13 @@
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.6';
+const EXT_VERSION = '2.8.7';
 const EVAL_MISSING = '기억에 없음';
-const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음' };
+const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
+// What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
+// or the grading call failed) says nothing about the memory, so it is left out of the score (v2.8.7).
+const EVAL_GRADES = new Set(['right', 'partial', 'wrong', 'missing']);
+const evalScored = (results) => results.filter(r => r.verdict !== 'skipped');
 const EVAL_AGES = { early: '초반', mid: '중반', late: '최근' };
 
 // Evenly spread windows of summarized messages, oldest first.
@@ -182,6 +186,8 @@ Reply with only:
             answers.set(q.id, await answerFromMemory(memory, q.q));
         } catch (err) {
             if (String(err?.message) === 'aborted') throw err;
+            // null: no answer because of an error, not because the memory does not know.
+            answers.set(q.id, null);
             logActivity('recall', `시험 문제에 답하지 못했어요: ${errorDetail(err)}`, 'warn');
         }
     }
@@ -196,7 +202,8 @@ async function gradeEvalAnswers(items) {
     const grades = new Map();
     const ask = [];
     for (const it of items) {
-        if (isMissingAnswer(it.answer)) grades.set(it.id, it.type === 'trap' ? { verdict: 'right', why: '없던 일이라 모른다고 했어요' } : { verdict: 'missing', why: '' });
+        if (it.failed) grades.set(it.id, { verdict: 'skipped', why: '연결 오류로 답을 받지 못했어요' });
+        else if (isMissingAnswer(it.answer)) grades.set(it.id, it.type === 'trap' ? { verdict: 'right', why: '없던 일이라 모른다고 했어요' } : { verdict: 'missing', why: '' });
         else ask.push(it);
     }
     const system = `You grade a memory quiz. For each item compare ANSWER with REFERENCE (the truth from the original chat).
@@ -211,7 +218,8 @@ Reply with only:
 </grades>`;
     const groups = [];
     for (let i = 0; i < ask.length; i += 10) groups.push(ask.slice(i, i + 10));
-    await Promise.all(groups.map(async (group) => {
+    // One failed grading call no longer throws the whole test away: its questions are left out.
+    const settled = await Promise.allSettled(groups.map(async (group) => {
         const user = group.map((it, k) => `Q${k + 1}${it.type === 'trap' ? ' (TRAP)' : ''}\nQUESTION: ${it.q}\nREFERENCE: ${it.a}\nANSWER: ${it.answer}`).join('\n\n');
         const out = await callModel(system, user, { task: 'check', expectTag: 'grades' });
         for (const g of parseJsonLenient(extractTag(out, 'grades') || '') || []) {
@@ -220,26 +228,30 @@ Reply with only:
             let verdict = String(g?.verdict || '').toLowerCase().trim();
             // A trap answered with "I don't know" is the right answer.
             if (it?.type === 'trap' && verdict === 'missing') verdict = 'right';
-            if (it && EVAL_VERDICTS[verdict]) grades.set(it.id, { verdict, why: String(g.why || '').trim().slice(0, 200) });
+            if (it && EVAL_GRADES.has(verdict)) grades.set(it.id, { verdict, why: String(g.why || '').trim().slice(0, 200) });
         }
     }));
+    if (abortController?.signal.aborted || settled.some(x => x.status === 'rejected' && String(x.reason?.message) === 'aborted')) throw new Error('aborted');
+    for (const x of settled) if (x.status === 'rejected') logActivity('recall', `시험 채점 한 묶음을 하지 못했어요: ${errorDetail(x.reason)}`, 'warn');
     return grades;
 }
 
 function evalScore(results) {
-    if (!results.length) return 0;
-    const pts = results.reduce((n, r) => n + (r.verdict === 'right' ? 1 : r.verdict === 'partial' ? 0.5 : 0), 0);
-    return Math.round((pts / results.length) * 100);
+    const scored = evalScored(results);
+    if (!scored.length) return 0;
+    const pts = scored.reduce((n, r) => n + (r.verdict === 'right' ? 1 : r.verdict === 'partial' ? 0.5 : 0), 0);
+    return Math.round((pts / scored.length) * 100);
 }
 
 async function runEvalTest(memory) {
     const set = memory.evalSet;
     const s = getSettings();
     const answers = await answerAllFromMemory(memory, set.questions);
-    const items = set.questions.map(q => ({ ...q, answer: answers.get(q.id) || '' }));
+    const items = set.questions.map(q => ({ ...q, answer: answers.get(q.id) || '', ...(answers.get(q.id) === null ? { failed: true } : {}) }));
     setProgress('채점하는 중');
     const grades = await gradeEvalAnswers(items);
-    const results = items.map(it => ({ qid: it.id, answer: it.answer, ...(grades.get(it.id) || { verdict: 'wrong', why: '채점하지 못했어요' }) }));
+    const results = items.map(it => ({ qid: it.id, answer: it.answer, ...(grades.get(it.id) || { verdict: 'skipped', why: '채점하지 못했어요' }) }));
+    if (!evalScored(results).length) throw new Error('연결 오류로 한 문제도 채점하지 못했어요. 잠시 뒤 다시 시험 보기를 눌러 주세요.');
     const run = {
         id: newId(),
         at: Date.now(),
@@ -259,15 +271,17 @@ async function runEvalTest(memory) {
 
 function evalTips(set, run) {
     const tips = [];
-    const n = run.results.length || 1;
+    const n = evalScored(run.results).length || 1;
     const count = (v) => run.results.filter(r => r.verdict === v).length;
     const byAge = (age) => {
         const ids = new Set(set.questions.filter(q => q.age === age && q.type !== 'trap').map(q => q.id));
-        return evalScore(run.results.filter(r => ids.has(r.qid)));
+        const rs = evalScored(run.results.filter(r => ids.has(r.qid)));
+        return rs.length ? evalScore(rs) : null;
     };
+    if (count('skipped')) tips.push(`연결 오류로 ${count('skipped')}문제는 채점하지 못해서 점수에서 뺐어요. 기억 탓이 아니에요. 다시 시험 보기로 확인해 보세요.`);
     if (count('missing') / n >= 0.3) tips.push('"기억에 없음"이 많아요. 요약이 사건을 빠뜨리고 있어요. 설정에서 상세도를 "상세"로 올리거나, 고급 설정의 "한 구간 최대 메시지"를 줄여 보세요.');
     if (count('wrong') / n >= 0.2) tips.push('틀린 답이 많아요. 요약이 사실을 잘못 적었을 수 있어요. "요약 자동 검수"를 켜거나 압축 모델을 더 좋은 모델로 바꿔 보세요.');
-    if (set.questions.some(q => q.age === 'early') && byAge('early') + 25 < byAge('late')) tips.push('초반 기억이 최근보다 많이 흐려요. 챕터와 줄거리로 합치면서 세부가 빠진 거예요. 중요한 장면에 ★를 달거나 "핵심 사실"을 켜면 오래 남아요.');
+    if (byAge('early') !== null && byAge('late') !== null && byAge('early') + 25 < byAge('late')) tips.push('초반 기억이 최근보다 많이 흐려요. 챕터와 줄거리로 합치면서 세부가 빠진 거예요. 중요한 장면에 ★를 달거나 "핵심 사실"을 켜면 오래 남아요.');
     const trapIds = new Set(set.questions.filter(q => q.type === 'trap').map(q => q.id));
     if (run.results.some(r => trapIds.has(r.qid) && r.verdict !== 'right')) tips.push('없던 일을 물었더니 있었던 것처럼 답했어요. 기억에 없는 걸 지어내는 거예요. 설정의 "회상·질문" 모델을 더 꼼꼼한 모델로 바꿔 보세요.');
     if (!tips.length && run.score >= 80) tips.push('기억이 잘 지켜지고 있어요.');
@@ -320,7 +334,7 @@ function compareRuns(set, a, b) {
     for (const q of set.questions) {
         const x = ra.get(q.id);
         const y = rb.get(q.id);
-        if (!x || !y) continue;
+        if (!x || !y || x.verdict === 'skipped' || y.verdict === 'skipped') continue;
         const d = pts[y.verdict] - pts[x.verdict];
         rows.push({ q, from: x.verdict, to: y.verdict, delta: d, answerFrom: x.answer, answerTo: y.answer });
     }
@@ -411,11 +425,12 @@ function memTestHtml(memory) {
     const byQ = new Map((last?.results || []).map(r => [r.qid, r]));
     const ageScore = (age) => {
         const ids = new Set(set.questions.filter(q => q.age === age && q.type !== 'trap').map(q => q.id));
-        const rs = (last?.results || []).filter(r => ids.has(r.qid));
+        const rs = evalScored((last?.results || []).filter(r => ids.has(r.qid)));
         return rs.length ? `${evalScore(rs)}점` : '-';
     };
-    const traps = set.questions.filter(q => q.type === 'trap');
+    const traps = set.questions.filter(q => q.type === 'trap' && byQ.get(q.id)?.verdict !== 'skipped');
     const trapsKept = traps.filter(q => byQ.get(q.id)?.verdict === 'right').length;
+    const skipped = (last?.results || []).filter(r => r.verdict === 'skipped').length;
     const cards = set.questions.map((q, i) => {
         const r = byQ.get(q.id);
         return `
@@ -431,7 +446,7 @@ function memTestHtml(memory) {
   <div class="lm-eval-big">${last ? `<b>${last.score}</b><span>점</span>` : '<span class="lm-muted">아직 안 봤어요</span>'}</div>
   <div class="lm-eval-sub">
     <span>문제 ${set.questions.length}개 · #0~#${set.cursor}에서 만듦${runs.length > 1 ? ` · 최고 ${best}점` : ''}</span>
-    ${last ? `<span>초반 ${ageScore('early')} · 중반 ${ageScore('mid')} · 최근 ${ageScore('late')}${traps.length ? ` · 함정 ${trapsKept}/${traps.length} 피함` : ''}</span>` : ''}
+    ${last ? `<span>초반 ${ageScore('early')} · 중반 ${ageScore('mid')} · 최근 ${ageScore('late')}${traps.length ? ` · 함정 ${trapsKept}/${traps.length} 피함` : ''}${skipped ? ` · 채점 못 함 ${skipped}` : ''}</span>` : ''}
   </div>
   <div class="lm-eval-actions">
     ${busy ? `<button type="button" class="menu_button lm-btn" data-eval="stop" data-always>${icon('stop')}<span>중지</span></button>` : `<button type="button" class="menu_button lm-btn lm-btn-primary" data-eval="run">${icon('play')}<span>${last ? '다시 시험 보기' : '시험 보기'}</span></button>`}
