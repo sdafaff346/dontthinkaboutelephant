@@ -5,7 +5,11 @@
 // next new reply releases them. Stored in the chat file so a reload keeps them.
 const PICKS_KEY = 'lm_recall_picks';
 const PICKS_MAX = 5;
-const PICKS_BUDGET = 2000;
+// v2.8.9: 2,000 tokens cut one long role-play message (about 1,800 Korean characters) in half.
+// The user chose these, for one reply, so they get more room.
+const PICKS_BUDGET = 6000;
+const PICK_CHARS_MAX = 20000;
+const PICKS_BY_NUMBER_MAX = 10;
 // Generation types that redo or extend the reply the picks already went into.
 const PICKS_KEEP_TYPES = new Set(['swipe', 'regenerate', 'continue', 'impersonate']);
 // Set when picks went into a prompt, so only that reply marks them used.
@@ -67,16 +71,48 @@ function togglePick(item) {
         return 'removed';
     }
     if (p.items.length >= PICKS_MAX) return 'full';
+    const from = Number.isInteger(item.from) ? item.from : -1;
+    const to = Number.isInteger(item.to) ? item.to : from;
     p.items.push({
         key,
         kind: ['event', 'archive', 'raw', 'node'].includes(item.kind) ? item.kind : 'event',
-        from: Number.isInteger(item.from) ? item.from : -1,
-        to: Number.isInteger(item.to) ? item.to : Number.isInteger(item.from) ? item.from : -1,
+        from,
+        to,
         when: String(item.when || '').slice(0, 80),
-        display: String(item.display).slice(0, 6000),
+        display: (item.kind === 'raw' && fullRawText(from, to)) || String(item.display).slice(0, PICK_CHARS_MAX),
     });
     savePicks(p);
     return 'added';
+}
+
+// v2.8.9: the search keeps original dialogue in pieces of up to 1,500 characters, so a picked
+// piece was a long message cut in the middle. A picked one is read again from the chat, whole.
+function fullRawText(from, to) {
+    const chat = ctx().chat || [];
+    if (from < 0 || to < from || to - from > PICKS_BY_NUMBER_MAX) return '';
+    const lines = rangeIndices(from, to).map(i => chat[i]).map((msg, k) => (msg && typeof msg.mes === 'string' ? messageLine(msg, from + k) : ''))
+        .filter(line => line.trim());
+    return lines.join('\n').slice(0, PICK_CHARS_MAX);
+}
+
+// "#11", "#10~#12", "#12-13": those original messages as search results, whole. Null when the
+// search is not only message numbers.
+function numberedPicks(query) {
+    const m = String(query || '').trim().match(/^#\s*(\d+)(?:\s*[~\-–]\s*#?\s*(\d+))?$/);
+    if (!m) return null;
+    const chat = ctx().chat || [];
+    const a = Number(m[1]);
+    const b = m[2] === undefined ? a : Number(m[2]);
+    const from = Math.min(a, b);
+    const to = Math.min(Math.max(a, b), from + PICKS_BY_NUMBER_MAX - 1, chat.length - 1);
+    const out = [];
+    for (let i = from; i <= to; i++) {
+        const msg = chat[i];
+        if (!msg || typeof msg.mes !== 'string' || !msg.mes.trim()) continue;
+        const display = fullRawText(i, i);
+        if (display) out.push({ item: { kind: 'raw', from: i, to: i, display, hash: hashString(`num|${i}|${display}`) }, score: 0, why: '' });
+    }
+    return out;
 }
 
 function clearPicks({ quiet = false } = {}) {
@@ -102,6 +138,7 @@ function fitPicks(items, budget = PICKS_BUDGET) {
         const cut = longest.display.slice(0, keep);
         const end = cut.search(/[.!?。…][^.!?。…]*$/);
         longest.display = `${cut.slice(0, end > keep * 0.5 ? end + 1 : keep)}…`;
+        longest.cut = true;
     }
     return out;
 }
@@ -176,8 +213,8 @@ async function openRecallPicker(query = '') {
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-pick-root">
       <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>다음 답변에 회상 넣기</h3></div>
-      <p class="lm-hint lm-pane-intro">떠올리게 하고 싶은 기억을 찾아서 고르면, 다음 답변에 자동 회상보다 먼저 넣어요. 답변을 받은 뒤 다음 메시지를 보내면 예약이 저절로 풀려요. 최대 ${PICKS_MAX}개.</p>
-      <form class="lm-pick-form"><div class="lm-search">${icon('search')}<input class="text_pole lm-filter lm-pick-q" placeholder="찾을 장면: 약속, 반지, 이름…" aria-label="기억 검색"></div><button type="submit" class="menu_button lm-pick-go">${icon('search')}<span>찾기</span></button></form>
+      <p class="lm-hint lm-pane-intro">떠올리게 하고 싶은 기억을 찾아서 고르면, 다음 답변에 자동 회상보다 먼저 넣어요. 답변을 받은 뒤 다음 메시지를 보내면 예약이 저절로 풀려요. 최대 ${PICKS_MAX}개. 원본 메시지는 <b>#12</b>처럼 번호로 바로 찾을 수 있어요.</p>
+      <form class="lm-pick-form"><div class="lm-search">${icon('search')}<input class="text_pole lm-filter lm-pick-q" placeholder="찾을 장면: 약속, 반지, 이름… 또는 #12, #10~#14" aria-label="기억 검색"></div><button type="submit" class="menu_button lm-pick-go">${icon('search')}<span>찾기</span></button></form>
       <section class="lm-pick-chosen"></section>
       <div class="lm-results lm-pick-results"></div>
     </div>`;
@@ -189,10 +226,13 @@ async function openRecallPicker(query = '') {
     const render = () => {
         const p = recallPicks() || { items: [], usedAt: null };
         const used = p.usedAt !== null;
+        // Picks over the budget are shortened when sent; say which.
+        const fitted = fitPicks(p.items);
+        const cutNote = (k) => (fitted[k]?.cut ? '<div class="lm-hint lm-pick-cut">길어서 앞부분만 넣어요 (함께 고른 기억과 합쳐 약 6,000토큰까지)</div>' : '');
         root.querySelector('.lm-pick-chosen').innerHTML = p.items.length
             ? `<header><b>${used ? `#${p.usedAt} 답변에 넣은 기억` : `예약한 기억 ${p.items.length}/${PICKS_MAX}`}</b><button type="button" class="lm-link-btn lm-pick-clear">${icon('close')}모두 풀기</button></header>
                ${used ? '<p class="lm-hint">이 답변을 스와이프·재생성하면 다시 넣어요. 새로 고르면 이 목록은 비워지고 새 예약이 시작돼요.</p>' : ''}
-               <ul class="lm-pick-list">${p.items.map((x, k) => `<li><div class="lm-pick-head">${head(x)}${used ? '' : `<button type="button" class="lm-link-btn lm-pick-del" data-k="${k}" aria-label="예약 빼기">${icon('close')}빼기</button>`}</div><div class="lm-pick-text">${esc(x.display.replace(/\s+/g, ' ').slice(0, 160))}</div></li>`).join('')}</ul>`
+               <ul class="lm-pick-list">${p.items.map((x, k) => `<li><div class="lm-pick-head">${head(x)}${used ? '' : `<button type="button" class="lm-link-btn lm-pick-del" data-k="${k}" aria-label="예약 빼기">${icon('close')}빼기</button>`}</div><div class="lm-pick-text">${esc(x.display.replace(/\s+/g, ' ').slice(0, 160))}</div>${cutNote(k)}</li>`).join('')}</ul>`
             : '<p class="lm-hint">아직 고른 기억이 없어요.</p>';
         root.querySelector('.lm-pick-results').innerHTML = note
             ? `<div class="lm-empty">${esc(note)}</div>`
@@ -204,6 +244,14 @@ async function openRecallPicker(query = '') {
     const search = async () => {
         const q = input.value.trim();
         if (!q) { results = []; note = ''; render(); return; }
+        // v2.8.9: "#11" or "#10~#12" shows those original messages, whole, without searching.
+        const numbered = numberedPicks(q);
+        if (numbered) {
+            results = numbered;
+            note = results.length ? '' : '그 번호의 메시지가 없어요. 메시지 위의 # 번호를 확인해 주세요.';
+            render();
+            return;
+        }
         const memory = getMemory(false);
         if (!memory) { results = []; note = '아직 기억이 없어요. 압축을 먼저 해 주세요.'; render(); return; }
         note = '찾는 중…';
