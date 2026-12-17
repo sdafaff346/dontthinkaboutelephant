@@ -490,7 +490,7 @@ function settingsHtml() {
             ${numberRow('staleAfter', '오래된 사소한 기록 정리', 10, 1000000, '중요도 1인 기록이 이만큼 갱신되지 않으면 보관함으로')}
             ${numberRow('archiveMax', '보관함 최대 항목', 0, 100000)}
             ${numberRow('voiceKeep', '인물당 대사 샘플 보관', 1, 100, '고정한 샘플은 지우지 않아요')}
-            ${numberRow('maxUndo', '되돌리기 기록', 0, 50)}
+            ${numberRow('maxUndo', '되돌리기 기록', 0, 50, '채팅 파일이 아니라 이 브라우저에 저장해요(최근 채팅 10개까지). 다른 기기에서 열면 되돌리기가 비어 있어요')}
             ${numberRow('backupKeep', '백업 보관 개수', 1, 50)}
             ${numberRow('wikiMaxPages', '위키 최대 쪽수', 5, 500, '위키 만들기에서 정리할 인물·장소·물건의 최대 개수')}
             ${numberRow('wikiBatch', '위키 한 번에 정리할 수', 1, 30, '줄이면 API 호출이 늘지만 한 쪽씩 더 자세해요')}`)}

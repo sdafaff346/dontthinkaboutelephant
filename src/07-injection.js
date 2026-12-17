@@ -432,7 +432,7 @@ function sameLanguage(a, b) {
     return a.replace('Simplified ', '') === b.replace('Simplified ', '');
 }
 
-async function expandQueries(memory, recentChat) {
+async function expandQueries(memory, recentChat, signal = null) {
     const s = getSettings();
     if (!s.queryExpansion) return [];
     const msgs = (recentChat || []).filter(m => m && !m.is_system).slice(-3)
@@ -443,7 +443,18 @@ async function expandQueries(memory, recentChat) {
     const cross = memLang && !sameLanguage(memLang, scriptOf(msgs)) ? ` The memory notes are written in ${memLang}, so write every query in ${memLang} as well (one line per language).` : '';
     const system = `${getPrompt('expand')}${cross} Reply with only: <queries>one query per line</queries>`;
     const user = `${terms ? `<known_terms>${terms}</known_terms>\n\n` : ''}<latest_messages>\n${msgs}\n</latest_messages>`;
-    const out = await withTimeout(callModel(system, user, { task: 'recall', retries: 0 }), s.expansionTimeoutMs);
+    // v2.8.8: past the time limit the call is stopped instead of running on unused (and paid for).
+    // SillyTavern's own current-API call cannot be stopped; a connection profile's can.
+    const ctl = new AbortController();
+    const stopWith = () => ctl.abort();
+    signal?.addEventListener?.('abort', stopWith, { once: true });
+    let out;
+    try {
+        out = await withTimeout(callModel(system, user, { task: 'recall', retries: 0, signal: ctl.signal }), s.expansionTimeoutMs);
+    } finally {
+        ctl.abort();
+        signal?.removeEventListener?.('abort', stopWith);
+    }
     return (extractTag(out, 'queries') || '').split('\n')
         .map(q => q.replace(/^[-*\d.)\s]+/, '').trim())
         .filter(q => q.length >= 2)
@@ -486,10 +497,11 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         let reuseKey = null;
         try { if (s.recallReuseOnSwipe) reuseKey = recallReuseKey(memory, base, noInput); } catch (err) { console.warn(LOG_PREFIX, 'recall reuse key', err); }
         const reuse = reuseKey && RECALL_REUSE_TYPES.has(type) && lastRecallReuse?.key === reuseKey ? lastRecallReuse : null;
+        const recallCtl = new AbortController();
         const full = reuse ? Promise.resolve({ ...reuse.outcome }) : (async () => {
             const queries = [base];
             try {
-                if (!noInput) queries.push(...await expandQueries(memory, recentChat));
+                if (!noInput) queries.push(...await expandQueries(memory, recentChat, recallCtl.signal));
             } catch (err) {
                 console.warn(LOG_PREFIX, 'query expansion skipped', err);
             }
@@ -502,6 +514,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         } catch (err) {
             if (String(err?.message) !== 'timeout') console.warn(LOG_PREFIX, 'recall failed', err);
             late = String(err?.message) === 'timeout';
+            recallCtl.abort();
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
@@ -562,6 +575,8 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         }
     } catch (err) {
         console.error(LOG_PREFIX, 'interceptor failed', err);
+        // v2.8.8: the recall layer still held the last reply's memories; better none than old ones.
+        try { placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, getSettings().recallDepth); } catch { /* nothing more to do */ }
     }
     noteCacheGeneration(type);
 };

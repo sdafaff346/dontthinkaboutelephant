@@ -490,6 +490,7 @@ function emptyMemory() {
 async function persistChat() {
     const c = ctx();
     const saved = c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    try { queueUndoSave(c.chatMetadata?.[META_KEY]); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
     notifyMemoryChanged();
     return saved;
 }
@@ -590,6 +591,8 @@ function getMemory(create = true) {
     for (const key of ['timeline', 'archive', 'events', 'shifts', 'hiddenRanges', 'history', 'qna', 'merged']) {
         if (!Array.isArray(memory[key])) memory[key] = [];
     }
+    // v2.8.8: undo steps stay out of the chat file (kept in the browser).
+    try { attachUndo(memory); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
     if (!memory.saga || typeof memory.saga !== 'object') memory.saga = base.saga;
     syncSagaParts(memory);
     if (!memory.ledger || typeof memory.ledger !== 'object') memory.ledger = base.ledger;

@@ -70,7 +70,7 @@ const { load, makeChat } = require('./harness');
     const h = load({ chat: makeChat(10), fetchImpl });
     const db = new Map();
     h.sandbox.SillyTavern.libs.localforage = { getItem: async k => db.get(k) ?? null, setItem: async (k, v) => { db.set(k, structuredClone(v)); }, removeItem: async k => { db.delete(k); } };
-    const T = h.get('({ getSettings, writeResultToChat, memoryFingerprint, messageHashes, emptyMemory, resumeBackgroundQueue, bgKey })');
+    const T = h.get('({ getSettings, writeResultToChat, memoryFingerprint, messageHashes, emptyMemory, resumeBackgroundQueue, bgKey, undoKey })');
     Object.assign(T.getSettings(), { vectorEnabled: false, maxUndo: 10 });
     const ref = { chatId: 'other', characterId: 0, avatar: 'rin.png', chName: 'Rin', label: 'Rin' };
     const mem = { ...T.emptyMemory(), cursor: 19, timeline: [{ id: 'x1', tier: 'episode', from: 0, to: 19, title: 'A', text: 'Part A.', importance: 3, keywords: [] }], hiddenRanges: [[0, 19]] };
@@ -92,7 +92,9 @@ const { load, makeChat } = require('./harness');
     mem2.hiddenRanges = [[0, 29]];
     const r2 = { ...result, lastFp: T.memoryFingerprint(mem), hashes: T.messageHashes(fileChat, 29), memory: mem2 };
     assert.strictEqual(await T.writeResultToChat(r2), 'ok');
-    assert.strictEqual(files.get('other')[0].chat_metadata.long_memory.history.length, 1, 'undo step for the earlier state');
+    // v2.8.8: the undo step goes to the browser store, not into the chat file.
+    assert.ok(!('history' in files.get('other')[0].chat_metadata.long_memory), 'no undo steps in the file');
+    assert.strictEqual((await h.sandbox.SillyTavern.libs.localforage.getItem(T.undoKey('other')))?.length, 1, 'undo step for the earlier state');
 
     // edited by hand meanwhile: left for the user to decide when the chat is opened
     const f = files.get('other');

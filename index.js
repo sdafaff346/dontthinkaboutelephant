@@ -490,6 +490,7 @@ function emptyMemory() {
 async function persistChat() {
     const c = ctx();
     const saved = c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    try { queueUndoSave(c.chatMetadata?.[META_KEY]); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
     notifyMemoryChanged();
     return saved;
 }
@@ -590,6 +591,8 @@ function getMemory(create = true) {
     for (const key of ['timeline', 'archive', 'events', 'shifts', 'hiddenRanges', 'history', 'qna', 'merged']) {
         if (!Array.isArray(memory[key])) memory[key] = [];
     }
+    // v2.8.8: undo steps stay out of the chat file (kept in the browser).
+    try { attachUndo(memory); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
     if (!memory.saga || typeof memory.saga !== 'object') memory.saga = base.saga;
     syncSagaParts(memory);
     if (!memory.ledger || typeof memory.ledger !== 'object') memory.ledger = base.ledger;
@@ -6544,7 +6547,7 @@ function sameLanguage(a, b) {
     return a.replace('Simplified ', '') === b.replace('Simplified ', '');
 }
 
-async function expandQueries(memory, recentChat) {
+async function expandQueries(memory, recentChat, signal = null) {
     const s = getSettings();
     if (!s.queryExpansion) return [];
     const msgs = (recentChat || []).filter(m => m && !m.is_system).slice(-3)
@@ -6555,7 +6558,18 @@ async function expandQueries(memory, recentChat) {
     const cross = memLang && !sameLanguage(memLang, scriptOf(msgs)) ? ` The memory notes are written in ${memLang}, so write every query in ${memLang} as well (one line per language).` : '';
     const system = `${getPrompt('expand')}${cross} Reply with only: <queries>one query per line</queries>`;
     const user = `${terms ? `<known_terms>${terms}</known_terms>\n\n` : ''}<latest_messages>\n${msgs}\n</latest_messages>`;
-    const out = await withTimeout(callModel(system, user, { task: 'recall', retries: 0 }), s.expansionTimeoutMs);
+    // v2.8.8: past the time limit the call is stopped instead of running on unused (and paid for).
+    // SillyTavern's own current-API call cannot be stopped; a connection profile's can.
+    const ctl = new AbortController();
+    const stopWith = () => ctl.abort();
+    signal?.addEventListener?.('abort', stopWith, { once: true });
+    let out;
+    try {
+        out = await withTimeout(callModel(system, user, { task: 'recall', retries: 0, signal: ctl.signal }), s.expansionTimeoutMs);
+    } finally {
+        ctl.abort();
+        signal?.removeEventListener?.('abort', stopWith);
+    }
     return (extractTag(out, 'queries') || '').split('\n')
         .map(q => q.replace(/^[-*\d.)\s]+/, '').trim())
         .filter(q => q.length >= 2)
@@ -6598,10 +6612,11 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         let reuseKey = null;
         try { if (s.recallReuseOnSwipe) reuseKey = recallReuseKey(memory, base, noInput); } catch (err) { console.warn(LOG_PREFIX, 'recall reuse key', err); }
         const reuse = reuseKey && RECALL_REUSE_TYPES.has(type) && lastRecallReuse?.key === reuseKey ? lastRecallReuse : null;
+        const recallCtl = new AbortController();
         const full = reuse ? Promise.resolve({ ...reuse.outcome }) : (async () => {
             const queries = [base];
             try {
-                if (!noInput) queries.push(...await expandQueries(memory, recentChat));
+                if (!noInput) queries.push(...await expandQueries(memory, recentChat, recallCtl.signal));
             } catch (err) {
                 console.warn(LOG_PREFIX, 'query expansion skipped', err);
             }
@@ -6614,6 +6629,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         } catch (err) {
             if (String(err?.message) !== 'timeout') console.warn(LOG_PREFIX, 'recall failed', err);
             late = String(err?.message) === 'timeout';
+            recallCtl.abort();
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
@@ -6674,6 +6690,8 @@ globalThis.longMemoryInterceptor = async function (chat, _contextSize, _abort, t
         }
     } catch (err) {
         console.error(LOG_PREFIX, 'interceptor failed', err);
+        // v2.8.8: the recall layer still held the last reply's memories; better none than old ones.
+        try { placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, getSettings().recallDepth); } catch { /* nothing more to do */ }
     }
     noteCacheGeneration(type);
 };
@@ -9507,6 +9525,86 @@ function endUndoGroup(memory, mark, label) {
     while (h.length > Math.max(max, 0)) h.shift();
 }
 
+// v2.8.8: undo steps are kept in the browser store (where backups are), not in the chat file.
+// Each step is a copy of the whole memory, so ten of them made a long chat's file several times
+// bigger, and SillyTavern writes the whole file on every save. The list stays on the memory
+// object as a property that JSON skips (not enumerable), so every reader works as before.
+const UNDO_SAVE_MS = 800;
+const UNDO_CHATS_MAX = 10; // chats whose undo steps are kept in the browser, most recent first
+const UNDO_INDEX_KEY = 'lm_undo_index';
+const undoChat = new WeakMap(); // memory -> the chat it belongs to
+const undoSaved = new Map(); // chat id -> what was last written
+const undoPending = new Map();
+let undoTimer = null;
+
+function undoKey(chatId) {
+    return `lm_undo_${hashString(String(chatId))}`;
+}
+
+function undoSig(list) {
+    const last = list[list.length - 1];
+    return `${list.length}|${list[0]?.at ?? ''}|${last?.at ?? ''}|${last?.label ?? ''}`;
+}
+
+function attachUndo(memory) {
+    const d = Object.getOwnPropertyDescriptor(memory, 'history');
+    if (d && !d.enumerable) return;
+    const fromFile = Array.isArray(memory.history) ? memory.history : [];
+    Object.defineProperty(memory, 'history', { value: fromFile, writable: true, configurable: true, enumerable: false });
+    const chatId = ctx().getCurrentChatId?.();
+    if (chatId === undefined || chatId === null || chatId === '') return;
+    undoChat.set(memory, String(chatId));
+    // A chat saved before v2.8.8: its steps move to the browser and leave the file on its next save.
+    if (fromFile.length) { queueUndoSave(memory); return; }
+    const lf = store();
+    if (!lf) return;
+    lf.getItem(undoKey(chatId)).then(list => {
+        if (!Array.isArray(list) || !list.length) return;
+        const h = memory.history;
+        const known = new Set(h.map(x => x?.at));
+        h.unshift(...list.filter(x => x && typeof x.snap === 'string' && !known.has(x.at)));
+        while (h.length > Math.max(getSettings().maxUndo, 0)) h.shift();
+        undoSaved.set(String(chatId), undoSig(h));
+    }).catch(err => console.warn(LOG_PREFIX, 'undo steps not loaded', err));
+}
+
+function queueUndoSave(memory) {
+    const chatId = memory && undoChat.get(memory);
+    if (!chatId) return;
+    undoPending.set(chatId, memory);
+    if (!undoTimer) undoTimer = setTimeout(() => { flushUndo().catch(err => console.warn(LOG_PREFIX, 'undo steps not stored', err)); }, UNDO_SAVE_MS);
+}
+
+async function flushUndo() {
+    undoTimer = null;
+    const jobs = [...undoPending];
+    undoPending.clear();
+    const lf = store();
+    if (!lf) return;
+    for (const [chatId, memory] of jobs) {
+        const h = Array.isArray(memory.history) ? memory.history : [];
+        const sig = undoSig(h);
+        if (undoSaved.get(chatId) === sig) continue;
+        await storeUndo(lf, chatId, h);
+        undoSaved.set(chatId, sig);
+    }
+}
+
+// Writes one chat's steps and keeps only the most recently used chats' steps in the browser.
+async function storeUndo(lf, chatId, list) {
+    const key = undoKey(chatId);
+    if (list.length) await lf.setItem(key, list.slice());
+    else await lf.removeItem(key);
+    const index = ((await lf.getItem(UNDO_INDEX_KEY)) || []).filter(k => typeof k === 'string' && k !== key);
+    if (list.length) index.push(key);
+    while (index.length > UNDO_CHATS_MAX) {
+        const gone = index.shift();
+        await lf.removeItem(gone);
+        for (const id of [...undoSaved.keys()]) if (undoKey(id) === gone) undoSaved.delete(id);
+    }
+    await lf.setItem(UNDO_INDEX_KEY, index);
+}
+
 // When a model blocks a batch, the trigger is usually one scene. Halving the batch
 // isolates it, so the rest of the story still gets remembered.
 async function summarizeBatch(memory, batch, depth = 0) {
@@ -11444,7 +11542,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.7';
+const EXT_VERSION = '2.8.8';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -13913,7 +14011,7 @@ function settingsHtml() {
             ${numberRow('staleAfter', '오래된 사소한 기록 정리', 10, 1000000, '중요도 1인 기록이 이만큼 갱신되지 않으면 보관함으로')}
             ${numberRow('archiveMax', '보관함 최대 항목', 0, 100000)}
             ${numberRow('voiceKeep', '인물당 대사 샘플 보관', 1, 100, '고정한 샘플은 지우지 않아요')}
-            ${numberRow('maxUndo', '되돌리기 기록', 0, 50)}
+            ${numberRow('maxUndo', '되돌리기 기록', 0, 50, '채팅 파일이 아니라 이 브라우저에 저장해요(최근 채팅 10개까지). 다른 기기에서 열면 되돌리기가 비어 있어요')}
             ${numberRow('backupKeep', '백업 보관 개수', 1, 50)}
             ${numberRow('wikiMaxPages', '위키 최대 쪽수', 5, 500, '위키 만들기에서 정리할 인물·장소·물건의 최대 개수')}
             ${numberRow('wikiBatch', '위키 한 번에 정리할 수', 1, 30, '줄이면 API 호출이 늘지만 한 쪽씩 더 자세해요')}`)}
@@ -22542,17 +22640,26 @@ async function writeResultToChat(result) {
     if (!same) return 'changed';
     const fp = memoryFingerprint(oldMem);
     if (fp !== result.baseFp && fp !== result.lastFp) return 'edited';
-    const history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
+    // v2.8.8: that chat's undo steps are in the browser (or still in a file saved before v2.8.8).
+    const lf = store();
+    let history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
+    if (!history.length && lf) {
+        try { const kept = await lf.getItem(undoKey(ref.chatId)); if (Array.isArray(kept)) history = kept.slice(); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
+    }
     if (oldMem && getSettings().maxUndo > 0) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
     }
-    const newMem = { ...structuredClone(result.memory), history };
+    const newMem = structuredClone(result.memory);
+    delete newMem.history;
     retagMessages(messages, oldMem, newMem);
     header.chat_metadata[META_KEY] = newMem;
     // The chat may have been opened while the file was being read.
     if (ctx().getCurrentChatId?.() === ref.chatId) return 'open';
     await writeChatFile(ref, header, messages);
+    if (lf) {
+        try { await storeUndo(lf, ref.chatId, history); undoSaved.delete(String(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not stored', err); }
+    }
     return 'ok';
 }
 
@@ -23108,6 +23215,8 @@ function onChatChanged() {
     pendingTurn = null;
     if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
     statusCutoff = null;
+    // v2.8.8: the last chat's recalled memories must not ride along into this chat's prompts.
+    macroTexts.recall = '';
     compressYielded = false;
     autoYields = 0;
     remindedFor = null;

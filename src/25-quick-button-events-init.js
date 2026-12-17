@@ -129,6 +129,8 @@ function onChatChanged() {
     pendingTurn = null;
     if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
     statusCutoff = null;
+    // v2.8.8: the last chat's recalled memories must not ride along into this chat's prompts.
+    macroTexts.recall = '';
     compressYielded = false;
     autoYields = 0;
     remindedFor = null;

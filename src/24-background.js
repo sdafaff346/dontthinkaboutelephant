@@ -187,17 +187,26 @@ async function writeResultToChat(result) {
     if (!same) return 'changed';
     const fp = memoryFingerprint(oldMem);
     if (fp !== result.baseFp && fp !== result.lastFp) return 'edited';
-    const history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
+    // v2.8.8: that chat's undo steps are in the browser (or still in a file saved before v2.8.8).
+    const lf = store();
+    let history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
+    if (!history.length && lf) {
+        try { const kept = await lf.getItem(undoKey(ref.chatId)); if (Array.isArray(kept)) history = kept.slice(); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
+    }
     if (oldMem && getSettings().maxUndo > 0) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
     }
-    const newMem = { ...structuredClone(result.memory), history };
+    const newMem = structuredClone(result.memory);
+    delete newMem.history;
     retagMessages(messages, oldMem, newMem);
     header.chat_metadata[META_KEY] = newMem;
     // The chat may have been opened while the file was being read.
     if (ctx().getCurrentChatId?.() === ref.chatId) return 'open';
     await writeChatFile(ref, header, messages);
+    if (lf) {
+        try { await storeUndo(lf, ref.chatId, history); undoSaved.delete(String(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not stored', err); }
+    }
     return 'ok';
 }
 

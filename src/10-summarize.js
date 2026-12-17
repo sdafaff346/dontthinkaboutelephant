@@ -705,6 +705,86 @@ function endUndoGroup(memory, mark, label) {
     while (h.length > Math.max(max, 0)) h.shift();
 }
 
+// v2.8.8: undo steps are kept in the browser store (where backups are), not in the chat file.
+// Each step is a copy of the whole memory, so ten of them made a long chat's file several times
+// bigger, and SillyTavern writes the whole file on every save. The list stays on the memory
+// object as a property that JSON skips (not enumerable), so every reader works as before.
+const UNDO_SAVE_MS = 800;
+const UNDO_CHATS_MAX = 10; // chats whose undo steps are kept in the browser, most recent first
+const UNDO_INDEX_KEY = 'lm_undo_index';
+const undoChat = new WeakMap(); // memory -> the chat it belongs to
+const undoSaved = new Map(); // chat id -> what was last written
+const undoPending = new Map();
+let undoTimer = null;
+
+function undoKey(chatId) {
+    return `lm_undo_${hashString(String(chatId))}`;
+}
+
+function undoSig(list) {
+    const last = list[list.length - 1];
+    return `${list.length}|${list[0]?.at ?? ''}|${last?.at ?? ''}|${last?.label ?? ''}`;
+}
+
+function attachUndo(memory) {
+    const d = Object.getOwnPropertyDescriptor(memory, 'history');
+    if (d && !d.enumerable) return;
+    const fromFile = Array.isArray(memory.history) ? memory.history : [];
+    Object.defineProperty(memory, 'history', { value: fromFile, writable: true, configurable: true, enumerable: false });
+    const chatId = ctx().getCurrentChatId?.();
+    if (chatId === undefined || chatId === null || chatId === '') return;
+    undoChat.set(memory, String(chatId));
+    // A chat saved before v2.8.8: its steps move to the browser and leave the file on its next save.
+    if (fromFile.length) { queueUndoSave(memory); return; }
+    const lf = store();
+    if (!lf) return;
+    lf.getItem(undoKey(chatId)).then(list => {
+        if (!Array.isArray(list) || !list.length) return;
+        const h = memory.history;
+        const known = new Set(h.map(x => x?.at));
+        h.unshift(...list.filter(x => x && typeof x.snap === 'string' && !known.has(x.at)));
+        while (h.length > Math.max(getSettings().maxUndo, 0)) h.shift();
+        undoSaved.set(String(chatId), undoSig(h));
+    }).catch(err => console.warn(LOG_PREFIX, 'undo steps not loaded', err));
+}
+
+function queueUndoSave(memory) {
+    const chatId = memory && undoChat.get(memory);
+    if (!chatId) return;
+    undoPending.set(chatId, memory);
+    if (!undoTimer) undoTimer = setTimeout(() => { flushUndo().catch(err => console.warn(LOG_PREFIX, 'undo steps not stored', err)); }, UNDO_SAVE_MS);
+}
+
+async function flushUndo() {
+    undoTimer = null;
+    const jobs = [...undoPending];
+    undoPending.clear();
+    const lf = store();
+    if (!lf) return;
+    for (const [chatId, memory] of jobs) {
+        const h = Array.isArray(memory.history) ? memory.history : [];
+        const sig = undoSig(h);
+        if (undoSaved.get(chatId) === sig) continue;
+        await storeUndo(lf, chatId, h);
+        undoSaved.set(chatId, sig);
+    }
+}
+
+// Writes one chat's steps and keeps only the most recently used chats' steps in the browser.
+async function storeUndo(lf, chatId, list) {
+    const key = undoKey(chatId);
+    if (list.length) await lf.setItem(key, list.slice());
+    else await lf.removeItem(key);
+    const index = ((await lf.getItem(UNDO_INDEX_KEY)) || []).filter(k => typeof k === 'string' && k !== key);
+    if (list.length) index.push(key);
+    while (index.length > UNDO_CHATS_MAX) {
+        const gone = index.shift();
+        await lf.removeItem(gone);
+        for (const id of [...undoSaved.keys()]) if (undoKey(id) === gone) undoSaved.delete(id);
+    }
+    await lf.setItem(UNDO_INDEX_KEY, index);
+}
+
 // When a model blocks a batch, the trigger is usually one scene. Halving the batch
 // isolates it, so the rest of the story still gets remembered.
 async function summarizeBatch(memory, batch, depth = 0) {
