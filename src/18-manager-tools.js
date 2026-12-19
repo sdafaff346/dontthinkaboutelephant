@@ -411,7 +411,18 @@ function koMenuHtml(memory) {
       </details>`;
 }
 
-function managerHtml(memory) {
+// v2.8.13: the long lists (characters, timeline, records, events, archive) are drawn only when
+// their tab is first opened. With a big memory they were more than ten thousand screen elements,
+// built and laid out on every open even though only the first tab shows. Given a Map, the lists
+// go into it instead of the page; openManager puts each one in when its tab is chosen.
+const LAZY_LISTS = { cast: ['lm_cast'], timeline: ['lm_timeline'], ledger: ['lm_entries'], events: ['lm_events'], archive: ['lm_archive'] };
+
+function managerHtml(memory, lazy = null) {
+    const later = (id, inner) => {
+        if (!lazy) return inner;
+        lazy.set(id, inner);
+        return '';
+    };
     const f = memory.frame;
     const sc = memory.ledger.scene;
     const archive = memory.archive.slice(-100).reverse()
@@ -547,7 +558,7 @@ function managerHtml(memory) {
     <div class="lm-health" id="lm_cast_health">${castHealthHtml(memory)}</div>
     <p class="lm-hint lm-pane-intro">요약은 사건만 기록하고, 성격과 말투는 여기 적힌 대로 지켜요. 장면에 있는 인물은 대사 샘플까지 함께 AI에게 보여줘요.${getSettings().voiceEnabled ? '' : ' <b>지금은 설정 → 챙길 것 탭의 "캐해 보존"이 꺼져 있어요.</b>'}</p>
     ${memory.cast.length ? bulkBar('cast') : ''}
-    <div id="lm_cast" class="lm-list">${memory.cast.map(castCard).join('') || '<div class="lm-empty lm-cast-empty">아직 정리된 캐릭터가 없어요. 위 버튼으로 캐릭터 카드에서 정리하거나, 첫 압축 때 자동으로 정리돼요.</div>'}</div>
+    <div id="lm_cast" class="lm-list">${later('lm_cast', memory.cast.map(castCard).join('') || '<div class="lm-empty lm-cast-empty">아직 정리된 캐릭터가 없어요. 위 버튼으로 캐릭터 카드에서 정리하거나, 첫 압축 때 자동으로 정리돼요.</div>')}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="timeline" role="tabpanel">
@@ -561,7 +572,7 @@ function managerHtml(memory) {
     ${verifyStatusLine(memory)}
     ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
-    <div id="lm_timeline" class="lm-timeline lm-list">${timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>'}</div>
+    <div id="lm_timeline" class="lm-timeline lm-list">${later('lm_timeline', timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>')}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="shifts" role="tabpanel">
@@ -590,7 +601,7 @@ function managerHtml(memory) {
     </div>
     ${canonPanelHtml(memory)}
     ${bulkBar('ledger')}
-    <div id="lm_entries" class="lm-list">${ledgerGroups(memory)}</div>
+    <div id="lm_entries" class="lm-list">${later('lm_entries', ledgerGroups(memory))}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="hooks" role="tabpanel">
@@ -601,7 +612,7 @@ function managerHtml(memory) {
     <div class="lm-search">${icon('search')}<input class="text_pole lm-filter" id="lm_event_filter" placeholder="사건 찾기: 이름, 장소, 물건" aria-label="사건 찾기"></div>
     <p class="lm-hint lm-pane-intro">회상 검색에 쓰이는 개별 사건이에요. 최근 ${Math.min(memory.events.length, 300)}개를 보여줘요.</p>
     ${memory.events.length ? bulkBar('events') : ''}
-    <div id="lm_events" class="lm-list">${memory.events.slice(-300).reverse().map(eventRow).join('') || '<div class="lm-empty">아직 사건이 없어요. 회상 탭에서 사건 추출을 켜고 압축하면 생겨요.</div>'}</div>
+    <div id="lm_events" class="lm-list">${later('lm_events', memory.events.slice(-300).reverse().map(eventRow).join('') || '<div class="lm-empty">아직 사건이 없어요. 회상 탭에서 사건 추출을 켜고 압축하면 생겨요.</div>')}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="wiki" role="tabpanel">
@@ -626,7 +637,7 @@ function managerHtml(memory) {
   <section class="lm-pane" data-lm-pane="archive" role="tabpanel">
     <p class="lm-hint lm-pane-intro">압축하면서 줄어든 옛 요약이에요. 회상 검색에 쓰이고, 최근 100개를 보여줘요.</p>
     ${archive ? bulkBar('archive') : ''}
-    <div class="lm-results lm-list" id="lm_archive">${archive || '<div class="lm-empty">비어 있어요.</div>'}</div>
+    <div class="lm-results lm-list" id="lm_archive">${later('lm_archive', archive || '<div class="lm-empty">비어 있어요.</div>')}</div>
   </section>
 </div>`;
 }
@@ -649,8 +660,10 @@ function collectManager(root, memory) {
         cardKind: root.querySelector('#lm_f_cardkind')?.value || memory.frame?.cardKind || 'auto',
     };
     out.saga = collectSaga(root, memory);
+    // A list whose tab was never opened was not changed: keep it as it is (v2.8.13).
+    const unopened = (id) => root.querySelector(`#${id}`)?.dataset.lmLazy === '1';
     const byId = new Map(memory.timeline.map(n => [n.id, n]));
-    out.timeline = [...root.querySelectorAll('#lm_timeline .lm-node')]
+    if (!unopened('lm_timeline')) out.timeline = [...root.querySelectorAll('#lm_timeline .lm-node')]
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = byId.get(card.dataset.nodeId);
@@ -674,7 +687,7 @@ function collectManager(root, memory) {
         mood: root.querySelector('#lm_s_mood').value.trim(),
     };
     const entriesById = new Map(memory.ledger.entries.map(e => [e.id, e]));
-    out.ledger.entries = [...root.querySelectorAll('#lm_entries .lm-entry')]
+    if (!unopened('lm_entries')) out.ledger.entries = [...root.querySelectorAll('#lm_entries .lm-entry')]
         .filter(row => !row.classList.contains('lm-deleted'))
         .map(row => {
             const original = entriesById.get(row.dataset.entryId) || { updatedAt: memory.cursor };
@@ -707,7 +720,7 @@ function collectManager(root, memory) {
     const goneShifts = new Set([...root.querySelectorAll('#lm_shifts .lm-shift.lm-deleted')].map(row => row.dataset.shiftId));
     out.shifts = (memory.shifts || []).filter(x => !goneShifts.has(x.id));
     const castById = new Map((memory.cast || []).map(m => [m.id, m]));
-    out.cast = [...root.querySelectorAll('#lm_cast .lm-cast')]
+    if (!unopened('lm_cast')) out.cast = [...root.querySelectorAll('#lm_cast .lm-cast')]
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = castById.get(card.dataset.castId) || emptyCastMember('');
@@ -818,6 +831,7 @@ function cutMemoryAt(memory, cut) {
     const plan = planCut(memory, cut);
     const { chat } = ctx();
     pushHistory(memory, `#${cut} 이후 기억 지우기`);
+    memory.memoAt = -1;
     const removedIds = new Set(plan.removedNodes.map(n => n.id));
     if (plan.sagaGoes) removedIds.add(SAGA_OWNER);
 
@@ -978,11 +992,34 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     const chatId = c.getCurrentChatId();
     const memory = getMemory(true);
     const root = document.createElement('div');
-    root.innerHTML = managerHtml(memory);
+    const t0 = performance.now();
+    const lazy = new Map();
+    const html = iconsToRefs(managerHtml(memory, lazy));
+    const t1 = performance.now();
+    root.innerHTML = html;
+    for (const id of lazy.keys()) { const el = root.querySelector(`#${id}`); if (el) el.dataset.lmLazy = '1'; }
+    const t2 = performance.now();
+    // Puts a tab's long lists on the page the first time they are needed.
+    const fillPane = (name) => {
+        for (const id of LAZY_LISTS[name] || []) {
+            if (!lazy.has(id)) continue;
+            const el = root.querySelector(`#${id}`);
+            const inner = lazy.get(id);
+            lazy.delete(id);
+            if (!el) continue;
+            el.innerHTML = iconsToRefs(inner);
+            delete el.dataset.lmLazy;
+        }
+    };
+    // v2.8.13: how long opening took, so a slow manager can be told apart from a slow save.
+    requestAnimationFrame(() => setTimeout(() => {
+        logActivity('manager', `기억장 열기: 화면 글 만들기 ${Math.round(t1 - t0)}ms · 화면에 올리기 ${Math.round(t2 - t1)}ms · 창 띄우기까지 ${Math.round(performance.now() - t2)}ms (화면 글 ${Math.round(html.length / 1024)}KB)`);
+    }, 0));
     applyThemeMode(root.firstElementChild);
     bindShiftsPane(root, memory);
     let popup = null;
     const selectTab = (name) => {
+        fillPane(name);
         root.querySelectorAll('.lm-tab').forEach(t => t.classList.toggle('active', t.dataset.lmTab === name));
         root.querySelectorAll('.lm-pane').forEach(pane => pane.classList.toggle('active', pane.dataset.lmPane === name));
         // On a phone the tabs are one strip that scrolls sideways: keep the chosen tab in view (v2.7.8).
@@ -1158,6 +1195,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
         const toNote = event.target.closest('.lm-to-note');
         const noteAdd = event.target.closest('#lm_note_add');
         if (toNote || noteAdd) {
+            fillPane('ledger');
             let text = '';
             let key = '';
             const card = toNote?.closest('.lm-item');
@@ -1532,7 +1570,9 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     if (!stillSameChat(chatId)) return toastr.warning('채팅이 바뀌어서 저장하지 않았습니다.');
     const current = getMemory(true);
     if (current !== memory) return toastr.warning('기억이 바뀌어서 저장하지 않았습니다. 다시 열어주세요.');
+    const t0 = performance.now();
     const edited = collectManager(root, memory);
+    const t1 = performance.now();
     pushHistory(current, '직접 편집');
     const keptIds = new Set(edited.timeline.map(n => n.id));
     const removedIds = new Set(memory.timeline.map(n => n.id).filter(id => !keptIds.has(id)));
@@ -1548,9 +1588,12 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     if (removedIds.size) {
         restoreSources(current, removedIds, { show: shown });
     }
+    const t2 = performance.now();
     await persistChat();
+    const t3 = performance.now();
     refreshInjection();
     updateStatus();
+    logActivity('manager', `기억장 저장: 칸 읽기 ${Math.round(t1 - t0)}ms · 되돌리기 준비 ${Math.round(t2 - t1)}ms · 채팅 파일 저장(실리태번) ${Math.round(t3 - t2)}ms · 프롬프트 갱신 ${Math.round(performance.now() - t3)}ms`);
     toastr.success('기억을 저장했습니다.');
     syncAfter();
     // Deleting a memory in the middle leaves a part compress won't go back to: offer to summarize it now.

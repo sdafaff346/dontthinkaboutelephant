@@ -269,7 +269,7 @@ ${getPrompt('voiceCheck')}` : ''}`);
 <ledger>
 [JSON array of updates; [] if nothing changed]
 </ledger>
-Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again.
+Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again. Always include one scene op for the situation at the end of the new reply (time, place, who is present, mood), even when nothing about it changed; a phone call or messages count as their own place and time.
 Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Keep it minimal. ${languageRule()}`);
     }
     return parts.join('\n');
@@ -283,7 +283,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     // once every few replies (one call for several), and sooner when a check runs anyway.
     const memNow = getMemory(false);
     const every = Math.max(1, Number(s.liveEvery) || 1);
-    const sinceState = memNow ? repliesSince(stateAt(memNow), messageId) : 0;
+    const sinceState = memNow ? repliesSince(memoAt(memNow), messageId) : 0;
     const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor() && (every <= 1 || doCheck || sinceState >= every);
     // A request that never came back used to leave the check "running" forever, so no later
     // reply was ever checked. Give up on it after the timeout.
@@ -331,7 +331,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         // A memo alone only needs what happened since the last memo; it does not need the whole
         // stretch after the summary, the lorebook or a search.
         const memoOnly = doState && !doCheck;
-        const gapStart = Math.max(0, (memoOnly ? stateAt(memory) : memory.cursor) + 1);
+        const gapStart = Math.max(0, (memoOnly ? memoAt(memory) : memory.cursor) + 1);
         const budget = memoOnly ? 4000 : Math.max(2000, Number(s.checkContextTokens) || 12000);
         let omittedFrom = -1;
         for (let i = messageId - 1; i >= 0; i--) {
@@ -376,7 +376,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
             `<new_reply>\n${replyLine}\n</new_reply>`,
         ].filter(Boolean).join('\n\n');
-        const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame), doState ? stateAt(memory) : -1), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
+        const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame), doState ? memoAt(memory) : -1), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
         if (!stillSameChat(chatId) || ctx().chat[messageId] !== msg) return;
         if (doCheck) {
             let issues = (parseJsonLenient(extractTag(out, 'issues') || '') || [])
@@ -448,10 +448,12 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
             });
             const before = ledgerSnapshot(memory, ops);
-            // "Nothing changed" is an answer too: the notes are up to date as of this reply, so
-            // the next memo waits its turn instead of asking again after every reply.
-            memory.ledger.scene = memory.ledger.scene || {};
-            memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, messageId);
+            // "Nothing changed" is an answer too: the notes are checked as of this reply, so the
+            // next memo waits its turn instead of asking again after every reply.
+            // v2.8.13: that mark is kept apart from the scene's own mark. The scene used to be
+            // stamped "as of this reply" even when the memo left its time and place alone, so an
+            // old park bench stayed the "current" place through a later phone call at night.
+            memory.memoAt = Math.max(memory.memoAt ?? -1, messageId);
             if (applyLedgerOps(memory, ops, messageId, { unseen })) {
                 recordLiveTurn(memory, msg, messageId, ops, before, unseen);
                 turnNotes.push(`상태 ${ops.length}건 갱신`);

@@ -212,7 +212,30 @@ const ICONS = {
     hook: '<path d="M15 3.5v9.5a5 5 0 0 1-10 0v-2.5"/><path d="m3 12.5 2-2.5 2 2.5"/><circle cx="15" cy="3.5" r="1"/>',
 };
 
+const ICON_ATTRS = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"';
+
 function icon(name) {
-    return `<svg class="lm-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
+    return `<svg class="lm-ic" ${ICON_ATTRS} aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
+}
+
+// v2.8.13: the memory manager drew every icon in full, over and over (a big memory: more than a
+// thousand copies, about half of the page). In the manager each one now points at a single
+// drawing kept once on the page. Pages saved to a file keep the full icons (icon() is unchanged).
+const ICON_SPRITE_ID = 'lm_icon_sprite';
+let iconByMarkup = null;
+
+function ensureIconSprite() {
+    if (typeof document === 'undefined' || document.getElementById(ICON_SPRITE_ID)) return;
+    const symbols = Object.entries(ICONS).map(([name, body]) => `<symbol id="lmi-${name}" ${ICON_ATTRS}>${body}</symbol>`).join('');
+    document.body?.insertAdjacentHTML('beforeend', `<svg id="${ICON_SPRITE_ID}" xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true" focusable="false"><defs>${symbols}</defs></svg>`);
+}
+
+function iconsToRefs(html) {
+    if (!iconByMarkup) iconByMarkup = new Map(Object.keys(ICONS).map(name => [icon(name), name]));
+    ensureIconSprite();
+    return String(html).replace(/<svg class="lm-ic" [^>]*>[\s\S]*?<\/svg>/g, (whole) => {
+        const name = iconByMarkup.get(whole);
+        return name ? `<svg class="lm-ic" aria-hidden="true" focusable="false"><use href="#lmi-${name}"></use></svg>` : whole;
+    });
 }
 

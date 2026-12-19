@@ -265,15 +265,18 @@ async function extractCast(memory) {
 
 Reply with only:
 <cast>
-[{"name":"...","core":"...","speech":"...","quotes":["..."]}]
+[{"name":"...","aliases":["..."],"core":"...","speech":"...","quotes":["..."]}]
 </cast>
 Write each "name" exactly as the card writes it (same script and spelling; never romanize or translate it).
+"aliases": other spellings of this same person's name that the card or the story sample uses, such as the name in another script written next to it (曹操 beside Cao Cao) or the way the story's own messages write it (조조 when the card says Cao Cao). Only the name of this same person, never a title, a nickname of someone else, or another person; [] when there is none.
 A card can be a narrator, simulation, game or RPG card: named after a setting, a system or a narrator, and describing several characters. Then write one object for each character it describes, and do not add the card's own name as a character unless the card itself is one.`;
     const lore = await loreFor(cards.map(c => c.text).join('\n'), 1500);
+    const sample = storySample(1200);
     const user = [
         frameNotes && `<story_frame>\n${frameNotes}\n</story_frame>`,
         lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
         ...cards.map(c => `<character_card name="${esc(c.name)}">\n${c.text}\n</character_card>`),
+        sample && `<story_sample>\n${sample}\n</story_sample>`,
         'Write the <cast> block now. One object per character above, plus any other important recurring character named in the notes.',
     ].filter(Boolean).join('\n\n');
     let list = [];
@@ -290,8 +293,30 @@ A card can be a narrator, simulation, game or RPG card: named after a setting, a
         core: String(x.core || '').trim().slice(0, 1500),
         speech: String(x.speech || '').trim().slice(0, 600),
         quotes: Array.isArray(x.quotes) ? x.quotes : [],
+        aliases: castAliases(x),
         source,
     }));
+}
+
+// v2.8.12: a card that writes "Cao Cao" while the story writes "조조" (Mandarin and Korean
+// readings of 曹操) cannot be matched by spelling, so the other spellings the model names are
+// kept as aliases. Titles and long phrases are dropped.
+function castAliases(x) {
+    const name = String(x?.name || '').trim();
+    const raw = Array.isArray(x?.aliases) ? x.aliases : typeof x?.aliases === 'string' ? x.aliases.split(/[,，、/]/) : [];
+    return [...new Set(raw.map(a => String(a ?? '').trim()).filter(a => a && a.length <= 30 && normName(a) !== normName(name)))].slice(0, 6);
+}
+
+// A little of the story text, so the model sees how the messages write each name.
+function storySample(limit = 1200) {
+    const { chat, name1 } = ctx();
+    let out = '';
+    for (const m of (chat || []).slice(-12)) {
+        if (!m || m.is_system) continue;
+        const t = stripMessage(m.mes).replace(/\s+/g, ' ').trim().slice(0, 300);
+        if (t) out += `${m.is_user ? name1 : m.name}: ${t}\n`;
+    }
+    return out.slice(-limit).trim();
 }
 
 // Fills empty fields only, so nothing the user wrote is overwritten.
@@ -300,12 +325,20 @@ function mergeCast(memory, list, { overwrite = false } = {}) {
     let touched = 0;
     for (const x of list) {
         if (normName(x.name) === normName(name1)) continue;
-        const member = castGet(memory, x.name);
+        const aliases = castAliases(x);
+        // An entry already made under another spelling (조조 from the story) is the same person.
+        const known = castFind(memory, x.name) || aliases.map(a => castFind(memory, a)).find(Boolean);
+        const member = known || castGet(memory, x.name);
+        const own = new Set(memberNames(member).map(normName));
+        const extra = [x.name, ...aliases].map(a => String(a).trim()).filter(a => a && !own.has(normName(a)));
+        if (extra.length) member.aliases = [...new Set([...(member.aliases || []), ...extra])].slice(0, 10);
         if (x.core && (overwrite || !member.core)) member.core = x.core;
         if (x.speech && (overwrite || !member.speech)) member.speech = x.speech;
         addQuotes(member, x.quotes, x.source, -1);
         touched++;
     }
+    // Two entries that now share a spelling (Cao Cao with alias 조조, and 조조) become one.
+    if (touched) dedupeCast(memory);
     return touched;
 }
 

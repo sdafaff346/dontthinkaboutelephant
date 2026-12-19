@@ -1473,14 +1473,51 @@ const SB_WEATHER = /[☀🌤⛅🌥☁🌦🌧⛈🌩🌨❄☃⛄🌫🌪🌬�
 const SB_PLACE = /→|->|⇒|➡|📍|🗺/;
 const SB_LABEL = /^[\s>*_\-•·|]*(?:[\p{Extended_Pictographic}️‍]+\s*)?[*_]*\s*([^:：\n]{1,14}?)\s*[*_]*\s*[:：]\s*(.+)$/u;
 const SB_LABEL_KIND = [
-    [/^(날짜|일자|요일|일시|계절|date|day|season)$/i, 'date'],
-    [/^(시간|시각|현재\s*시각|현재\s*시간|time|clock)$/i, 'time'],
-    [/^(장소|위치|현재\s*위치|현재\s*장소|location|place|where)$/i, 'place'],
+    [/^(날짜|일자|요일|일시|계절|연도|시대|date|day|season|era|year)$/i, 'date'],
+    [/^(시간|시각|시간대|현재\s*시각|현재\s*시간|time|clock|phase)$/i, 'time'],
+    [/^(장소|위치|현재\s*위치|현재\s*장소|location|place|where|seat)$/i, 'place'],
     [/^(날씨|기온|weather|temp|temperature)$/i, 'weather'],
 ];
 const SB_EMOJI = /[\p{Extended_Pictographic}️‍]/gu;
 const STATUS_CACHE = new WeakMap();
 let statusCutoff = null;
+
+// v2.8.13: shortens text at the end of a sentence (or a clause, or at least a word) instead of
+// in the middle of one: a cut such as "Addresses Riko as '" lost the one word that mattered.
+function clipAtBreak(text, max) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    if (t.length <= max) return t;
+    const head = t.slice(0, max);
+    const floor = Math.floor(max * 0.45);
+    const at = (re) => {
+        let best = -1;
+        for (const m of head.matchAll(re)) if (m.index + m[0].length >= floor) best = m.index + m[0].length;
+        return best;
+    };
+    const sentence = at(/[.!?。！？](?=\s|$)/g);
+    if (sentence > 0) return head.slice(0, sentence).trim();
+    const clause = at(/[;；,，、]\s/g);
+    if (clause > 0) return `${head.slice(0, clause).replace(/[;；,，、]\s*$/, '').trim()}…`;
+    const space = head.lastIndexOf(' ');
+    return `${(space >= floor ? head.slice(0, space) : head).trim()}…`;
+}
+
+// Joins list items up to a length, dropping whole items instead of cutting one in half.
+function joinUpTo(items, sep, max) {
+    const out = [];
+    let len = 0;
+    for (const it of items) {
+        if (!it) continue;
+        const add = (out.length ? sep.length : 0) + it.length;
+        if (len + add > max) {
+            if (!out.length) out.push(clipAtBreak(it, max));
+            break;
+        }
+        out.push(it);
+        len += add;
+    }
+    return out.join(sep);
+}
 
 function sbClean(s) {
     return String(s || '').replace(SB_EMOJI, '').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
@@ -1498,7 +1535,8 @@ function statusFields(parts) {
     const rest = [];
     for (const raw of parts) {
         const p = sbClean(raw);
-        if (!p) continue;
+        // An empty field ("retinue:") says nothing.
+        if (!p || /^[^:：]{1,14}[:：]$/.test(p)) continue;
         const label = p.match(/^([^:：]{1,14})\s*[:：]\s*(.+)$/);
         const kind = label ? sbLabelKind(label[1]) : '';
         const value = label && kind ? label[2].trim() : p;
@@ -1515,15 +1553,15 @@ function statusFields(parts) {
     }
     f.extra = rest.slice(0, 8);
     return {
-        when: f.when.join(' ').slice(0, 80),
-        place: f.place.replace(/\s*(?:->|⇒|➡)\s*/g, ' → ').slice(0, 80),
-        weather: f.weather.join(', ').slice(0, 60),
-        extra: f.extra.join(' · ').slice(0, 160),
+        when: joinUpTo(f.when, ' ', 80),
+        place: clipAtBreak(f.place.replace(/\s*(?:->|⇒|➡)\s*/g, ' → '), 80),
+        weather: joinUpTo(f.weather, ', ', 60),
+        extra: joinUpTo(f.extra, ' · ', 160),
     };
 }
 
 function splitStatusLine(inner) {
-    return inner.split(/\s*[·•|｜∙ㆍ]\s*|\s+\/\s+/).map(p => p.trim()).filter(Boolean);
+    return inner.split(/\s*[·•|｜∙ㆍ◆◇]\s*|\s+\/\s+/).map(p => p.trim()).filter(Boolean);
 }
 
 // One line that looks like a status bar, or null.
@@ -1858,7 +1896,7 @@ function latestStatus(memory = getMemory(false), before = null) {
 function statusOneLine(bar) {
     if (!bar) return '';
     if (!bar.raw.includes('\n') && bar.raw.length <= 220) return bar.raw;
-    return [bar.when, bar.place, bar.weather, bar.extra].filter(Boolean).join(' · ').slice(0, 260);
+    return joinUpTo([bar.when, bar.place, bar.weather, bar.extra], ' · ', 260);
 }
 
 // In-story time covered by a set of messages, read from their status bars.
@@ -1872,14 +1910,14 @@ function statusSpan(indices) {
     if (!whens.length) return '';
     const first = whens[0];
     const last = whens[whens.length - 1];
-    if (first === last) return first.slice(0, 80);
+    if (first === last) return clipAtBreak(first, 80);
     const span = `${first} ~ ${last}`;
     if (span.length <= 80) return span;
     // Too long: keep the dates and drop the clock times.
     const dateOnly = (w) => w.replace(SB_CLOCK, '').replace(/\s+/g, ' ').trim() || w;
     const a = dateOnly(first);
     const b = dateOnly(last);
-    return (a === b ? a : `${a} ~ ${b}`).slice(0, 80);
+    return clipAtBreak(a === b ? a : `${a} ~ ${b}`, 80);
 }
 
 // Status bars of every story message, oldest first, with repeats folded together.
@@ -4037,8 +4075,16 @@ const ledgerLine = (e) => `${e.cat}|${e.key}|${e.value}|${e.status}|${(e.knownBy
 
 // The sentences of a changed value that the record does not already have. The record keeps the
 // old value, so repeating the sentences that did not change only made the reminder longer.
+// v2.8.13: a sentence end inside quotes ('…보고싶어. 다음엔…') is not a sentence end of the
+// note; splitting there sent the second half of a quoted line on its own.
+function splitSentences(text) {
+    const QUOTE = /(^|[\s(\[{])(['‘"“「『])([^'’"”」』\n]{1,300}?)(['’"”」』])(?=[\s,.;:!?)\]}…]|$)/g;
+    const guarded = String(text || '').replace(QUOTE, (_, pre, open, body, close) => `${pre}${open}${body.replace(/ /g, '\u0001')}${close}`);
+    return guarded.split(/(?<=[.!?。！？])\s+/).map(x => x.replace(/\u0001/g, ' ').trim()).filter(Boolean);
+}
+
 function changedSentences(before, after) {
-    const split = (t) => String(t || '').split(/(?<=[.!?。！？])\s+/).map(x => x.trim()).filter(Boolean);
+    const split = splitSentences;
     const old = new Set(split(before));
     const fresh = split(after).filter(x => !old.has(x));
     return old.size && fresh.length ? fresh.join(' ') : after;
@@ -4160,7 +4206,14 @@ function latestFeelings(memory, max = 4) {
     for (const x of [...shifts].sort((a, b) => (a.end ?? -1) - (b.end ?? -1))) latest.set(`${normName(x.who)}|${normName(x.toward)}`, x);
     let list = [...latest.values()].sort((a, b) => (b.end ?? -1) - (a.end ?? -1));
     const present = new Set(presentNames(memory));
-    if (present.size) list = list.filter(x => present.has(normName(x.who)) || present.has(normName(x.toward)));
+    // v2.8.13: both people have to be here. The user is in almost every scene, so "either one"
+    // let through how the user felt about people who had left long ago (a captor two towns back)
+    // and crowded out the people actually in the room. The user counts as here even when the
+    // scene note leaves them out.
+    if (present.size) {
+        present.add(normName(ctx().name1 || ''));
+        list = list.filter(x => present.has(normName(x.who)) && present.has(normName(x.toward)));
+    }
     return list.slice(0, max).map(x => `${x.who} → ${x.toward}: ${x.after}`).join('; ');
 }
 
@@ -4178,6 +4231,13 @@ function stateAt(memory) {
     // Messages deleted from the end can leave the mark past the last message.
     const last = (ctx().chat?.length || 0) - 1;
     return Math.min(last, Math.max(memory.cursor ?? -1, memory.ledger?.scene?.at ?? -1));
+}
+
+// How far the light memo has read, whether or not it changed anything. Only for deciding when
+// the next memo runs and where it starts reading; the scene's own age is stateAt().
+function memoAt(memory) {
+    const last = (ctx().chat?.length || 0) - 1;
+    return Math.min(last, Math.max(stateAt(memory), memory.memoAt ?? -1));
 }
 
 function messagesSince(index) {
@@ -4250,7 +4310,7 @@ function buildNowText(memory) {
         const present = new Set(presentNames(memory));
         const here = (memory.cast || []).filter(m => present.has(normName(m.name)) || memory.cast.length <= 2);
         const voiced = here.filter(m => m.speech).slice(0, 3);
-        if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
+        if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
         if (s.voiceQuotes > 0) {
             const samples = here.slice(0, 3).map(m => {
                 const usable = (m.quotes || []).filter(q => !hasBanned(q.text));
@@ -4314,7 +4374,7 @@ function buildAnchorText(memory) {
     if (getSettings().voiceEnabled) {
         const present = new Set(presentNames(memory));
         const voiced = (memory.cast || []).filter(m => m.speech && (present.has(normName(m.name)) || memory.cast.length <= 2)).slice(0, 3);
-        if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
+        if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
     }
     const belongings = belongingsNowText(memory);
     if (belongings) bits.push(belongings);
@@ -8410,15 +8470,18 @@ async function extractCast(memory) {
 
 Reply with only:
 <cast>
-[{"name":"...","core":"...","speech":"...","quotes":["..."]}]
+[{"name":"...","aliases":["..."],"core":"...","speech":"...","quotes":["..."]}]
 </cast>
 Write each "name" exactly as the card writes it (same script and spelling; never romanize or translate it).
+"aliases": other spellings of this same person's name that the card or the story sample uses, such as the name in another script written next to it (曹操 beside Cao Cao) or the way the story's own messages write it (조조 when the card says Cao Cao). Only the name of this same person, never a title, a nickname of someone else, or another person; [] when there is none.
 A card can be a narrator, simulation, game or RPG card: named after a setting, a system or a narrator, and describing several characters. Then write one object for each character it describes, and do not add the card's own name as a character unless the card itself is one.`;
     const lore = await loreFor(cards.map(c => c.text).join('\n'), 1500);
+    const sample = storySample(1200);
     const user = [
         frameNotes && `<story_frame>\n${frameNotes}\n</story_frame>`,
         lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
         ...cards.map(c => `<character_card name="${esc(c.name)}">\n${c.text}\n</character_card>`),
+        sample && `<story_sample>\n${sample}\n</story_sample>`,
         'Write the <cast> block now. One object per character above, plus any other important recurring character named in the notes.',
     ].filter(Boolean).join('\n\n');
     let list = [];
@@ -8435,8 +8498,30 @@ A card can be a narrator, simulation, game or RPG card: named after a setting, a
         core: String(x.core || '').trim().slice(0, 1500),
         speech: String(x.speech || '').trim().slice(0, 600),
         quotes: Array.isArray(x.quotes) ? x.quotes : [],
+        aliases: castAliases(x),
         source,
     }));
+}
+
+// v2.8.12: a card that writes "Cao Cao" while the story writes "조조" (Mandarin and Korean
+// readings of 曹操) cannot be matched by spelling, so the other spellings the model names are
+// kept as aliases. Titles and long phrases are dropped.
+function castAliases(x) {
+    const name = String(x?.name || '').trim();
+    const raw = Array.isArray(x?.aliases) ? x.aliases : typeof x?.aliases === 'string' ? x.aliases.split(/[,，、/]/) : [];
+    return [...new Set(raw.map(a => String(a ?? '').trim()).filter(a => a && a.length <= 30 && normName(a) !== normName(name)))].slice(0, 6);
+}
+
+// A little of the story text, so the model sees how the messages write each name.
+function storySample(limit = 1200) {
+    const { chat, name1 } = ctx();
+    let out = '';
+    for (const m of (chat || []).slice(-12)) {
+        if (!m || m.is_system) continue;
+        const t = stripMessage(m.mes).replace(/\s+/g, ' ').trim().slice(0, 300);
+        if (t) out += `${m.is_user ? name1 : m.name}: ${t}\n`;
+    }
+    return out.slice(-limit).trim();
 }
 
 // Fills empty fields only, so nothing the user wrote is overwritten.
@@ -8445,12 +8530,20 @@ function mergeCast(memory, list, { overwrite = false } = {}) {
     let touched = 0;
     for (const x of list) {
         if (normName(x.name) === normName(name1)) continue;
-        const member = castGet(memory, x.name);
+        const aliases = castAliases(x);
+        // An entry already made under another spelling (조조 from the story) is the same person.
+        const known = castFind(memory, x.name) || aliases.map(a => castFind(memory, a)).find(Boolean);
+        const member = known || castGet(memory, x.name);
+        const own = new Set(memberNames(member).map(normName));
+        const extra = [x.name, ...aliases].map(a => String(a).trim()).filter(a => a && !own.has(normName(a)));
+        if (extra.length) member.aliases = [...new Set([...(member.aliases || []), ...extra])].slice(0, 10);
         if (x.core && (overwrite || !member.core)) member.core = x.core;
         if (x.speech && (overwrite || !member.speech)) member.speech = x.speech;
         addQuotes(member, x.quotes, x.source, -1);
         touched++;
     }
+    // Two entries that now share a spelling (Cao Cao with alias 조조, and 조조) become one.
+    if (touched) dedupeCast(memory);
     return touched;
 }
 
@@ -9261,12 +9354,18 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         if (!op || typeof op !== 'object') continue;
         const kind = ledgerOpKind(op);
         if (kind === 'scene') {
+            let moved = false;
             for (const field of ['time', 'place', 'present', 'mood']) {
                 const v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
-                if (typeof v === 'string' && v.trim()) memory.ledger.scene[field] = v.trim();
+                if (typeof v === 'string' && v.trim() && memory.ledger.scene[field] !== v.trim()) {
+                    memory.ledger.scene[field] = v.trim();
+                    moved = true;
+                }
             }
+            // A scene confirmed unchanged is still current as of here (v2.8.13: the memo now
+            // always sends one), but it is not counted as a change.
             if (Number.isInteger(atIndex)) memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, atIndex);
-            applied++;
+            if (moved) applied++;
             continue;
         }
         const cat = ledgerCat(op.cat ?? op.category);
@@ -10469,7 +10568,7 @@ ${getPrompt('voiceCheck')}` : ''}`);
 <ledger>
 [JSON array of updates; [] if nothing changed]
 </ledger>
-Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again.
+Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again. Always include one scene op for the situation at the end of the new reply (time, place, who is present, mood), even when nothing about it changed; a phone call or messages count as their own place and time.
 Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Keep it minimal. ${languageRule()}`);
     }
     return parts.join('\n');
@@ -10483,7 +10582,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     // once every few replies (one call for several), and sooner when a check runs anyway.
     const memNow = getMemory(false);
     const every = Math.max(1, Number(s.liveEvery) || 1);
-    const sinceState = memNow ? repliesSince(stateAt(memNow), messageId) : 0;
+    const sinceState = memNow ? repliesSince(memoAt(memNow), messageId) : 0;
     const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor() && (every <= 1 || doCheck || sinceState >= every);
     // A request that never came back used to leave the check "running" forever, so no later
     // reply was ever checked. Give up on it after the timeout.
@@ -10531,7 +10630,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         // A memo alone only needs what happened since the last memo; it does not need the whole
         // stretch after the summary, the lorebook or a search.
         const memoOnly = doState && !doCheck;
-        const gapStart = Math.max(0, (memoOnly ? stateAt(memory) : memory.cursor) + 1);
+        const gapStart = Math.max(0, (memoOnly ? memoAt(memory) : memory.cursor) + 1);
         const budget = memoOnly ? 4000 : Math.max(2000, Number(s.checkContextTokens) || 12000);
         let omittedFrom = -1;
         for (let i = messageId - 1; i >= 0; i--) {
@@ -10576,7 +10675,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
             `<new_reply>\n${replyLine}\n</new_reply>`,
         ].filter(Boolean).join('\n\n');
-        const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame), doState ? stateAt(memory) : -1), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
+        const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame), doState ? memoAt(memory) : -1), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
         if (!stillSameChat(chatId) || ctx().chat[messageId] !== msg) return;
         if (doCheck) {
             let issues = (parseJsonLenient(extractTag(out, 'issues') || '') || [])
@@ -10648,10 +10747,12 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
             });
             const before = ledgerSnapshot(memory, ops);
-            // "Nothing changed" is an answer too: the notes are up to date as of this reply, so
-            // the next memo waits its turn instead of asking again after every reply.
-            memory.ledger.scene = memory.ledger.scene || {};
-            memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, messageId);
+            // "Nothing changed" is an answer too: the notes are checked as of this reply, so the
+            // next memo waits its turn instead of asking again after every reply.
+            // v2.8.13: that mark is kept apart from the scene's own mark. The scene used to be
+            // stamped "as of this reply" even when the memo left its time and place alone, so an
+            // old park bench stayed the "current" place through a later phone call at night.
+            memory.memoAt = Math.max(memory.memoAt ?? -1, messageId);
             if (applyLedgerOps(memory, ops, messageId, { unseen })) {
                 recordLiveTurn(memory, msg, messageId, ops, before, unseen);
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
@@ -11233,7 +11334,7 @@ function carryOver(memory) {
         (member.calls || []).forEach(c => { c.first = -1; if (!c.manual) c.last = (c.last ?? 0) - top - 1; });
     });
     if (m.ledger.scene) delete m.ledger.scene.at;
-    Object.assign(m, { cursor: -1, hiddenRanges: [], history: [], opsSinceBackup: 0, tagVersion: 1 });
+    Object.assign(m, { cursor: -1, memoAt: -1, hiddenRanges: [], history: [], opsSinceBackup: 0, tagVersion: 1 });
     return m;
 }
 
@@ -11250,7 +11351,7 @@ async function saveHandoff() {
 async function applyHandoff(data) {
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
-    await restoreMemory({ ...data.memory, cursor: -1, hiddenRanges: [] }, '이어가기');
+    await restoreMemory({ ...data.memory, cursor: -1, memoAt: -1, hiddenRanges: [] }, '이어가기');
     toastr.success('이전 채팅의 기억을 이어받았어요.', APP_NAME);
     return true;
 }
@@ -11627,7 +11728,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.11';
+const EXT_VERSION = '2.8.13';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -13600,8 +13701,31 @@ const ICONS = {
     hook: '<path d="M15 3.5v9.5a5 5 0 0 1-10 0v-2.5"/><path d="m3 12.5 2-2.5 2 2.5"/><circle cx="15" cy="3.5" r="1"/>',
 };
 
+const ICON_ATTRS = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"';
+
 function icon(name) {
-    return `<svg class="lm-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
+    return `<svg class="lm-ic" ${ICON_ATTRS} aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
+}
+
+// v2.8.13: the memory manager drew every icon in full, over and over (a big memory: more than a
+// thousand copies, about half of the page). In the manager each one now points at a single
+// drawing kept once on the page. Pages saved to a file keep the full icons (icon() is unchanged).
+const ICON_SPRITE_ID = 'lm_icon_sprite';
+let iconByMarkup = null;
+
+function ensureIconSprite() {
+    if (typeof document === 'undefined' || document.getElementById(ICON_SPRITE_ID)) return;
+    const symbols = Object.entries(ICONS).map(([name, body]) => `<symbol id="lmi-${name}" ${ICON_ATTRS}>${body}</symbol>`).join('');
+    document.body?.insertAdjacentHTML('beforeend', `<svg id="${ICON_SPRITE_ID}" xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true" focusable="false"><defs>${symbols}</defs></svg>`);
+}
+
+function iconsToRefs(html) {
+    if (!iconByMarkup) iconByMarkup = new Map(Object.keys(ICONS).map(name => [icon(name), name]));
+    ensureIconSprite();
+    return String(html).replace(/<svg class="lm-ic" [^>]*>[\s\S]*?<\/svg>/g, (whole) => {
+        const name = iconByMarkup.get(whole);
+        return name ? `<svg class="lm-ic" aria-hidden="true" focusable="false"><use href="#lmi-${name}"></use></svg>` : whole;
+    });
 }
 
 // ---------------------------------------------------------------- settings panel
@@ -14951,7 +15075,7 @@ function setProgress(text, { toast = true } = {}) {
 const activity = { log: [], last: {}, job: null, progress: '' };
 const ACT_LABELS = {
     inject: '답변 생성', recall: '회상', index: '색인', compress: '압축', auto: '자동 압축', check: '답변 점검',
-    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류', recap: '지난 이야기',
+    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류', recap: '지난 이야기', manager: '기억장',
 };
 
 function logActivity(kind, text, level = 'ok') {
@@ -16196,7 +16320,18 @@ function koMenuHtml(memory) {
       </details>`;
 }
 
-function managerHtml(memory) {
+// v2.8.13: the long lists (characters, timeline, records, events, archive) are drawn only when
+// their tab is first opened. With a big memory they were more than ten thousand screen elements,
+// built and laid out on every open even though only the first tab shows. Given a Map, the lists
+// go into it instead of the page; openManager puts each one in when its tab is chosen.
+const LAZY_LISTS = { cast: ['lm_cast'], timeline: ['lm_timeline'], ledger: ['lm_entries'], events: ['lm_events'], archive: ['lm_archive'] };
+
+function managerHtml(memory, lazy = null) {
+    const later = (id, inner) => {
+        if (!lazy) return inner;
+        lazy.set(id, inner);
+        return '';
+    };
     const f = memory.frame;
     const sc = memory.ledger.scene;
     const archive = memory.archive.slice(-100).reverse()
@@ -16332,7 +16467,7 @@ function managerHtml(memory) {
     <div class="lm-health" id="lm_cast_health">${castHealthHtml(memory)}</div>
     <p class="lm-hint lm-pane-intro">요약은 사건만 기록하고, 성격과 말투는 여기 적힌 대로 지켜요. 장면에 있는 인물은 대사 샘플까지 함께 AI에게 보여줘요.${getSettings().voiceEnabled ? '' : ' <b>지금은 설정 → 챙길 것 탭의 "캐해 보존"이 꺼져 있어요.</b>'}</p>
     ${memory.cast.length ? bulkBar('cast') : ''}
-    <div id="lm_cast" class="lm-list">${memory.cast.map(castCard).join('') || '<div class="lm-empty lm-cast-empty">아직 정리된 캐릭터가 없어요. 위 버튼으로 캐릭터 카드에서 정리하거나, 첫 압축 때 자동으로 정리돼요.</div>'}</div>
+    <div id="lm_cast" class="lm-list">${later('lm_cast', memory.cast.map(castCard).join('') || '<div class="lm-empty lm-cast-empty">아직 정리된 캐릭터가 없어요. 위 버튼으로 캐릭터 카드에서 정리하거나, 첫 압축 때 자동으로 정리돼요.</div>')}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="timeline" role="tabpanel">
@@ -16346,7 +16481,7 @@ function managerHtml(memory) {
     ${verifyStatusLine(memory)}
     ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
-    <div id="lm_timeline" class="lm-timeline lm-list">${timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>'}</div>
+    <div id="lm_timeline" class="lm-timeline lm-list">${later('lm_timeline', timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>')}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="shifts" role="tabpanel">
@@ -16375,7 +16510,7 @@ function managerHtml(memory) {
     </div>
     ${canonPanelHtml(memory)}
     ${bulkBar('ledger')}
-    <div id="lm_entries" class="lm-list">${ledgerGroups(memory)}</div>
+    <div id="lm_entries" class="lm-list">${later('lm_entries', ledgerGroups(memory))}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="hooks" role="tabpanel">
@@ -16386,7 +16521,7 @@ function managerHtml(memory) {
     <div class="lm-search">${icon('search')}<input class="text_pole lm-filter" id="lm_event_filter" placeholder="사건 찾기: 이름, 장소, 물건" aria-label="사건 찾기"></div>
     <p class="lm-hint lm-pane-intro">회상 검색에 쓰이는 개별 사건이에요. 최근 ${Math.min(memory.events.length, 300)}개를 보여줘요.</p>
     ${memory.events.length ? bulkBar('events') : ''}
-    <div id="lm_events" class="lm-list">${memory.events.slice(-300).reverse().map(eventRow).join('') || '<div class="lm-empty">아직 사건이 없어요. 회상 탭에서 사건 추출을 켜고 압축하면 생겨요.</div>'}</div>
+    <div id="lm_events" class="lm-list">${later('lm_events', memory.events.slice(-300).reverse().map(eventRow).join('') || '<div class="lm-empty">아직 사건이 없어요. 회상 탭에서 사건 추출을 켜고 압축하면 생겨요.</div>')}</div>
   </section>
 
   <section class="lm-pane" data-lm-pane="wiki" role="tabpanel">
@@ -16411,7 +16546,7 @@ function managerHtml(memory) {
   <section class="lm-pane" data-lm-pane="archive" role="tabpanel">
     <p class="lm-hint lm-pane-intro">압축하면서 줄어든 옛 요약이에요. 회상 검색에 쓰이고, 최근 100개를 보여줘요.</p>
     ${archive ? bulkBar('archive') : ''}
-    <div class="lm-results lm-list" id="lm_archive">${archive || '<div class="lm-empty">비어 있어요.</div>'}</div>
+    <div class="lm-results lm-list" id="lm_archive">${later('lm_archive', archive || '<div class="lm-empty">비어 있어요.</div>')}</div>
   </section>
 </div>`;
 }
@@ -16434,8 +16569,10 @@ function collectManager(root, memory) {
         cardKind: root.querySelector('#lm_f_cardkind')?.value || memory.frame?.cardKind || 'auto',
     };
     out.saga = collectSaga(root, memory);
+    // A list whose tab was never opened was not changed: keep it as it is (v2.8.13).
+    const unopened = (id) => root.querySelector(`#${id}`)?.dataset.lmLazy === '1';
     const byId = new Map(memory.timeline.map(n => [n.id, n]));
-    out.timeline = [...root.querySelectorAll('#lm_timeline .lm-node')]
+    if (!unopened('lm_timeline')) out.timeline = [...root.querySelectorAll('#lm_timeline .lm-node')]
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = byId.get(card.dataset.nodeId);
@@ -16459,7 +16596,7 @@ function collectManager(root, memory) {
         mood: root.querySelector('#lm_s_mood').value.trim(),
     };
     const entriesById = new Map(memory.ledger.entries.map(e => [e.id, e]));
-    out.ledger.entries = [...root.querySelectorAll('#lm_entries .lm-entry')]
+    if (!unopened('lm_entries')) out.ledger.entries = [...root.querySelectorAll('#lm_entries .lm-entry')]
         .filter(row => !row.classList.contains('lm-deleted'))
         .map(row => {
             const original = entriesById.get(row.dataset.entryId) || { updatedAt: memory.cursor };
@@ -16492,7 +16629,7 @@ function collectManager(root, memory) {
     const goneShifts = new Set([...root.querySelectorAll('#lm_shifts .lm-shift.lm-deleted')].map(row => row.dataset.shiftId));
     out.shifts = (memory.shifts || []).filter(x => !goneShifts.has(x.id));
     const castById = new Map((memory.cast || []).map(m => [m.id, m]));
-    out.cast = [...root.querySelectorAll('#lm_cast .lm-cast')]
+    if (!unopened('lm_cast')) out.cast = [...root.querySelectorAll('#lm_cast .lm-cast')]
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = castById.get(card.dataset.castId) || emptyCastMember('');
@@ -16603,6 +16740,7 @@ function cutMemoryAt(memory, cut) {
     const plan = planCut(memory, cut);
     const { chat } = ctx();
     pushHistory(memory, `#${cut} 이후 기억 지우기`);
+    memory.memoAt = -1;
     const removedIds = new Set(plan.removedNodes.map(n => n.id));
     if (plan.sagaGoes) removedIds.add(SAGA_OWNER);
 
@@ -16763,11 +16901,34 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     const chatId = c.getCurrentChatId();
     const memory = getMemory(true);
     const root = document.createElement('div');
-    root.innerHTML = managerHtml(memory);
+    const t0 = performance.now();
+    const lazy = new Map();
+    const html = iconsToRefs(managerHtml(memory, lazy));
+    const t1 = performance.now();
+    root.innerHTML = html;
+    for (const id of lazy.keys()) { const el = root.querySelector(`#${id}`); if (el) el.dataset.lmLazy = '1'; }
+    const t2 = performance.now();
+    // Puts a tab's long lists on the page the first time they are needed.
+    const fillPane = (name) => {
+        for (const id of LAZY_LISTS[name] || []) {
+            if (!lazy.has(id)) continue;
+            const el = root.querySelector(`#${id}`);
+            const inner = lazy.get(id);
+            lazy.delete(id);
+            if (!el) continue;
+            el.innerHTML = iconsToRefs(inner);
+            delete el.dataset.lmLazy;
+        }
+    };
+    // v2.8.13: how long opening took, so a slow manager can be told apart from a slow save.
+    requestAnimationFrame(() => setTimeout(() => {
+        logActivity('manager', `기억장 열기: 화면 글 만들기 ${Math.round(t1 - t0)}ms · 화면에 올리기 ${Math.round(t2 - t1)}ms · 창 띄우기까지 ${Math.round(performance.now() - t2)}ms (화면 글 ${Math.round(html.length / 1024)}KB)`);
+    }, 0));
     applyThemeMode(root.firstElementChild);
     bindShiftsPane(root, memory);
     let popup = null;
     const selectTab = (name) => {
+        fillPane(name);
         root.querySelectorAll('.lm-tab').forEach(t => t.classList.toggle('active', t.dataset.lmTab === name));
         root.querySelectorAll('.lm-pane').forEach(pane => pane.classList.toggle('active', pane.dataset.lmPane === name));
         // On a phone the tabs are one strip that scrolls sideways: keep the chosen tab in view (v2.7.8).
@@ -16943,6 +17104,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
         const toNote = event.target.closest('.lm-to-note');
         const noteAdd = event.target.closest('#lm_note_add');
         if (toNote || noteAdd) {
+            fillPane('ledger');
             let text = '';
             let key = '';
             const card = toNote?.closest('.lm-item');
@@ -17317,7 +17479,9 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     if (!stillSameChat(chatId)) return toastr.warning('채팅이 바뀌어서 저장하지 않았습니다.');
     const current = getMemory(true);
     if (current !== memory) return toastr.warning('기억이 바뀌어서 저장하지 않았습니다. 다시 열어주세요.');
+    const t0 = performance.now();
     const edited = collectManager(root, memory);
+    const t1 = performance.now();
     pushHistory(current, '직접 편집');
     const keptIds = new Set(edited.timeline.map(n => n.id));
     const removedIds = new Set(memory.timeline.map(n => n.id).filter(id => !keptIds.has(id)));
@@ -17333,9 +17497,12 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
     if (removedIds.size) {
         restoreSources(current, removedIds, { show: shown });
     }
+    const t2 = performance.now();
     await persistChat();
+    const t3 = performance.now();
     refreshInjection();
     updateStatus();
+    logActivity('manager', `기억장 저장: 칸 읽기 ${Math.round(t1 - t0)}ms · 되돌리기 준비 ${Math.round(t2 - t1)}ms · 채팅 파일 저장(실리태번) ${Math.round(t3 - t2)}ms · 프롬프트 갱신 ${Math.round(performance.now() - t3)}ms`);
     toastr.success('기억을 저장했습니다.');
     syncAfter();
     // Deleting a memory in the middle leaves a part compress won't go back to: offer to summarize it now.

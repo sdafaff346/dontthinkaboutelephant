@@ -177,8 +177,16 @@ const ledgerLine = (e) => `${e.cat}|${e.key}|${e.value}|${e.status}|${(e.knownBy
 
 // The sentences of a changed value that the record does not already have. The record keeps the
 // old value, so repeating the sentences that did not change only made the reminder longer.
+// v2.8.13: a sentence end inside quotes ('…보고싶어. 다음엔…') is not a sentence end of the
+// note; splitting there sent the second half of a quoted line on its own.
+function splitSentences(text) {
+    const QUOTE = /(^|[\s(\[{])(['‘"“「『])([^'’"”」』\n]{1,300}?)(['’"”」』])(?=[\s,.;:!?)\]}…]|$)/g;
+    const guarded = String(text || '').replace(QUOTE, (_, pre, open, body, close) => `${pre}${open}${body.replace(/ /g, '\u0001')}${close}`);
+    return guarded.split(/(?<=[.!?。！？])\s+/).map(x => x.replace(/\u0001/g, ' ').trim()).filter(Boolean);
+}
+
 function changedSentences(before, after) {
-    const split = (t) => String(t || '').split(/(?<=[.!?。！？])\s+/).map(x => x.trim()).filter(Boolean);
+    const split = splitSentences;
     const old = new Set(split(before));
     const fresh = split(after).filter(x => !old.has(x));
     return old.size && fresh.length ? fresh.join(' ') : after;
@@ -300,7 +308,14 @@ function latestFeelings(memory, max = 4) {
     for (const x of [...shifts].sort((a, b) => (a.end ?? -1) - (b.end ?? -1))) latest.set(`${normName(x.who)}|${normName(x.toward)}`, x);
     let list = [...latest.values()].sort((a, b) => (b.end ?? -1) - (a.end ?? -1));
     const present = new Set(presentNames(memory));
-    if (present.size) list = list.filter(x => present.has(normName(x.who)) || present.has(normName(x.toward)));
+    // v2.8.13: both people have to be here. The user is in almost every scene, so "either one"
+    // let through how the user felt about people who had left long ago (a captor two towns back)
+    // and crowded out the people actually in the room. The user counts as here even when the
+    // scene note leaves them out.
+    if (present.size) {
+        present.add(normName(ctx().name1 || ''));
+        list = list.filter(x => present.has(normName(x.who)) && present.has(normName(x.toward)));
+    }
     return list.slice(0, max).map(x => `${x.who} → ${x.toward}: ${x.after}`).join('; ');
 }
 
@@ -318,6 +333,13 @@ function stateAt(memory) {
     // Messages deleted from the end can leave the mark past the last message.
     const last = (ctx().chat?.length || 0) - 1;
     return Math.min(last, Math.max(memory.cursor ?? -1, memory.ledger?.scene?.at ?? -1));
+}
+
+// How far the light memo has read, whether or not it changed anything. Only for deciding when
+// the next memo runs and where it starts reading; the scene's own age is stateAt().
+function memoAt(memory) {
+    const last = (ctx().chat?.length || 0) - 1;
+    return Math.min(last, Math.max(stateAt(memory), memory.memoAt ?? -1));
 }
 
 function messagesSince(index) {
@@ -390,7 +412,7 @@ function buildNowText(memory) {
         const present = new Set(presentNames(memory));
         const here = (memory.cast || []).filter(m => present.has(normName(m.name)) || memory.cast.length <= 2);
         const voiced = here.filter(m => m.speech).slice(0, 3);
-        if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
+        if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
         if (s.voiceQuotes > 0) {
             const samples = here.slice(0, 3).map(m => {
                 const usable = (m.quotes || []).filter(q => !hasBanned(q.text));
@@ -454,7 +476,7 @@ function buildAnchorText(memory) {
     if (getSettings().voiceEnabled) {
         const present = new Set(presentNames(memory));
         const voiced = (memory.cast || []).filter(m => m.speech && (present.has(normName(m.name)) || memory.cast.length <= 2)).slice(0, 3);
-        if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${m.speech.replace(/\s+/g, ' ').slice(0, 140)}`).join(' | ')}`);
+        if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
     }
     const belongings = belongingsNowText(memory);
     if (belongings) bits.push(belongings);

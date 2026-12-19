@@ -383,12 +383,18 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         if (!op || typeof op !== 'object') continue;
         const kind = ledgerOpKind(op);
         if (kind === 'scene') {
+            let moved = false;
             for (const field of ['time', 'place', 'present', 'mood']) {
                 const v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
-                if (typeof v === 'string' && v.trim()) memory.ledger.scene[field] = v.trim();
+                if (typeof v === 'string' && v.trim() && memory.ledger.scene[field] !== v.trim()) {
+                    memory.ledger.scene[field] = v.trim();
+                    moved = true;
+                }
             }
+            // A scene confirmed unchanged is still current as of here (v2.8.13: the memo now
+            // always sends one), but it is not counted as a change.
             if (Number.isInteger(atIndex)) memory.ledger.scene.at = Math.max(memory.ledger.scene.at ?? -1, atIndex);
-            applied++;
+            if (moved) applied++;
             continue;
         }
         const cat = ledgerCat(op.cat ?? op.category);

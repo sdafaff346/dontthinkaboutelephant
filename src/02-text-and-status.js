@@ -248,14 +248,51 @@ const SB_WEATHER = /[☀🌤⛅🌥☁🌦🌧⛈🌩🌨❄☃⛄🌫🌪🌬�
 const SB_PLACE = /→|->|⇒|➡|📍|🗺/;
 const SB_LABEL = /^[\s>*_\-•·|]*(?:[\p{Extended_Pictographic}️‍]+\s*)?[*_]*\s*([^:：\n]{1,14}?)\s*[*_]*\s*[:：]\s*(.+)$/u;
 const SB_LABEL_KIND = [
-    [/^(날짜|일자|요일|일시|계절|date|day|season)$/i, 'date'],
-    [/^(시간|시각|현재\s*시각|현재\s*시간|time|clock)$/i, 'time'],
-    [/^(장소|위치|현재\s*위치|현재\s*장소|location|place|where)$/i, 'place'],
+    [/^(날짜|일자|요일|일시|계절|연도|시대|date|day|season|era|year)$/i, 'date'],
+    [/^(시간|시각|시간대|현재\s*시각|현재\s*시간|time|clock|phase)$/i, 'time'],
+    [/^(장소|위치|현재\s*위치|현재\s*장소|location|place|where|seat)$/i, 'place'],
     [/^(날씨|기온|weather|temp|temperature)$/i, 'weather'],
 ];
 const SB_EMOJI = /[\p{Extended_Pictographic}️‍]/gu;
 const STATUS_CACHE = new WeakMap();
 let statusCutoff = null;
+
+// v2.8.13: shortens text at the end of a sentence (or a clause, or at least a word) instead of
+// in the middle of one: a cut such as "Addresses Riko as '" lost the one word that mattered.
+function clipAtBreak(text, max) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    if (t.length <= max) return t;
+    const head = t.slice(0, max);
+    const floor = Math.floor(max * 0.45);
+    const at = (re) => {
+        let best = -1;
+        for (const m of head.matchAll(re)) if (m.index + m[0].length >= floor) best = m.index + m[0].length;
+        return best;
+    };
+    const sentence = at(/[.!?。！？](?=\s|$)/g);
+    if (sentence > 0) return head.slice(0, sentence).trim();
+    const clause = at(/[;；,，、]\s/g);
+    if (clause > 0) return `${head.slice(0, clause).replace(/[;；,，、]\s*$/, '').trim()}…`;
+    const space = head.lastIndexOf(' ');
+    return `${(space >= floor ? head.slice(0, space) : head).trim()}…`;
+}
+
+// Joins list items up to a length, dropping whole items instead of cutting one in half.
+function joinUpTo(items, sep, max) {
+    const out = [];
+    let len = 0;
+    for (const it of items) {
+        if (!it) continue;
+        const add = (out.length ? sep.length : 0) + it.length;
+        if (len + add > max) {
+            if (!out.length) out.push(clipAtBreak(it, max));
+            break;
+        }
+        out.push(it);
+        len += add;
+    }
+    return out.join(sep);
+}
 
 function sbClean(s) {
     return String(s || '').replace(SB_EMOJI, '').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
@@ -273,7 +310,8 @@ function statusFields(parts) {
     const rest = [];
     for (const raw of parts) {
         const p = sbClean(raw);
-        if (!p) continue;
+        // An empty field ("retinue:") says nothing.
+        if (!p || /^[^:：]{1,14}[:：]$/.test(p)) continue;
         const label = p.match(/^([^:：]{1,14})\s*[:：]\s*(.+)$/);
         const kind = label ? sbLabelKind(label[1]) : '';
         const value = label && kind ? label[2].trim() : p;
@@ -290,15 +328,15 @@ function statusFields(parts) {
     }
     f.extra = rest.slice(0, 8);
     return {
-        when: f.when.join(' ').slice(0, 80),
-        place: f.place.replace(/\s*(?:->|⇒|➡)\s*/g, ' → ').slice(0, 80),
-        weather: f.weather.join(', ').slice(0, 60),
-        extra: f.extra.join(' · ').slice(0, 160),
+        when: joinUpTo(f.when, ' ', 80),
+        place: clipAtBreak(f.place.replace(/\s*(?:->|⇒|➡)\s*/g, ' → '), 80),
+        weather: joinUpTo(f.weather, ', ', 60),
+        extra: joinUpTo(f.extra, ' · ', 160),
     };
 }
 
 function splitStatusLine(inner) {
-    return inner.split(/\s*[·•|｜∙ㆍ]\s*|\s+\/\s+/).map(p => p.trim()).filter(Boolean);
+    return inner.split(/\s*[·•|｜∙ㆍ◆◇]\s*|\s+\/\s+/).map(p => p.trim()).filter(Boolean);
 }
 
 // One line that looks like a status bar, or null.
@@ -633,7 +671,7 @@ function latestStatus(memory = getMemory(false), before = null) {
 function statusOneLine(bar) {
     if (!bar) return '';
     if (!bar.raw.includes('\n') && bar.raw.length <= 220) return bar.raw;
-    return [bar.when, bar.place, bar.weather, bar.extra].filter(Boolean).join(' · ').slice(0, 260);
+    return joinUpTo([bar.when, bar.place, bar.weather, bar.extra], ' · ', 260);
 }
 
 // In-story time covered by a set of messages, read from their status bars.
@@ -647,14 +685,14 @@ function statusSpan(indices) {
     if (!whens.length) return '';
     const first = whens[0];
     const last = whens[whens.length - 1];
-    if (first === last) return first.slice(0, 80);
+    if (first === last) return clipAtBreak(first, 80);
     const span = `${first} ~ ${last}`;
     if (span.length <= 80) return span;
     // Too long: keep the dates and drop the clock times.
     const dateOnly = (w) => w.replace(SB_CLOCK, '').replace(/\s+/g, ' ').trim() || w;
     const a = dateOnly(first);
     const b = dateOnly(last);
-    return (a === b ? a : `${a} ~ ${b}`).slice(0, 80);
+    return clipAtBreak(a === b ? a : `${a} ~ ${b}`, 80);
 }
 
 // Status bars of every story message, oldest first, with repeats folded together.

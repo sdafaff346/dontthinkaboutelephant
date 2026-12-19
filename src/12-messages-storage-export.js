@@ -386,7 +386,7 @@ function carryOver(memory) {
         (member.calls || []).forEach(c => { c.first = -1; if (!c.manual) c.last = (c.last ?? 0) - top - 1; });
     });
     if (m.ledger.scene) delete m.ledger.scene.at;
-    Object.assign(m, { cursor: -1, hiddenRanges: [], history: [], opsSinceBackup: 0, tagVersion: 1 });
+    Object.assign(m, { cursor: -1, memoAt: -1, hiddenRanges: [], history: [], opsSinceBackup: 0, tagVersion: 1 });
     return m;
 }
 
@@ -403,7 +403,7 @@ async function saveHandoff() {
 async function applyHandoff(data) {
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
-    await restoreMemory({ ...data.memory, cursor: -1, hiddenRanges: [] }, '이어가기');
+    await restoreMemory({ ...data.memory, cursor: -1, memoAt: -1, hiddenRanges: [] }, '이어가기');
     toastr.success('이전 채팅의 기억을 이어받았어요.', APP_NAME);
     return true;
 }

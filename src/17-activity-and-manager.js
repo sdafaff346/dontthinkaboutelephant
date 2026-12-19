@@ -3,7 +3,7 @@
 const activity = { log: [], last: {}, job: null, progress: '' };
 const ACT_LABELS = {
     inject: '답변 생성', recall: '회상', index: '색인', compress: '압축', auto: '자동 압축', check: '답변 점검',
-    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류', recap: '지난 이야기',
+    compact: '정리', model: '요약 모델', forget: '삭제 반영', wiki: '위키', ask: '질문', error: '오류', recap: '지난 이야기', manager: '기억장',
 };
 
 function logActivity(kind, text, level = 'ok') {
