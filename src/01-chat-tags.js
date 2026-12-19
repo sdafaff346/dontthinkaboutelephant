@@ -509,7 +509,14 @@ function onMessageEdited(id) {
     const owner = ctx().chat[Number(id)]?.extra?.lm_owner;
     if (!owner) return;
     const node = memory.timeline.find(n => n.id === owner);
-    if (edited?.extra) edited.extra.lm_sig = hashString(String(edited.mes ?? ''));
+    // v2.8.10: SillyTavern sends this when the edit box closes even if nothing was changed. A
+    // message whose text is what was summarized keeps its memory as it is.
+    const sig = hashString(String(edited?.mes ?? ''));
+    if (edited?.extra) {
+        const same = edited.extra.lm_sig === sig;
+        edited.extra.lm_sig = sig;
+        if (same) return;
+    }
     if (!node || node.stale) return;
     node.stale = true;
     ctx().saveMetadataDebounced?.();

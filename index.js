@@ -1205,7 +1205,14 @@ function onMessageEdited(id) {
     const owner = ctx().chat[Number(id)]?.extra?.lm_owner;
     if (!owner) return;
     const node = memory.timeline.find(n => n.id === owner);
-    if (edited?.extra) edited.extra.lm_sig = hashString(String(edited.mes ?? ''));
+    // v2.8.10: SillyTavern sends this when the edit box closes even if nothing was changed. A
+    // message whose text is what was summarized keeps its memory as it is.
+    const sig = hashString(String(edited?.mes ?? ''));
+    if (edited?.extra) {
+        const same = edited.extra.lm_sig === sig;
+        edited.extra.lm_sig = sig;
+        if (same) return;
+    }
     if (!node || node.stale) return;
     node.stale = true;
     ctx().saveMetadataDebounced?.();
@@ -11590,7 +11597,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.9';
+const EXT_VERSION = '2.8.10';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
