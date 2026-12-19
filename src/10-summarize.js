@@ -554,6 +554,32 @@ function isSceneBreak(msg) {
     return SCENE_DIVIDER.test(text.slice(0, 200)) || SCENE_SKIP_START.test(text);
 }
 
+// v2.8.11: a story message someone hid (/hide, or another extension hiding old messages to save
+// tokens) before this extension summarized it. SillyTavern's own notices carry an extra.type.
+function othersHidden(msg) {
+    return !!msg?.is_system && !msg.extra?.lm_hidden && !msg.extra?.type && !isQrMessage(msg)
+        && !!String(msg.mes ?? '').trim() && !summaryBodyEmpty(msg);
+}
+
+// The messages a compress of from..to leaves out because someone hid them.
+function hiddenSkipped(from, to) {
+    const { chat } = ctx();
+    const out = [];
+    for (let i = Math.max(0, from); i <= to && i < chat.length; i++) if (othersHidden(chat[i])) out.push(i);
+    return out;
+}
+
+const hiddenNoticed = new Set();
+function noteHiddenSkipped(indices, { auto = false } = {}) {
+    if (!indices.length) return;
+    const list = `#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}`;
+    logActivity('compress', `숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 넣으려면 설정 → 요약 → '숨긴 메시지도 요약하기'`, 'warn');
+    const chatId = ctx().getCurrentChatId?.() ?? '';
+    if (auto && hiddenNoticed.has(chatId)) return;
+    hiddenNoticed.add(chatId);
+    toastr.warning(`다른 확장이나 /hide로 숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 이 메시지는 나중에 다시 보이게 해도 기억에 들어가지 않아요. 같이 요약하려면 설정 → 요약 → '숨긴 메시지도 요약하기'를 켜 주세요.`, APP_NAME, { timeOut: 15000, extendedTimeOut: 8000 });
+}
+
 function planBatches(start, end, { includeHidden = false, noMessageCap = false } = {}) {
     const s = getSettings();
     const { chat } = ctx();
@@ -567,7 +593,7 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
     for (let i = start; i <= end; i++) {
         const msg = chat[i];
         // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
-        if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
+        if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()) || (s.summarizeHidden && othersHidden(msg)))) continue;
         if (summaryBodyEmpty(msg)) continue;
         const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
@@ -1034,6 +1060,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (ok === 2) return startBackgroundCompress({ asked: true });
         if (!ok) return;
     }
+    if (!includeHidden && !s.summarizeHidden) noteHiddenSkipped(hiddenSkipped(batches[0].from, batches[batches.length - 1].to), { auto });
 
     const chatId = ctx().getCurrentChatId();
     busy = true;
@@ -1132,7 +1159,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     keywords: node.keywords,
                     pinned: false,
                     condensed: 0,
-                    includeHidden,
+                    includeHidden: includeHidden || (!!s.summarizeHidden && batch.indices.some(i => othersHidden(ctx().chat[i]))),
                     stale: !!node.stale,
                     starred: !!node.starred,
                     review: node.review || null,

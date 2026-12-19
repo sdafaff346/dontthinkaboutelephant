@@ -469,6 +469,8 @@ function onMessageUpdated(id) {
 function onUserHidMessage(id) {
     const msg = ctx().chat[id];
     if (!msg?.is_system || msg.extra?.lm_hidden || isQrMessage(msg)) return;
+    // v2.8.11: with 숨긴 메시지도 요약하기 on, a re-summary would keep it anyway.
+    if (getSettings().summarizeHidden) return;
     const owner = msg.extra?.lm_owner;
     if (!owner) return;
     const memory = getMemory(false);

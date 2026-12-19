@@ -116,6 +116,7 @@ const defaultSettings = Object.freeze({
     summaryOnlyTags: '',
     summarySkipTags: '',
     hideSummarized: true,
+    summarizeHidden: false,
     memoryBudget: 8000,
     autoCompact: true,
     protectRecent: 4,
@@ -1165,6 +1166,8 @@ function onMessageUpdated(id) {
 function onUserHidMessage(id) {
     const msg = ctx().chat[id];
     if (!msg?.is_system || msg.extra?.lm_hidden || isQrMessage(msg)) return;
+    // v2.8.11: with 숨긴 메시지도 요약하기 on, a re-summary would keep it anyway.
+    if (getSettings().summarizeHidden) return;
     const owner = msg.extra?.lm_owner;
     if (!owner) return;
     const memory = getMemory(false);
@@ -9429,6 +9432,32 @@ function isSceneBreak(msg) {
     return SCENE_DIVIDER.test(text.slice(0, 200)) || SCENE_SKIP_START.test(text);
 }
 
+// v2.8.11: a story message someone hid (/hide, or another extension hiding old messages to save
+// tokens) before this extension summarized it. SillyTavern's own notices carry an extra.type.
+function othersHidden(msg) {
+    return !!msg?.is_system && !msg.extra?.lm_hidden && !msg.extra?.type && !isQrMessage(msg)
+        && !!String(msg.mes ?? '').trim() && !summaryBodyEmpty(msg);
+}
+
+// The messages a compress of from..to leaves out because someone hid them.
+function hiddenSkipped(from, to) {
+    const { chat } = ctx();
+    const out = [];
+    for (let i = Math.max(0, from); i <= to && i < chat.length; i++) if (othersHidden(chat[i])) out.push(i);
+    return out;
+}
+
+const hiddenNoticed = new Set();
+function noteHiddenSkipped(indices, { auto = false } = {}) {
+    if (!indices.length) return;
+    const list = `#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}`;
+    logActivity('compress', `숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 넣으려면 설정 → 요약 → '숨긴 메시지도 요약하기'`, 'warn');
+    const chatId = ctx().getCurrentChatId?.() ?? '';
+    if (auto && hiddenNoticed.has(chatId)) return;
+    hiddenNoticed.add(chatId);
+    toastr.warning(`다른 확장이나 /hide로 숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 이 메시지는 나중에 다시 보이게 해도 기억에 들어가지 않아요. 같이 요약하려면 설정 → 요약 → '숨긴 메시지도 요약하기'를 켜 주세요.`, APP_NAME, { timeOut: 15000, extendedTimeOut: 8000 });
+}
+
 function planBatches(start, end, { includeHidden = false, noMessageCap = false } = {}) {
     const s = getSettings();
     const { chat } = ctx();
@@ -9442,7 +9471,7 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
     for (let i = start; i <= end; i++) {
         const msg = chat[i];
         // Messages this extension hid (kept hidden after a reset or a deleted memory) can be summarized again.
-        if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()))) continue;
+        if (!msg || isQrMessage(msg) || !(isSummarizable(msg) || (msg.extra?.lm_hidden && String(msg.mes ?? '').trim()) || (includeHidden && String(msg.mes ?? '').trim()) || (s.summarizeHidden && othersHidden(msg)))) continue;
         if (summaryBodyEmpty(msg)) continue;
         const line = messageLine(msg, i, { thoughts: true });
         const tokens = estTokens(line);
@@ -9909,6 +9938,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (ok === 2) return startBackgroundCompress({ asked: true });
         if (!ok) return;
     }
+    if (!includeHidden && !s.summarizeHidden) noteHiddenSkipped(hiddenSkipped(batches[0].from, batches[batches.length - 1].to), { auto });
 
     const chatId = ctx().getCurrentChatId();
     busy = true;
@@ -10007,7 +10037,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     keywords: node.keywords,
                     pinned: false,
                     condensed: 0,
-                    includeHidden,
+                    includeHidden: includeHidden || (!!s.summarizeHidden && batch.indices.some(i => othersHidden(ctx().chat[i]))),
                     stale: !!node.stale,
                     starred: !!node.starred,
                     review: node.review || null,
@@ -11597,7 +11627,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.10';
+const EXT_VERSION = '2.8.11';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -13904,6 +13934,7 @@ function settingsHtml() {
           </div>
           ${numberRow('keepRecent', '원문 그대로 남길 최근 메시지', 0, 5000, '추천 20~30. 압축해도 최근 이만큼은 요약하지 않아서 AI가 원문을 그대로 읽어요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_unhide">${icon('undo')}<span>숨긴 메시지 모두 보이기</span></button><span class="lm-hint">이 채팅에서 숨겨진 메시지를 한 번에 다시 보이게 해요. 코끼리가 숨긴 것도, 직접·다른 확장이 숨긴 것도요. 기억은 그대로예요</span></div>
+          ${checkRow('summarizeHidden', '숨긴 메시지도 요약하기 (기본 꺼짐)', '다른 확장이나 /hide로 숨겨진 메시지도 기억에 넣어요. 토큰을 아끼려고 옛 메시지를 숨기는 확장을 같이 쓴다면 켜 주세요. 꺼 두면 숨긴 메시지는 빼고 요약하고, 뺐다고 알려 줘요. 실리태번 안내 메시지는 어느 쪽이든 빼요')}
           ${advanced(`
             ${numberRow('batchTokens', '한 구간 최대 토큰', 1000, 2000000, '요약 모델이 감당하는 만큼 크게 잡으면 호출이 줄어요')}
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}

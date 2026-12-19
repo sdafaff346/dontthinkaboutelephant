@@ -328,6 +328,7 @@ function settingsHtml() {
           </div>
           ${numberRow('keepRecent', '원문 그대로 남길 최근 메시지', 0, 5000, '추천 20~30. 압축해도 최근 이만큼은 요약하지 않아서 AI가 원문을 그대로 읽어요')}
           <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_unhide">${icon('undo')}<span>숨긴 메시지 모두 보이기</span></button><span class="lm-hint">이 채팅에서 숨겨진 메시지를 한 번에 다시 보이게 해요. 코끼리가 숨긴 것도, 직접·다른 확장이 숨긴 것도요. 기억은 그대로예요</span></div>
+          ${checkRow('summarizeHidden', '숨긴 메시지도 요약하기 (기본 꺼짐)', '다른 확장이나 /hide로 숨겨진 메시지도 기억에 넣어요. 토큰을 아끼려고 옛 메시지를 숨기는 확장을 같이 쓴다면 켜 주세요. 꺼 두면 숨긴 메시지는 빼고 요약하고, 뺐다고 알려 줘요. 실리태번 안내 메시지는 어느 쪽이든 빼요')}
           ${advanced(`
             ${numberRow('batchTokens', '한 구간 최대 토큰', 1000, 2000000, '요약 모델이 감당하는 만큼 크게 잡으면 호출이 줄어요')}
             ${numberRow('batchMessages', '한 구간 최대 메시지', 1, 5000)}

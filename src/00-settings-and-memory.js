@@ -116,6 +116,7 @@ const defaultSettings = Object.freeze({
     summaryOnlyTags: '',
     summarySkipTags: '',
     hideSummarized: true,
+    summarizeHidden: false,
     memoryBudget: 8000,
     autoCompact: true,
     protectRecent: 4,
