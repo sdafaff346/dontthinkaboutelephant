@@ -461,6 +461,7 @@ function managerHtml(memory, lazy = null) {
           ${tool('lm_bible', 'download', '스토리 바이블 (.md)', '', '인물·설정·줄거리·타임라인·기록부를 사람이 읽는 문서 하나로 받아요. API를 쓰지 않아요')}
           <hr>
           ${tool('lm_fix_words', 'userpen', '말로 기억 고치기', '', '"지금은 3월이야"처럼 말로 적으면 고칠 곳을 먼저 보여주고, 확인하면 고쳐요')}
+          ${tool('lm_audit', 'shield', '기억 점검해서 고치기', '', '캐릭터 카드·최근 대화와 맞춰 보고 끝난 떡밥, 지난 장면, 카드와 어긋나는 캐해, 잘린 문장을 찾아요. 고칠 곳을 먼저 보여줘요')}
           ${tool('lm_cut', 'scissors', '이 지점 이후 기억 지우기', '', '정한 메시지까지의 기억만 남기고 그 뒤를 요약한 기억을 지워요. 분기한 채팅에 원래 채팅의 뒷이야기가 따라왔을 때')}
           ${tool('lm_align_lang', 'sparkle', '기억을 요약 언어로 맞추기', '', '요약 언어와 다른 말로 적힌 기억을 요약 언어로 옮겨요. 다시 요약하지 않아도 돼요')}
           <hr>
@@ -1343,7 +1344,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_audit, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -1419,6 +1420,11 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_fix_words':
                 await saveThen(async () => {
                     if (await fixMemoryByWords()) openManager();
+                });
+                break;
+            case 'lm_audit':
+                await saveThen(async () => {
+                    if (await auditMemory()) openManager();
                 });
                 break;
             case 'lm_merge':

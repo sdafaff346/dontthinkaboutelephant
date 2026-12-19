@@ -2815,6 +2815,11 @@
 .lm-quick-item svg { width: 18px; height: 18px; flex: 0 0 auto; color: var(--lm-accent-ink, currentColor); }
 .lm-fix-list { display: grid; gap: 6px; margin: 10px 0; text-align: left; }
 .lm-fix-list > div { padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, .12); font-size: 13.5px; line-height: 1.5; word-break: break-word; }
+.lm-audit-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, .12); font-size: 13.5px; line-height: 1.5; word-break: break-word; cursor: pointer; }
+.lm-audit-row input { margin-top: 4px; flex: 0 0 auto; }
+.lm-audit-row > span { min-width: 0; }
+.lm-audit-row small { display: block; margin-top: 2px; }
+.lm-audit-row:has(input:not(:checked)) { opacity: .55; }
 
 /* ---------- forms of address ---------- */
 .lm-root .lm-cast-address { display: grid; gap: 6px; }

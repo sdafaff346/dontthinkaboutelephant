@@ -11728,7 +11728,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.13';
+const EXT_VERSION = '2.8.14';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -16370,6 +16370,7 @@ function managerHtml(memory, lazy = null) {
           ${tool('lm_bible', 'download', '스토리 바이블 (.md)', '', '인물·설정·줄거리·타임라인·기록부를 사람이 읽는 문서 하나로 받아요. API를 쓰지 않아요')}
           <hr>
           ${tool('lm_fix_words', 'userpen', '말로 기억 고치기', '', '"지금은 3월이야"처럼 말로 적으면 고칠 곳을 먼저 보여주고, 확인하면 고쳐요')}
+          ${tool('lm_audit', 'shield', '기억 점검해서 고치기', '', '캐릭터 카드·최근 대화와 맞춰 보고 끝난 떡밥, 지난 장면, 카드와 어긋나는 캐해, 잘린 문장을 찾아요. 고칠 곳을 먼저 보여줘요')}
           ${tool('lm_cut', 'scissors', '이 지점 이후 기억 지우기', '', '정한 메시지까지의 기억만 남기고 그 뒤를 요약한 기억을 지워요. 분기한 채팅에 원래 채팅의 뒷이야기가 따라왔을 때')}
           ${tool('lm_align_lang', 'sparkle', '기억을 요약 언어로 맞추기', '', '요약 언어와 다른 말로 적힌 기억을 요약 언어로 옮겨요. 다시 요약하지 않아도 돼요')}
           <hr>
@@ -17252,7 +17253,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_bible, #lm_fix_words, #lm_audit, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -17328,6 +17329,11 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_fix_words':
                 await saveThen(async () => {
                     if (await fixMemoryByWords()) openManager();
+                });
+                break;
+            case 'lm_audit':
+                await saveThen(async () => {
+                    if (await auditMemory()) openManager();
                 });
                 break;
             case 'lm_merge':
@@ -22045,6 +22051,7 @@ function registerCommands() {
         callback: async (_args, value) => (await fn(String(value ?? '').trim())) ?? '',
         helpString: `<div>코끼리를 생각하지마: ${help}</div>`,
     }));
+    simple('lm-audit', '기억을 캐릭터 카드·최근 대화와 맞춰 보고 틀리거나 낡은 곳을 찾아 고칩니다. 고칠 곳을 먼저 보여줘요.', async () => { await auditMemory(); return ''; });
     simple('lm-fix', '말로 기억을 고칩니다. 예: <code>/lm-fix 지금은 3월이야</code>. 고칠 곳을 먼저 보여주고 확인하면 고쳐요.', async (v) => { await fixMemoryByWords(v); return ''; });
     simple('lm-bible', '인물·설정·줄거리·타임라인·기록부를 스토리 바이블(.md)로 내려받습니다.', () => { downloadStoryBible(); return ''; });
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
@@ -22450,6 +22457,214 @@ async function fixMemoryByWords(request) {
     updateStatus();
     logActivity('edit', `말로 고치기: ${request.slice(0, 60)} · ${n}곳`);
     toastr.success(`${n}곳을 고쳤어요.`, '기억 고치기');
+    return true;
+}
+
+// ---------------------------------------------------------------- check the memory and fix it (v2.8.14)
+// A memory written long ago (or by a weaker model) keeps old mistakes: threads that already
+// ended, a scene from many messages back, a character note the card contradicts, the same fact
+// twice, sentences cut off in the middle. Here the model reads the memory next to the card and
+// the latest messages and suggests fixes with the same edits as "말로 기억 고치기"; the user
+// ticks the ones to keep. The timeline is checked only when asked, a few episodes per call.
+const AUDIT_TIMELINE_CHARS = 24000;
+const AUDIT_MAX_OPS = 25;
+
+function auditRecentText(limit = 9000) {
+    const { chat, name1 } = ctx();
+    const lines = [];
+    let used = 0;
+    for (let i = (chat || []).length - 1; i >= 0 && used < limit; i--) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const t = stripMessage(m.mes).replace(/\s+/g, ' ').trim().slice(0, 700);
+        if (!t) continue;
+        const line = `#${i} ${m.is_user ? name1 : m.name}: ${t}`;
+        lines.unshift(line);
+        used += line.length;
+    }
+    return lines.join('\n');
+}
+
+function auditTimelineIds(memory) {
+    return new Map(memory.timeline.map((n, i) => [`E${i + 1}`, n]));
+}
+
+// The pieces to send: the main memory first, then the timeline in parts when asked.
+function auditParts(memory, { withTimeline = false } = {}) {
+    let cards = [];
+    try { cards = cardCharacters(); } catch { cards = []; }
+    const card = cards.map(c => `<character_card name="${esc(c.name)}">\n${String(c.text || '').slice(0, 6000)}\n</character_card>`).join('\n');
+    const recent = `<latest_messages>\n${auditRecentText() || '(none)'}\n</latest_messages>`;
+    const cast = (memory.cast || []).map(m => `- ${m.name}${m.aliases?.length ? ` (also: ${m.aliases.join(', ')})` : ''}: ${m.core || '(empty)'}${m.speech ? ` | speech: ${m.speech}` : ''}`).join('\n');
+    const parts = [{
+        kind: 'main',
+        label: '기록부·장면·캐릭터·지금까지의 이야기',
+        text: [
+            card,
+            memory.saga?.text && `<story_so_far>\n${memory.saga.text}\n</story_so_far>`,
+            `<ledger>\n${ledgerText(memory.ledger) || '(empty)'}\n</ledger>`,
+            `<cast>\n${cast || '(empty)'}\n</cast>`,
+            recent,
+        ].filter(Boolean).join('\n\n'),
+    }];
+    if (withTimeline && memory.timeline.length) {
+        const names = (memory.cast || []).map(m => m.name).join(', ');
+        let chunk = [];
+        let size = 0;
+        const flush = () => {
+            if (!chunk.length) return;
+            parts.push({
+                kind: 'timeline',
+                label: `타임라인 ${chunk[0].id}~${chunk[chunk.length - 1].id}`,
+                text: [names && `<names_in_use>${names}</names_in_use>`, `<timeline>\n${chunk.map(x => x.text).join('\n\n')}\n</timeline>`].filter(Boolean).join('\n\n'),
+            });
+            chunk = [];
+            size = 0;
+        };
+        memory.timeline.forEach((n, i) => {
+            const text = `[E${i + 1}] ${n.title}${n.when ? ` (in-story: ${n.when})` : ''} · ${rangeLabel(n.from, n.to)}\n${n.text}`;
+            if (size && size + text.length > AUDIT_TIMELINE_CHARS) flush();
+            chunk.push({ id: `E${i + 1}`, text });
+            size += text.length;
+        });
+        flush();
+    }
+    return parts;
+}
+
+function auditSystemPrompt(kind) {
+    const look = kind === 'timeline'
+        ? `Look only for these problems in the timeline notes:
+- a sentence cut off in the middle, or a note that ends mid-word;
+- raw status-bar or interface text copied into a note (field labels, ◆ separators, numbers of a game panel);
+- a person written with a different name from <names_in_use> (another script or spelling of the same person);
+- text in a different language from the rest of the notes.`
+        : `Look only for these problems:
+- threads, promises or plans that the latest messages or the story so far show are finished, but are still open (close them);
+- the current situation (time, place, who is present, mood) that the latest messages contradict;
+- relations, addresses or feelings that the latest messages show have changed;
+- a cast description that contradicts the character card on a hard fact (family, age, past events); the card wins;
+- the same fact written twice under different keys (delete the weaker one);
+- relative times ("tomorrow", "in three days") with nothing saying from when: rewrite them with the in-story day they mean, or leave them;
+- a sentence cut off in the middle, or raw status-bar text in a note.`;
+    return `You check a story's memory notes for mistakes and suggest small fixes. The character card and the latest messages are the truth; the notes may be old.
+${look}
+Do not rewrite notes for style, do not add new facts, do not shorten anything that is correct, and never guess. When unsure, leave it.
+Reply with:
+<changes>
+[JSON array, at most ${AUDIT_MAX_OPS} items]
+</changes>
+<note>one short sentence to the user, in Korean: what you found, or that nothing needs fixing</note>
+
+Every item has "why": one short Korean sentence saying what was wrong and where you saw it (for example "#812에서 약속을 지켰음").
+Operations:
+${kind === 'timeline' ? '' : `{"op":"scene","time":"...","place":"...","present":"...","mood":"...","why":"..."} (only the fields that change)
+{"op":"set","cat":"character|relation|thread|item|fact|note","key":"<existing key>","value":"<complete corrected fact>","why":"..."}
+{"op":"close","cat":"thread","key":"...","why":"..."}
+{"op":"delete","cat":"...","key":"...","why":"..."}
+{"op":"saga","find":"<exact text from story_so_far>","replace":"<corrected text>","why":"..."}
+{"op":"cast","name":"...","core":"<full corrected description>","why":"..."}
+`}{"op":"episode","id":"E3","text":"<the full corrected note>","why":"..."}${kind === 'timeline' ? '' : ' (only if a timeline note is shown)'}
+
+Rules:
+- Use keys, ids and names exactly as they appear in the memory.
+- A replacement keeps the language and style of the existing notes and every detail that was right.
+- If nothing needs fixing, return [] and say so in <note>.`;
+}
+
+function parseAuditOps(out, kind) {
+    const allowed = kind === 'timeline' ? ['episode'] : FIX_KINDS;
+    return (parseJsonLenient(extractTag(out, 'changes') || '') || [])
+        .filter(o => o && typeof o === 'object')
+        .map(o => ({ ...o, op: String(o.op || '').toLowerCase() === 'scene' ? 'scene' : (FIX_KINDS.includes(String(o.op || '').toLowerCase()) ? String(o.op).toLowerCase() : ledgerOpKind(o.op)) }))
+        .filter(o => allowed.includes(o.op))
+        .slice(0, AUDIT_MAX_OPS);
+}
+
+// Shows the found fixes with a box each (all ticked) and returns the ones left ticked.
+async function pickAuditFixes(items, notes) {
+    const picked = new Set(items.map((_, i) => i));
+    const onChange = (event) => {
+        const box = event.target?.closest?.('[data-audit-i]');
+        if (!box) return;
+        const i = Number(box.dataset.auditI);
+        if (box.checked) picked.add(i); else picked.delete(i);
+    };
+    document.addEventListener('change', onChange, true);
+    try {
+        const body = `${notes.length ? `<p>${notes.map(esc).join('<br>')}</p>` : ''}<div class="lm-fix-list lm-audit-list">${items.map((x, i) => `<label class="lm-audit-row"><input type="checkbox" data-audit-i="${i}" checked><span>${x.line}${x.why ? `<small class="lm-hint">${esc(x.why)}</small>` : ''}</span></label>`).join('')}</div><p class="lm-hint">체크한 것만 고쳐요. 고친 뒤에도 되돌리기로 돌아갈 수 있어요.</p>`;
+        const ok = await lmConfirm(`고칠 곳 ${items.length}개를 찾았어요`, body, { okButton: '체크한 것 고치기', cancelButton: '그만두기', wide: true });
+        return ok ? items.filter((_, i) => picked.has(i)) : null;
+    } finally {
+        document.removeEventListener('change', onChange, true);
+    }
+}
+
+async function auditMemory() {
+    if (!hasChat()) { toastr.info('채팅을 먼저 열어 주세요.'); return false; }
+    const memory = getMemory(false);
+    if (!memory || (memory.cursor < 0 && !memory.ledger.entries.length)) { toastr.info('아직 점검할 기억이 없어요. 먼저 압축해 주세요.'); return false; }
+    if (busy) { toastr.info('다른 작업이 끝난 뒤에 다시 해 주세요.'); return false; }
+    const mainParts = auditParts(memory);
+    const allParts = auditParts(memory, { withTimeline: true });
+    const tlParts = allParts.length - 1;
+    const tokens = (list) => list.reduce((n, x) => n + estTokens(x.text) + 900, 0);
+    let withTimeline = false;
+    const onChange = (event) => { if (event.target?.id === 'lm_audit_tl') withTimeline = event.target.checked; };
+    document.addEventListener('change', onChange, true);
+    let go;
+    try {
+        go = await lmConfirm('기억 점검해서 고치기',
+            `<p>요약 모델이 지금 기억을 캐릭터 카드·최근 대화와 맞춰 보고, 틀리거나 낡은 곳을 찾아요. <b>바로 고치지 않고</b> 고칠 곳을 먼저 보여줘요.</p>
+<p class="lm-hint">찾는 것: 이미 끝났는데 열려 있는 떡밥 · 지난 장면 · 바뀐 관계·호칭 · 카드와 어긋나는 캐해 · 같은 내용 두 번 · 기준 없는 "내일" · 중간에 잘린 문장</p>
+<p>기본 점검: 모델 호출 <b>1번</b> (약 ${tokens(mainParts).toLocaleString()} 토큰)</p>
+${tlParts ? `<label class="checkbox_label"><input type="checkbox" id="lm_audit_tl"> 타임라인 요약 ${memory.timeline.length}개도 점검 (+${tlParts}번, 약 ${tokens(allParts.slice(1)).toLocaleString()} 토큰)</label><p class="lm-hint">잘린 문장, 상태창 글, 다른 표기의 이름을 찾아요. 예전 모델로 요약한 채팅이면 켜 보세요.</p>` : ''}`,
+            { okButton: '점검 시작', cancelButton: '그만두기' });
+    } finally {
+        document.removeEventListener('change', onChange, true);
+    }
+    if (!go) return false;
+    const parts = withTimeline ? allParts : mainParts;
+    const ids = auditTimelineIds(memory);
+    const items = [];
+    const notes = [];
+    try {
+        for (let i = 0; i < parts.length; i++) {
+            setProgress(parts.length > 1 ? `기억 점검 ${i + 1}/${parts.length}` : '기억 점검 중…');
+            const part = parts[i];
+            const out = await callModel(auditSystemPrompt(part.kind), part.text, { task: 'tidy', retries: 1 });
+            const note = cleanOutput(extractTag(out, 'note') || '').trim();
+            const ops = parseAuditOps(out, part.kind);
+            if (note && (ops.length || parts.length === 1)) notes.push(parts.length > 1 ? `${part.label}: ${note}` : note);
+            for (const op of ops) {
+                const line = describeFix(op, memory, ids);
+                if (line) items.push({ op, line, why: String(op.why || '').trim().slice(0, 200) });
+            }
+        }
+    } catch (err) {
+        setProgress('');
+        toastr.error(esc(err.message || String(err)), '기억 점검 실패');
+        if (!items.length) return false;
+    }
+    setProgress('');
+    if (!items.length) {
+        toastr.success(esc(notes[0] || '고칠 곳을 찾지 못했어요.'), '기억 점검', { timeOut: 10000 });
+        logActivity('edit', `기억 점검: 고칠 곳 없음 (${parts.length}번 호출)`);
+        return false;
+    }
+    const chosen = await pickAuditFixes(items, notes);
+    if (!chosen?.length) return false;
+    const fresh = getMemory(false);
+    if (fresh !== memory) { toastr.warning('그 사이 채팅이 바뀌어서 고치지 않았어요.'); return false; }
+    pushHistory(memory, '기억 점검해서 고치기');
+    const n = applyFix(memory, chosen.map(x => x.op), ids);
+    memory.rev = (memory.rev || 0) + 1;
+    await persistChat();
+    refreshInjection();
+    updateStatus();
+    syncAfter();
+    logActivity('edit', `기억 점검: ${items.length}곳 찾음 · ${n}곳 고침 (${parts.length}번 호출)`);
+    toastr.success(`${n}곳을 고쳤어요.`, '기억 점검');
     return true;
 }
 
