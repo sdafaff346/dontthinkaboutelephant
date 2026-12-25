@@ -1,0 +1,376 @@
+// ---------------------------------------------------------------- slash commands
+
+function registerCommands() {
+    const { SlashCommandParser, SlashCommand, SlashCommandNamedArgument, SlashCommandArgument, ARGUMENT_TYPE } = ctx();
+    if (!SlashCommandParser || !SlashCommand) return;
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-compress',
+        callback: async (args) => {
+            const to = String(args.to ?? '').trim();
+            if (to) await runCompressUpTo(/^\d+$/.test(to) ? Number(to) : NaN);
+            else await runCompress({ all: String(args.all) === 'true' });
+            return '';
+        },
+        namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({
+                name: 'to',
+                description: 'summarize up to this message number as one episode (ignores the keep-recent and batch-size settings)',
+                typeList: [ARGUMENT_TYPE.NUMBER],
+            }),
+            SlashCommandNamedArgument.fromProps({
+                name: 'all',
+                description: 'summarize every remaining message in several passes',
+                typeList: [ARGUMENT_TYPE.BOOLEAN],
+                defaultValue: 'false',
+                enumList: ['true', 'false'],
+            }),
+        ],
+        helpString: '<div>코끼리를 생각하지마: 미요약 메시지를 요약해 기억에 저장합니다. <code>/lm-compress all=true</code> 로 남은 전부를 처리합니다. <code>/lm-compress to=120</code> 은 #120까지를 에피소드 하나로 요약해요(최근 메시지 남기기·구간 크기 설정은 이번만 건너뜀).</div>',
+    }));
+    const simple = (name, help, fn) => SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name,
+        callback: async (_args, value) => (await fn(String(value ?? '').trim())) ?? '',
+        helpString: `<div>코끼리를 생각하지마: ${help}</div>`,
+    }));
+    simple('lm-audit', '기억을 캐릭터 카드·최근 대화와 맞춰 보고 틀리거나 낡은 곳을 찾아 고칩니다. 고칠 곳을 먼저 보여줘요.', async () => { await auditMemory(); return ''; });
+    simple('lm-fix', '말로 기억을 고칩니다. 예: <code>/lm-fix 지금은 3월이야</code>. 고칠 곳을 먼저 보여주고 확인하면 고쳐요.', async (v) => { await fixMemoryByWords(v); return ''; });
+    simple('lm-storydoc', '인물·설정·줄거리·타임라인·기록부를 이야기 정리본(.md)으로 내려받습니다.', () => { downloadStoryDoc(); return ''; });
+    simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
+    simple('lm-compress-bg', '지금 채팅을 백그라운드에서 압축합니다. 시작한 뒤 다른 채팅으로 가도 계속돼요.', async () => { await startBackgroundCompress(); return ''; });
+    simple('lm-injected', '지난 답변에 넣은 기억(핵심 기억, 현재 상태, 관련 옛 기억과 고른 이유)과 다음 답변 미리보기를 엽니다.', async () => { await openPeek(); return ''; });
+    simple('lm-recall', '다음 답변에 넣을 기억을 직접 골라요. 예: <code>/lm-recall 반지</code>(바로 검색), <code>/lm-recall clear</code>(예약 모두 풀기). 답변을 받고 다음 메시지를 보내면 예약이 저절로 풀려요.', async (v) => {
+        if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return ''; }
+        if (/^(clear|off|풀기|해제)$/i.test(v)) { clearPicks(); return ''; }
+        await openRecallPicker(v);
+        return '';
+    });
+    simple('lm-address', '누가 누구를 뭐라고 부르는지 호칭표를 엽니다.', () => { openAddressTable(); return ''; });
+    simple('lm-chronicle', '작중 시간 순서로 묶은 연표를 엽니다.', () => { openChronicle(); return ''; });
+    simple('lm-status', '답변에서 읽은 상태창 기록을 엽니다.', () => { openStatusHistory(); return ''; });
+    simple('lm-status-detect', '이 채팅의 상태창 모양을 자동으로 찾고, 고르면 이 채팅에 고정합니다.', () => { openStatusDetect(); return ''; });
+    simple('lm-relations', '기록부의 관계 항목으로 인물 관계도를 그립니다.', () => { openRelationMap(); return ''; });
+    simple('lm-locker', '물건과 이야기 속 편지·문자를 사람별로 모아 둔 사물함을 엽니다.', () => { openLocker(); return ''; });
+    simple('lm-merge', '다른 채팅이나 파일의 기억을 지금 기억에 합칩니다.', async () => { await openMerge(); return ''; });
+    simple('lm-compare', '같은 대화를 두 지시문 방식으로 요약해 비교합니다.', async () => { await compareStyles(); return ''; });
+    simple('lm-verify', '요약·사건·기록부를 원본과 대조해서 틀린 곳을 찾습니다. <code>/lm-verify 5</code>(최근 5개), <code>/lm-verify unchecked</code>(아직 안 한 것), <code>flagged</code>(확인할 곳이 있는 것만), <code>chapters</code>, <code>all</code>, 끝에 <code>quick</code>을 붙이면 API 없이 이름·숫자만 봐요.', async (v) => {
+        const words = String(v || '').toLowerCase().split(/\s+/).filter(Boolean);
+        const localOnly = words.includes('quick') || words.includes('local');
+        const scope = ['unchecked', 'flagged', 'chapters', 'all'].find(w => words.includes(w)) || 'recent';
+        const num = words.find(w => /^\d+$/.test(w));
+        await runVerify({ scope, localOnly, last: clampInt(num, 1, 50, 3) });
+        return '';
+    });
+    simple('lm-recap', '기억에 있는 지난 이야기(지금까지의 이야기 마지막 부분, 최근 장면, 안 풀린 일)를 팝업으로 봅니다. API를 쓰지 않아요.', async () => { await maybeAwayRecap({ force: true }); return ''; });
+    simple('lm-diag', '버그 제보용 진단 정보(버전·설정·개수·최근 오류, 이야기 내용·이름·키 제외)를 복사하고 보여줍니다.', async () => openDiagnostics());
+    simple('lm-estimate', '남은 메시지를 전부 압축할 때 드는 API 호출 수와 토큰을 어림합니다.', () => {
+        const est = estimateRemaining();
+        if (!est) return '';
+        const text = est.count ? `#${est.start}~#${est.end} (${est.count}개, ${est.batches}구간) · ${estimateText(est)}` : '압축할 메시지가 없어요.';
+        toastr.info(text, `${APP_NAME} · 비용 예측`, { timeOut: 10000 });
+        return text;
+    });
+    simple('lm-star', '메시지를 중요 장면으로 표시하거나 해제합니다. 번호가 없으면 마지막 메시지예요.', async (v) => {
+        const id = v === '' ? ctx().chat.length - 1 : clampInt(v, 0, ctx().chat.length - 1, -1);
+        if (id >= 0) await toggleStar(id);
+        return '';
+    });
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-compact',
+        callback: async () => {
+            await runCompact();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 덜 중요한 기억부터 압축하고 오래된 기억을 챕터·줄거리로 합칩니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-unhide',
+        callback: async (_args, value) => {
+            const v = String(value || '').trim();
+            await runUnhideAll(['all', 'ours', 'others'].includes(v) ? { scope: v } : {});
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 이 채팅에서 숨겨진 메시지를 모두 다시 보이게 합니다(코끼리가 숨긴 것 + 직접·다른 확장이 숨긴 것). 기억은 그대로예요. <code>/lm-unhide ours</code>는 코끼리가 숨긴 것만, <code>/lm-unhide others</code>는 그 밖의 것만.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-cut',
+        callback: async (_args, value) => {
+            // Only a plain message number counts: "abc" used to read as #0 and "120-149" as #120149.
+            const raw = String(value || '').trim();
+            if (raw && !/^#?\d+$/.test(raw)) {
+                toastr.warning('메시지 번호를 숫자 하나로 적어 주세요. 예: /lm-cut 149', APP_NAME);
+                return '';
+            }
+            await runCutMemory(raw ? { cut: Number(raw.replace('#', '')) + 1 } : {});
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 지정한 메시지까지의 기억만 남기고 그 뒤를 요약한 기억을 지웁니다. <code>/lm-cut 149</code>는 #149까지 남겨요. 번호 없이 쓰면 물어봐요. 분기한 채팅에 원래 채팅의 뒷이야기 기억이 따라왔을 때 써요.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-undo',
+        callback: async () => {
+            await runUndo();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 마지막 기억 작업을 되돌립니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-manager',
+        callback: async () => {
+            await openManager();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 코끼리의 기억장을 엽니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-stop',
+        callback: () => {
+            runStop();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 진행 중인 요약/정리를 중지합니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-search',
+        callback: async (_args, value) => {
+            const query = String(value || '').trim();
+            if (!query) {
+                toastr.info('찾을 말을 함께 적어 주세요. 예: /lm-search 반지 | /echo', APP_NAME);
+                return '';
+            }
+            const { results } = await runSearch(query);
+            return recallText(results) || '(no results)';
+        },
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({
+                description: 'search text',
+                typeList: [ARGUMENT_TYPE.STRING],
+                isRequired: true,
+            }),
+        ],
+        returns: 'recalled memories for the search text',
+        helpString: '<div>코끼리를 생각하지마: 기억에서 관련 장면을 검색합니다. 예: <code>/lm-search 반지 | /echo</code></div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-reindex',
+        callback: async () => {
+            await syncVectors({ notify: true, full: true });
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 숨긴 메시지까지 포함해 검색 색인을 맞춥니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-ask',
+        callback: async (_args, value) => {
+            const question = String(value || '').trim();
+            if (!question) {
+                toastr.info('물어볼 내용을 함께 적어 주세요. 예: /lm-ask 처음 만난 게 언제지?', APP_NAME);
+                return '';
+            }
+            if (!hasChat()) return '';
+            const { answer } = await askMemory(question);
+            // Typed on its own the command's result goes nowhere, so show it too.
+            if (answer) toastr.info(esc(answer).replace(/\n/g, '<br>'), `${APP_NAME} · ${esc(question).slice(0, 40)}`, { timeOut: 20000, extendedTimeOut: 10000, closeButton: true, escapeHtml: false });
+            return answer;
+        },
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({ description: 'question about the story', typeList: [ARGUMENT_TYPE.STRING], isRequired: true }),
+        ],
+        returns: 'the answer',
+        helpString: '<div>코끼리를 생각하지마: 지금까지의 이야기에 대해 물어봅니다. 답은 알림으로 보여 주고, 다음 명령으로도 넘겨요. 예: <code>/lm-ask 깡이랑 처음 만난 게 언제야?</code></div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-memtest',
+        callback: async () => { if (hasChat()) await openMemTest(); return ''; },
+        helpString: '<div>코끼리를 생각하지마: 기억력 시험 창을 열어요. 옛 대화로 문제를 내고 기억만으로 맞혀서 점수를 매겨요.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-wiki',
+        callback: async () => {
+            await buildWiki();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 기억을 위키로 정리합니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-voice',
+        callback: async () => {
+            await harvestVoices();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 숨겨진 원본 대사에서 캐릭터 말투와 대사 샘플을 다시 모읍니다.</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-tidy-cast',
+        callback: async () => {
+            await cleanCharacterEntries();
+            return '';
+        },
+        helpString: '<div>코끼리를 생각하지마: 기록부 인물 항목에서 성격을 새로 규정한 표현을 걷어냅니다 (미리보기 후 적용).</div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-autoindex',
+        callback: (_args, value) => {
+            const s = getSettings();
+            const v = String(value || '').trim().toLowerCase();
+            setAutoIndex(v === 'on' ? true : v === 'off' ? false : !s.autoIndex);
+            return s.autoIndex ? 'on' : 'off';
+        },
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({ description: 'on, off, or empty to toggle', typeList: [ARGUMENT_TYPE.STRING], isRequired: false, enumList: ['on', 'off'] }),
+        ],
+        helpString: '<div>코끼리를 생각하지마: 자동 색인을 켜거나 끕니다. 예: <code>/lm-autoindex off</code></div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-auto',
+        callback: (_args, value) => {
+            const s = getSettings();
+            const v = String(value || '').trim().toLowerCase();
+            if (v && v !== 'on' && v !== 'off') {
+                toastr.warning('on 또는 off로 적어 주세요. 비워 두면 켜기/끄기를 바꿔요.', APP_NAME);
+                return s.autoCompress ? 'on' : 'off';
+            }
+            setAutoCompress(v === 'on' ? true : v === 'off' ? false : !s.autoCompress);
+            return s.autoCompress ? 'on' : 'off';
+        },
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({ description: 'on, off, or empty to toggle', typeList: [ARGUMENT_TYPE.STRING], isRequired: false, enumList: ['on', 'off'] }),
+        ],
+        helpString: '<div>코끼리를 생각하지마: 자동 압축을 켜거나 끕니다. 예: <code>/lm-auto on</code></div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-remember',
+        callback: async (_args, value) => {
+            const text = String(value || '').trim();
+            if (!text) {
+                toastr.info('꼭 기억할 내용을 함께 적어 주세요. 예: /lm-remember 린은 고양이를 무서워한다', APP_NAME);
+                return '';
+            }
+            if (!hasChat()) return '';
+            await saveMustRemember(text, { label: '기억에 새기기' });
+            return '';
+        },
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({ description: 'text to always remember', typeList: [ARGUMENT_TYPE.STRING], isRequired: true }),
+        ],
+        helpString: '<div>코끼리를 생각하지마: "꼭 기억할 것"에 내용을 새깁니다. 예: <code>/lm-remember 레온은 고양이 알레르기가 있다</code></div>',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lm-show',
+        callback: () => buildMemoryText(getMemory(false)) || '(no memory)',
+        returns: 'the memory text that is injected into the prompt',
+        helpString: '<div>코끼리를 생각하지마: 현재 주입되는 기억 텍스트를 반환합니다. 예: <code>/lm-show | /echo</code></div>',
+    }));
+}
+
+// ---------------------------------------------------------------- wand menu
+
+function setAutoCompress(on) {
+    const s = getSettings();
+    s.autoCompress = !!on;
+    ctx().saveSettingsDebounced();
+    syncSettingInputs();
+    renderLive();
+    toastr.info(`자동 압축을 ${s.autoCompress ? `켰어요. 미요약이 ${s.autoCompressAt}개 쌓이면 알아서 압축해요` : '껐어요'}.`, APP_NAME);
+    if (s.autoCompress) maybeAutoCompress();
+}
+
+function setAutoIndex(on) {
+    const s = getSettings();
+    s.autoIndex = !!on;
+    ctx().saveSettingsDebounced();
+    syncSettingInputs();
+    renderLive();
+    toastr.info(s.autoIndex
+        ? '자동 색인을 켰어요. 기억이 바뀔 때마다 알아서 색인을 맞춰요.'
+        : '자동 색인을 껐어요. 회상 탭의 "전체 색인"을 누를 때만 색인해요. 이미 만든 색인으로 검색은 계속돼요.', APP_NAME);
+    if (s.autoIndex && hasChat()) syncAfter();
+}
+
+// ---------------------------------------------------------------- bring in an old summary
+// For people coming from another memory extension or a summary kept by hand: paste it, say
+// which message it covers up to, and the memory carries on from there.
+async function importOldSummary({ text = null, upTo = null } = {}) {
+    if (!hasChat()) { toastr.info('채팅을 먼저 열어 주세요.'); return false; }
+    const memory = getMemory(true);
+    if (memory.cursor >= 0 || memory.timeline.length || memory.saga?.text) {
+        { toastr.warning('이 채팅에는 이미 기억이 있어요. 예전 요약 가져오기는 아직 요약하지 않은 채팅에서만 쓸 수 있어요. 기억장 → 더보기 → 초기화로 비운 뒤에 다시 해 주세요.', '예전 요약 가져오기', { timeOut: 12000 }); return false; }
+    }
+    const last = ctx().chat.length - 1;
+    if (text === null) {
+        text = await lmInput('예전 요약 가져오기', '<p>다른 확장이나 로어북·메모장에 적어 둔 줄거리 요약을 붙여넣어 주세요. "지금까지의 이야기"로 들어가고, 그 다음부터 코끼리가 이어서 요약해요.</p>', '', { rows: 10, wide: true });
+        if (!text || !String(text).trim()) return false;
+    }
+    if (upTo === null) {
+        const v = await lmInput('어디까지의 요약인가요?', `<p>이 요약이 몇 번 메시지까지의 이야기인지 적어 주세요. (0~${last})</p><p class="lm-hint">그 메시지까지는 다시 요약하지 않아요. 잘 모르겠으면 조금 앞 번호를 적는 게 안전해요.</p>`, String(Math.max(0, last - getSettings().keepRecent)));
+        if (v === null || v === false || v === '') return false;
+        upTo = clampInt(v, 0, last, -1);
+        if (upTo < 0) { toastr.warning('번호를 다시 확인해 주세요.'); return false; }
+    }
+    pushHistory(memory, '예전 요약 가져오기');
+    memory.saga = { text: String(text).trim(), coversTo: upTo };
+    memory.cursor = upTo;
+    tagMessages(rangeIndices(0, upTo), SAGA_OWNER);
+    if (getSettings().hideSummarized) {
+        const toHide = rangeIndices(0, upTo).filter(i => ctx().chat[i] && !ctx().chat[i].is_system);
+        setHidden(toHide, true);
+        for (const i of toHide) {
+            memory.hiddenRanges = addRange(memory.hiddenRanges, i, i);
+            ctx().chat[i].extra.lm_hidden = true;
+        }
+    }
+    await persistChat();
+    refreshInjection();
+    updateStatus();
+    logActivity('compress', `예전 요약을 #0~#${upTo}의 "지금까지의 이야기"로 가져왔어요`);
+    toastr.success(`#0~#${upTo}의 지금까지의 이야기로 넣었어요. #${upTo + 1}부터 이어서 요약해요.`, '예전 요약 가져오기', { timeOut: 10000 });
+    return true;
+}
+
+// ---------------------------------------------------------------- story document (이야기 정리본)
+// Everything in one document people can read, share or paste elsewhere. No model call.
+function storyDocMarkdown(memory) {
+    const c = ctx();
+    const out = [`# ${c.name2 || 'Story'} · 이야기 정리본`, '', `_${new Date().toLocaleString()} · #0~#${Math.max(memory.cursor, 0)}까지의 기억_`, ''];
+    const ft = frameText(memory.frame);
+    if (ft) out.push('## 작품 설정', '', ft, '');
+    if (memory.cast?.length) {
+        out.push('## 인물', '');
+        for (const m of memory.cast) {
+            out.push(`### ${m.name}${m.aliases?.length ? ` (${m.aliases.join(', ')})` : ''}`, '');
+            if (m.core) out.push(m.core, '');
+            if (m.speech) out.push(`- 말투: ${m.speech}`);
+            if (m.self) out.push(`- 자기를 부르는 말: ${m.self}`);
+            for (const c of m.calls || []) out.push(`- ${c.to}에게: ${c.term}${c.note ? ` (${c.note})` : ''}`);
+            for (const q of (m.quotes || []).slice(0, 3)) out.push(`- ❝${typeof q === 'string' ? q : q.text}❞`);
+            out.push('');
+        }
+    }
+    const facts = memory.canon?.facts || [];
+    if (facts.length) out.push('## 핵심 사실', '', ...facts.map(f => `- ${typeof f === 'string' ? f : f.text}`), '');
+    if (memory.saga?.text) out.push('## 지금까지의 이야기', '', memory.saga.text, '');
+    if (memory.timeline.length) {
+        out.push('## 타임라인', '');
+        for (const n of memory.timeline) {
+            out.push(`### ${n.title}`, '', `_${rangeLabel(n.from, n.to)}${n.when ? ` · 작중 ${n.when}` : ''}_`, '', n.text, '');
+        }
+    }
+    const cats = { relation: '관계', character: '인물 상태', thread: '열린 일·약속', fact: '설정·비밀', item: '물건', note: '꼭 기억할 메모', divergence: '원작과 다른 점' };
+    const sc = memory.ledger.scene || {};
+    const scene = [sc.time, sc.place, sc.present && `함께: ${sc.present}`, sc.mood].filter(Boolean).join(' · ');
+    if (scene) out.push('## 마지막 장면', '', scene, '');
+    for (const [cat, label] of Object.entries(cats)) {
+        const list = memory.ledger.entries.filter(e => e.cat === cat && e.status !== 'closed');
+        if (!list.length) continue;
+        out.push(`## ${label}`, '', ...list.map(e => `- **${e.key}**${e.label ? ` [${e.label}]` : ''}: ${e.value}${e.knownBy?.length ? ` _(아는 사람: ${e.knownBy.join(', ')})_` : ''}`), '');
+    }
+    const hooks = (memory.hooks || []).filter(h => h.status === 'open');
+    if (hooks.length) out.push('## 아직 풀리지 않은 복선', '', ...hooks.map(h => `- ${h.text}`), '');
+    if (memory.shifts?.length) out.push('## 관계·감정 변화', '', ...memory.shifts.slice(-40).map(x => `- ${x.who}${x.toward ? ` → ${x.toward}` : ''}: ${x.before ? `${x.before} → ` : ''}${x.after}${x.why ? ` (${x.why})` : ''}`), '');
+    return out.join('\n');
+}
+
+function downloadStoryDoc(memory = getMemory(false)) {
+    if (!memory || (memory.cursor < 0 && !memory.ledger.entries.length)) { toastr.info('아직 기억이 없어요.'); return false; }
+    downloadFile(`elephant-story-${fileSafe(ctx().getCurrentChatId())}.md`, storyDocMarkdown(memory), 'text/markdown');
+}
+

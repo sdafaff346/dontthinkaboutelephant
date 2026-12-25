@@ -1,0 +1,12 @@
+{
+    "display_name": "코끼리를 생각하지마",
+    "loading_order": 100,
+    "dependencies": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "KKANG000",
+    "version": "2.8.25",
+    "homePage": "https://github.com/sdafaff346/dontthinkaboutelephant.git",
+    "auto_update": false,
+    "generate_interceptor": "longMemoryInterceptor"
+}
