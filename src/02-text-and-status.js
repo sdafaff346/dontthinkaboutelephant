@@ -679,6 +679,53 @@ function statusOneLine(bar) {
     return joinUpTo([bar.when, bar.place, bar.weather, bar.extra], ' · ', 260);
 }
 
+// v2.8.26: "◆era: …◆phase: …◆role: …" is a status bar written as marked fields.
+const FIELD_MARK = '[◆◇■□▪▫●○◎▶▷]';
+const FIELD_RE = new RegExp(`${FIELD_MARK}\\s*[^:：\\n◆◇■□▪▫●○◎▶▷]{1,14}[:：]`, 'g');
+const FIELD_START = new RegExp(`^[\\s>*_\\[【(（]*${FIELD_MARK}\\s*[^:：\\n◆◇■□▪▫●○◎▶▷]{1,14}[:：]`);
+
+// A model sometimes copies the whole bar into a time label, where it was cut at 80 characters.
+// Only the fields that say when are kept; an ordinary label is returned as it is.
+function cleanWhen(when) {
+    const w = String(when || '');
+    if ((w.match(FIELD_RE) || []).length < 2) return w;
+    const groups = [new Map()];
+    for (const part of w.split(new RegExp(FIELD_MARK))) {
+        const m = part.trim().match(/^([^:：]{1,14})\s*[:：]\s*(.*)$/s);
+        if (!m) continue;
+        const label = normName(m[1]);
+        // The same field again: the second half of "first bar ~ last bar".
+        if (groups[groups.length - 1].has(label)) groups.push(new Map());
+        groups[groups.length - 1].set(label, ['date', 'time'].includes(sbLabelKind(m[1])) ? m[2].replace(/\s*~\s*$/, '').trim() : '');
+    }
+    const texts = groups.map(g => [...g.values()].filter(Boolean).join(' ')).filter(Boolean);
+    return clipAtBreak(texts.length ? joinWhen(texts[0], texts[texts.length - 1]) : '', 80);
+}
+
+// Text without status bars written as marked fields (three or more in a row, on one line or one
+// per line). A single "◆ Bread: two loaves" is an ordinary list line and stays.
+function dropFieldBars(text) {
+    const t = String(text || '');
+    if ((t.match(FIELD_RE) || []).length < 3) return t;
+    const out = [];
+    let run = [];
+    let fields = 0;
+    const flush = () => {
+        if (fields < 3) out.push(...run);
+        run = [];
+        fields = 0;
+    };
+    for (const line of t.split('\n')) {
+        if (FIELD_START.test(line)) {
+            run.push(line);
+            fields += line.match(FIELD_RE).length;
+        } else if (run.length && !line.trim()) run.push(line);
+        else { flush(); out.push(line); }
+    }
+    flush();
+    return out.join('\n').trim();
+}
+
 // In-story time covered by a set of messages, read from their status bars.
 function statusSpan(indices) {
     if (getSettings().statusMode === 'off' || !getSettings().statusWhen) return '';
@@ -1102,7 +1149,7 @@ function summaryBodyEmpty(msg) {
     return !String(summaryMessageText(msg) ?? '').trim();
 }
 
-function messageLine(msg, index, { thoughts = false } = {}) {
+function messageLine(msg, index, { thoughts = false, bare = false } = {}) {
     const { name1, name2 } = ctx();
     const mode = messengerModeAt(index);
     const name = `${msg.name || (msg.is_user ? name1 : name2)}${mode ? (mode === 'narrative' ? ' (in-person scene)' : ' (messenger)') : ''}`;
@@ -1115,7 +1162,7 @@ function messageLine(msg, index, { thoughts = false } = {}) {
         hit = { mes: msg.mes, strip, text: stripMessage(msg.mes) };
         LINE_CACHE.set(msg, hit);
     }
-    return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${hit.text}`;
+    return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${bare ? (hit.bare ??= dropFieldBars(hit.text)) : hit.text}`;
 }
 
 // Removes reasoning blocks and code fences that different providers add.
@@ -1188,7 +1235,7 @@ function parseNodeBlock(block) {
         .filter(k => k.length >= 2)
         .slice(0, 16);
     return {
-        when: clipAtBreak(get('when').replace(/^(unknown|none|n\/a|-|없음|모름|알 수 없음)$/i, ''), 80),
+        when: clipAtBreak(cleanWhen(get('when')).replace(/^(unknown|none|n\/a|-|없음|모름|알 수 없음)$/i, ''), 80),
         title: get('title').slice(0, 120) || summary.slice(0, 40),
         // "4/5" or "4 (meaningful)" -> 4
         importance: clampInt(get('importance').match(/[0-9]/)?.[0], 1, 5, 3),

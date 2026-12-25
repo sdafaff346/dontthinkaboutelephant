@@ -643,6 +643,13 @@ function getMemory(create = true) {
         }
         memory.whenV282 = true;
     }
+    // v2.8.26: whole status bars that were saved as an in-story time.
+    if (!memory.whenV2826) {
+        for (const n of [...memory.timeline, ...(memory.saga.parts || []), ...(memory.events || [])]) {
+            if (n && typeof n.when === 'string' && n.when) n.when = cleanWhen(n.when);
+        }
+        memory.whenV2826 = true;
+    }
     return memory;
 }
 
@@ -1944,6 +1951,53 @@ function statusOneLine(bar) {
     return joinUpTo([bar.when, bar.place, bar.weather, bar.extra], ' · ', 260);
 }
 
+// v2.8.26: "◆era: …◆phase: …◆role: …" is a status bar written as marked fields.
+const FIELD_MARK = '[◆◇■□▪▫●○◎▶▷]';
+const FIELD_RE = new RegExp(`${FIELD_MARK}\\s*[^:：\\n◆◇■□▪▫●○◎▶▷]{1,14}[:：]`, 'g');
+const FIELD_START = new RegExp(`^[\\s>*_\\[【(（]*${FIELD_MARK}\\s*[^:：\\n◆◇■□▪▫●○◎▶▷]{1,14}[:：]`);
+
+// A model sometimes copies the whole bar into a time label, where it was cut at 80 characters.
+// Only the fields that say when are kept; an ordinary label is returned as it is.
+function cleanWhen(when) {
+    const w = String(when || '');
+    if ((w.match(FIELD_RE) || []).length < 2) return w;
+    const groups = [new Map()];
+    for (const part of w.split(new RegExp(FIELD_MARK))) {
+        const m = part.trim().match(/^([^:：]{1,14})\s*[:：]\s*(.*)$/s);
+        if (!m) continue;
+        const label = normName(m[1]);
+        // The same field again: the second half of "first bar ~ last bar".
+        if (groups[groups.length - 1].has(label)) groups.push(new Map());
+        groups[groups.length - 1].set(label, ['date', 'time'].includes(sbLabelKind(m[1])) ? m[2].replace(/\s*~\s*$/, '').trim() : '');
+    }
+    const texts = groups.map(g => [...g.values()].filter(Boolean).join(' ')).filter(Boolean);
+    return clipAtBreak(texts.length ? joinWhen(texts[0], texts[texts.length - 1]) : '', 80);
+}
+
+// Text without status bars written as marked fields (three or more in a row, on one line or one
+// per line). A single "◆ Bread: two loaves" is an ordinary list line and stays.
+function dropFieldBars(text) {
+    const t = String(text || '');
+    if ((t.match(FIELD_RE) || []).length < 3) return t;
+    const out = [];
+    let run = [];
+    let fields = 0;
+    const flush = () => {
+        if (fields < 3) out.push(...run);
+        run = [];
+        fields = 0;
+    };
+    for (const line of t.split('\n')) {
+        if (FIELD_START.test(line)) {
+            run.push(line);
+            fields += line.match(FIELD_RE).length;
+        } else if (run.length && !line.trim()) run.push(line);
+        else { flush(); out.push(line); }
+    }
+    flush();
+    return out.join('\n').trim();
+}
+
 // In-story time covered by a set of messages, read from their status bars.
 function statusSpan(indices) {
     if (getSettings().statusMode === 'off' || !getSettings().statusWhen) return '';
@@ -2367,7 +2421,7 @@ function summaryBodyEmpty(msg) {
     return !String(summaryMessageText(msg) ?? '').trim();
 }
 
-function messageLine(msg, index, { thoughts = false } = {}) {
+function messageLine(msg, index, { thoughts = false, bare = false } = {}) {
     const { name1, name2 } = ctx();
     const mode = messengerModeAt(index);
     const name = `${msg.name || (msg.is_user ? name1 : name2)}${mode ? (mode === 'narrative' ? ' (in-person scene)' : ' (messenger)') : ''}`;
@@ -2380,7 +2434,7 @@ function messageLine(msg, index, { thoughts = false } = {}) {
         hit = { mes: msg.mes, strip, text: stripMessage(msg.mes) };
         LINE_CACHE.set(msg, hit);
     }
-    return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${hit.text}`;
+    return `[#${index}${msg.extra?.lm_star ? ' ★' : ''}] ${name}: ${bare ? (hit.bare ??= dropFieldBars(hit.text)) : hit.text}`;
 }
 
 // Removes reasoning blocks and code fences that different providers add.
@@ -2453,7 +2507,7 @@ function parseNodeBlock(block) {
         .filter(k => k.length >= 2)
         .slice(0, 16);
     return {
-        when: clipAtBreak(get('when').replace(/^(unknown|none|n\/a|-|없음|모름|알 수 없음)$/i, ''), 80),
+        when: clipAtBreak(cleanWhen(get('when')).replace(/^(unknown|none|n\/a|-|없음|모름|알 수 없음)$/i, ''), 80),
         title: get('title').slice(0, 120) || summary.slice(0, 40),
         // "4/5" or "4 (meaningful)" -> 4
         importance: clampInt(get('importance').match(/[0-9]/)?.[0], 1, 5, 3),
@@ -2850,6 +2904,44 @@ function dedupeCast(memory) {
         merged++;
     }
     return merged;
+}
+
+// ---- v2.8.26: one person under two scripts ("Su Qing" on the card, 소청 in the story)
+// Spelling cannot tell that they are the same, so the model is asked, and only when somebody in
+// the scene has no notes while a cast member written in another script is not in the scene.
+const nameScript = (n) => (hasHangul(n) ? 'ko' : /[\u3040-\u30ff]/.test(n) ? 'ja' : /[\u3400-\u9fff]/.test(n) ? 'han' : isLatinName(n) ? 'latin' : '');
+
+function unlinkedNames(memory) {
+    const none = { names: [], cast: [] };
+    if (!memory?.cast?.length) return none;
+    const here = new Set(sceneNames(memory));
+    const me = normName(ctx().name1 || '');
+    const known = memory.cast.filter(m => m.core || m.speech);
+    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、/&]/).map(x => x.trim())
+        .filter(x => x && x.length <= 30 && nameScript(x) && normName(x) !== me && !known.some(m => memberNames(m).some(n => normName(n) === normName(x) || sameCharacterName(n, x))));
+    if (!names.length) return none;
+    const cast = known.filter(m => !memberNames(m).some(n => here.has(normName(n)) || normName(n) === me)
+        && names.some(x => memberNames(m).every(n => nameScript(n) !== nameScript(x)))).map(m => m.name).slice(0, 30);
+    return cast.length ? { names: names.slice(0, 6), cast } : none;
+}
+
+function unlinkedNote(memory, how) {
+    const { names, cast } = unlinkedNames(memory);
+    if (!names.length) return '';
+    return `The scene names ${names.join(', ')} have no character notes, while the notes list these people in another script: ${cast.join(', ')}. When one of them is certainly the same person (the same name read in another language), ${how} Leave it out when you are not sure.`;
+}
+
+// Only a pair that unlinkedNames offered is joined, so a wrong answer cannot mix up two people
+// who are both known.
+function linkSpelling(memory, castName, other) {
+    const { names, cast } = unlinkedNames(memory);
+    const alias = names.find(x => normName(x) === normName(other));
+    const name = cast.find(x => normName(x) === normName(castName));
+    const member = name && memory.cast.find(m => m.name === name);
+    if (!alias || !member || memberNames(member).some(n => nameScript(n) === nameScript(alias))) return false;
+    member.aliases = [...new Set([...(member.aliases || []), alias])].slice(0, 10);
+    dedupeCast(memory);
+    return true;
 }
 
 function normQuote(text) {
@@ -3293,7 +3385,7 @@ function addressNowText(memory) {
         return line ? `${m.name}: ${line}` : '';
     }).filter(Boolean);
     if (!lines.length) return '';
-    return `Forms of address and speech (use exactly these words, in this script, and keep each speech level; they change only when the story changes them): ${lines.join(' | ')}`;
+    return `Forms of address and speech (their usual words, spelled exactly like this, in this script; keep each speech level. When a relationship note or the newest messages show another word for this situation, such as in private or in public, use that one): ${lines.join(' | ')}`;
 }
 
 function applyVoices(memory, voices, batch, episodeId = '') {
@@ -3305,6 +3397,8 @@ function applyVoices(memory, voices, batch, episodeId = '') {
         if (!v || typeof v !== 'object') continue;
         const name = String(v.name || '').trim();
         if (!name || normName(name) === normName(name1)) continue;
+        // The model says this speaker is in the notes under another script.
+        if (typeof v.also === 'string' && v.also.trim() && !linkSpelling(memory, v.also, name)) linkSpelling(memory, name, v.also);
         const exists = castFind(memory, name);
         const quotes = Array.isArray(v.quotes) ? v.quotes : [];
         const speech = typeof v.speech === 'string' ? v.speech.trim() : '';
@@ -3381,6 +3475,12 @@ function presentNames(memory) {
 // the scene note leaves them out.
 function sceneNames(memory) {
     const names = presentNames(memory);
+    // v2.8.26: "소청" in the scene note is Su Qing in the cast: every spelling of a person who is
+    // here counts, or their voice was left out.
+    for (const m of memory.cast || []) {
+        const own = memberNames(m);
+        if (names.some(p => own.some(n => normName(n) === p || sameCharacterName(p, n)))) names.push(...own.map(normName).filter(n => n && !names.includes(n)));
+    }
     const { name2, groupId } = ctx();
     const card = normName(name2);
     if (names.length && card && !groupId && !names.includes(card) && !ensembleCardName(memory)) names.push(card);
@@ -4521,10 +4621,14 @@ function secretsText(memory) {
     if (!list.length) return '';
     const lines = list.map(e => {
         const knows = e.knownBy.map(normName);
+        for (const m of memory.cast || []) {
+            const own = memberNames(m).map(normName);
+            if (own.some(n => knows.includes(n))) knows.push(...own);
+        }
         const unaware = present.filter(p => !knows.includes(bare(p)));
         return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
     });
-    return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it):\n${lines.join('\n')}`;
+    return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it; someone who hears it in the newest messages knows it from then on):\n${lines.join('\n')}`;
 }
 
 function buildNowText(memory) {
@@ -4546,7 +4650,7 @@ function buildNowText(memory) {
     if (diff.length) lines.push(`Changed since the memory record: ${diff.join('; ')}`);
     if (s.voiceEnabled) {
         const present = new Set(sceneNames(memory));
-        const here = (memory.cast || []).filter(m => present.has(normName(m.name)) || memory.cast.length <= 2);
+        const here = (memory.cast || []).filter(m => memberNames(m).some(n => present.has(normName(n))) || memory.cast.length <= 2);
         const voiced = here.filter(m => m.speech).slice(0, 3);
         if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
         if (s.voiceQuotes > 0) {
@@ -4611,7 +4715,7 @@ function buildAnchorText(memory) {
     if (divergences.length) bits.push(`Story overrides canon on: ${divergences.join('; ')}`);
     if (getSettings().voiceEnabled) {
         const present = new Set(sceneNames(memory));
-        const voiced = (memory.cast || []).filter(m => m.speech && (present.has(normName(m.name)) || memory.cast.length <= 2)).slice(0, 3);
+        const voiced = (memory.cast || []).filter(m => m.speech && (memberNames(m).some(n => present.has(normName(n))) || memory.cast.length <= 2)).slice(0, 3);
         if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
     }
     const belongings = belongingsNowText(memory);
@@ -4738,8 +4842,10 @@ function buildCorpus(memory) {
             if (!group.length) return;
             const whole = group.map(g => g.line).join('\n');
             const text = whole.slice(0, s.rawChunkChars);
+            // Shown without status bars; the searched text stays, so nothing is indexed again.
+            const shown = group.map(g => g.show).filter(Boolean).join('\n') || whole;
             const starred = group.some(g => isStarred(chat[g.i]));
-            items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: whole.length > text.length ? endAtSentence(text) : text, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
+            items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: shown.length > s.rawChunkChars ? endAtSentence(shown.slice(0, s.rawChunkChars)) : shown, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
             group = [];
         };
         for (let i = 0; i <= rawEnd; i++) {
@@ -4751,7 +4857,8 @@ function buildCorpus(memory) {
             if (allMode && msg.extra?.isSmallSys) continue;
             const line = messageLine(msg, i);
             if (line.length < 8) continue;
-            group.push({ i, line });
+            const show = messageLine(msg, i, { bare: true });
+            group.push({ i, line, show: /^\[#[^\]]*\] [^\n]*: $/.test(show) ? '' : show });
             if (group.length >= s.rawChunkMessages) flush();
         }
         flush();
@@ -9481,6 +9588,7 @@ function voicesFormat() {
 Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters; only words this character says, never names or insults others use for them>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
 Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
 "self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
+${unlinkedNote(getMemory(false), 'add "also":"<the name in the notes>" to that speaker\'s object.')}
 `;
 }
 
@@ -9578,7 +9686,7 @@ Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b
 
 <episode>
 title: <short title, at most 10 words>
-when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); leave empty if unknown>
+when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); only the date and time, never the other fields of a status bar; leave empty if unknown>
 importance: <one number 1-5. 5 = story-defining (confession, death, betrayal, major reveal, lasting vow); 3 = meaningful development; 1 = filler or small talk>
 keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms, plus 2-3 theme words for the kind of moments in it (first meeting, promise, quarrel, confession...)>
 summary:
@@ -9593,7 +9701,7 @@ ${s.eventsEnabled ? EVENTS_FORMAT + (s.eventMeaning ? eventsMeaningNote() : '') 
 The ledger is a structured fact sheet (shown as <current_ledger>). Operations:
 {"op":"set","cat":"<category>","key":"<entity or short label>","value":"<concise current fact>","importance":<1-5>}
   Creates or replaces the entry with this cat + key. Write the complete updated value, merging old and new information.
-  Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline.${s.changesEnabled ? `
+  Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline. When someone only learned an existing secret, {"op":"learn","cat":"<category>","key":"<its key>","who":["<name>"]} is enough.${s.changesEnabled ? `
   For cat "relation" also give "label" and "tone". ${relationLabelGuide()} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}${s.lockerEnabled ? `
   ${ITEM_FIELDS_NOTE}` : ''}
 {"op":"close","cat":"thread","key":"<key>"}  Marks a thread or promise as resolved.
@@ -9723,7 +9831,7 @@ function mentionedIn(text, key) {
 function relevantLedgerEntries(memory, transcript) {
     const open = memory.ledger.entries.filter(e => e.status !== 'closed');
     if (open.length <= LEDGER_SEND_ALL) return memory.ledger.entries;
-    const keep = open.filter(e => e.pinned || e.importance >= 5 || e.cat === 'thread' || e.cat === 'divergence' || mentionedIn(transcript, e.key));
+    const keep = open.filter(e => e.pinned || e.importance >= 5 || e.knownBy?.length || e.cat === 'thread' || e.cat === 'divergence' || mentionedIn(transcript, e.key));
     return keep.slice(0, 80);
 }
 
@@ -9766,6 +9874,7 @@ const LEDGER_OP_ALIASES = {
     close: 'close', resolve: 'close', resolved: 'close', complete: 'close', done: 'close', finish: 'close',
     delete: 'delete', remove: 'delete', drop: 'delete',
     scene: 'scene',
+    learn: 'learn', learned: 'learn', knows: 'learn',
 };
 
 function ledgerCat(raw) {
@@ -9850,6 +9959,16 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         const key = cat === 'relation' ? relationKey(op.key) : String(op.key || '').trim();
         if (!CATEGORIES[cat] || cat === 'note' || !key) continue;
         const existing = find(cat, key);
+        // v2.8.26: who found out, without rewriting the secret.
+        if (kind === 'learn') {
+            const known = existing?.knownBy || [];
+            const fresh = toList(op.who ?? op.knownBy).filter(n => !known.some(k => normName(k) === normName(n)));
+            if (!known.length || !fresh.length || existing.pinned) continue;
+            existing.knownBy = [...known, ...fresh];
+            existing.updatedAt = atIndex;
+            applied++;
+            continue;
+        }
         const knownBy = Array.isArray(op.knownBy) ? toList(op.knownBy) : null;
         const due = typeof op.due === 'string' ? op.due.trim().slice(0, 80) : null;
         const rel = relationTag(cat, op);
@@ -10105,7 +10224,7 @@ function parseEvents(block) {
             items: toList(e.items),
             keywords: toList(e.keywords),
             tags: toList(e.tags).slice(0, 6),
-            when: String(e.when || '').trim().slice(0, 80),
+            when: cleanWhen(String(e.when || '').trim()).slice(0, 80),
             importance: clampInt(e.importance, 1, 5, 3),
             ...(String(e.meaning || '').trim() ? { meaning: String(e.meaning).replace(/\s+/g, ' ').trim().slice(0, 240) } : {}),
             ...(getSettings().lockerEnabled && normMail(e.message ?? e.mail) ? { mail: normMail(e.message ?? e.mail) } : {}),
@@ -11078,7 +11197,7 @@ ${getPrompt('voiceCheck')}` : ''}`);
 [JSON array of updates; [] if nothing changed]
 </ledger>
 Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again. Always include one scene op for the situation at the end of the new reply (time, place, who is present, mood), even when nothing about it changed; a phone call or messages count as their own place and time.
-Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Keep it minimal. ${languageRule()}`);
+Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"learn","cat":"...","key":"<key of a secret in the memory>","who":["<everyone who found it out>"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Go through every entry marked "known only by" and send a learn op when someone else was told it or saw it. ${unlinkedNote(getMemory(false), 'send {"op":"same","name":"<name in the notes>","also":"<scene name>"}.')} Keep it minimal. ${languageRule()}`);
     }
     return parts.join('\n');
 }
@@ -11249,11 +11368,14 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         }
         if (doState && !moved()) {
             // v2.8.7: read op and category names the way summaries do ("update", "characters").
-            const ops = (parseJsonLenient(extractTag(out, 'ledger') || '') || []).filter(op => {
+            const sent = parseJsonLenient(extractTag(out, 'ledger') || '') || [];
+            let linked = 0;
+            for (const op of sent) if (op?.op === 'same' && linkSpelling(memory, op.name, op.also)) linked++;
+            const ops = sent.filter(op => {
                 if (!op || typeof op !== 'object') return false;
                 const kind = ledgerOpKind(op);
                 if (kind === 'scene') return true;
-                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
+                return ['set', 'close', 'learn'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
             });
             const before = ledgerSnapshot(memory, ops);
             // "Nothing changed" is an answer too: the notes are checked as of this reply, so the
@@ -11268,7 +11390,11 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();
                 updateStatus();
+            } else if (linked) {
+                ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+                refreshInjection();
             }
+            if (linked) turnNotes.push(`같은 인물의 다른 이름 ${linked}개 연결`);
         }
         if (doState && !turnNotes.some(n => n.startsWith('상태'))) turnNotes.push('상태 변화 없음');
         logActivity('check', turnNotes.join(' · '), turnLevel);
@@ -12237,7 +12363,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.25';
+const EXT_VERSION = '2.8.26';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,

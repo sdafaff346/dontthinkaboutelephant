@@ -404,10 +404,14 @@ function secretsText(memory) {
     if (!list.length) return '';
     const lines = list.map(e => {
         const knows = e.knownBy.map(normName);
+        for (const m of memory.cast || []) {
+            const own = memberNames(m).map(normName);
+            if (own.some(n => knows.includes(n))) knows.push(...own);
+        }
         const unaware = present.filter(p => !knows.includes(bare(p)));
         return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
     });
-    return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it):\n${lines.join('\n')}`;
+    return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it; someone who hears it in the newest messages knows it from then on):\n${lines.join('\n')}`;
 }
 
 function buildNowText(memory) {
@@ -429,7 +433,7 @@ function buildNowText(memory) {
     if (diff.length) lines.push(`Changed since the memory record: ${diff.join('; ')}`);
     if (s.voiceEnabled) {
         const present = new Set(sceneNames(memory));
-        const here = (memory.cast || []).filter(m => present.has(normName(m.name)) || memory.cast.length <= 2);
+        const here = (memory.cast || []).filter(m => memberNames(m).some(n => present.has(normName(n))) || memory.cast.length <= 2);
         const voiced = here.filter(m => m.speech).slice(0, 3);
         if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
         if (s.voiceQuotes > 0) {
@@ -494,7 +498,7 @@ function buildAnchorText(memory) {
     if (divergences.length) bits.push(`Story overrides canon on: ${divergences.join('; ')}`);
     if (getSettings().voiceEnabled) {
         const present = new Set(sceneNames(memory));
-        const voiced = (memory.cast || []).filter(m => m.speech && (present.has(normName(m.name)) || memory.cast.length <= 2)).slice(0, 3);
+        const voiced = (memory.cast || []).filter(m => m.speech && (memberNames(m).some(n => present.has(normName(n))) || memory.cast.length <= 2)).slice(0, 3);
         if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
     }
     const belongings = belongingsNowText(memory);

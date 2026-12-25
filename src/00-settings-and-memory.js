@@ -643,6 +643,13 @@ function getMemory(create = true) {
         }
         memory.whenV282 = true;
     }
+    // v2.8.26: whole status bars that were saved as an in-story time.
+    if (!memory.whenV2826) {
+        for (const n of [...memory.timeline, ...(memory.saga.parts || []), ...(memory.events || [])]) {
+            if (n && typeof n.when === 'string' && n.when) n.when = cleanWhen(n.when);
+        }
+        memory.whenV2826 = true;
+    }
     return memory;
 }
 

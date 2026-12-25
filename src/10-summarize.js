@@ -35,6 +35,7 @@ function voicesFormat() {
 Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters; only words this character says, never names or insults others use for them>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
 Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
 "self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
+${unlinkedNote(getMemory(false), 'add "also":"<the name in the notes>" to that speaker\'s object.')}
 `;
 }
 
@@ -132,7 +133,7 @@ Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b
 
 <episode>
 title: <short title, at most 10 words>
-when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); leave empty if unknown>
+when: <in-story date and time span of this transcript if it can be inferred (e.g. "Day 3, evening" or "Spring, year 2"); only the date and time, never the other fields of a status bar; leave empty if unknown>
 importance: <one number 1-5. 5 = story-defining (confession, death, betrayal, major reveal, lasting vow); 3 = meaningful development; 1 = filler or small talk>
 keywords: <5-12 comma-separated recall cues: names, places, objects, unique terms, plus 2-3 theme words for the kind of moments in it (first meeting, promise, quarrel, confession...)>
 summary:
@@ -147,7 +148,7 @@ ${s.eventsEnabled ? EVENTS_FORMAT + (s.eventMeaning ? eventsMeaningNote() : '') 
 The ledger is a structured fact sheet (shown as <current_ledger>). Operations:
 {"op":"set","cat":"<category>","key":"<entity or short label>","value":"<concise current fact>","importance":<1-5>}
   Creates or replaces the entry with this cat + key. Write the complete updated value, merging old and new information.
-  Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline.${s.changesEnabled ? `
+  Optional fields: "knownBy":["names"] for secrets and hidden facts (exactly who knows it; update it whenever someone learns the truth), "due":"<in-story deadline>" for threads with a deadline. When someone only learned an existing secret, {"op":"learn","cat":"<category>","key":"<its key>","who":["<name>"]} is enough.${s.changesEnabled ? `
   For cat "relation" also give "label" and "tone". ${relationLabelGuide()} The current label is in [brackets] after the key in <current_ledger>: repeat it unchanged unless the relationship itself changed.` : ''}${s.lockerEnabled ? `
   ${ITEM_FIELDS_NOTE}` : ''}
 {"op":"close","cat":"thread","key":"<key>"}  Marks a thread or promise as resolved.
@@ -277,7 +278,7 @@ function mentionedIn(text, key) {
 function relevantLedgerEntries(memory, transcript) {
     const open = memory.ledger.entries.filter(e => e.status !== 'closed');
     if (open.length <= LEDGER_SEND_ALL) return memory.ledger.entries;
-    const keep = open.filter(e => e.pinned || e.importance >= 5 || e.cat === 'thread' || e.cat === 'divergence' || mentionedIn(transcript, e.key));
+    const keep = open.filter(e => e.pinned || e.importance >= 5 || e.knownBy?.length || e.cat === 'thread' || e.cat === 'divergence' || mentionedIn(transcript, e.key));
     return keep.slice(0, 80);
 }
 
@@ -320,6 +321,7 @@ const LEDGER_OP_ALIASES = {
     close: 'close', resolve: 'close', resolved: 'close', complete: 'close', done: 'close', finish: 'close',
     delete: 'delete', remove: 'delete', drop: 'delete',
     scene: 'scene',
+    learn: 'learn', learned: 'learn', knows: 'learn',
 };
 
 function ledgerCat(raw) {
@@ -404,6 +406,16 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         const key = cat === 'relation' ? relationKey(op.key) : String(op.key || '').trim();
         if (!CATEGORIES[cat] || cat === 'note' || !key) continue;
         const existing = find(cat, key);
+        // v2.8.26: who found out, without rewriting the secret.
+        if (kind === 'learn') {
+            const known = existing?.knownBy || [];
+            const fresh = toList(op.who ?? op.knownBy).filter(n => !known.some(k => normName(k) === normName(n)));
+            if (!known.length || !fresh.length || existing.pinned) continue;
+            existing.knownBy = [...known, ...fresh];
+            existing.updatedAt = atIndex;
+            applied++;
+            continue;
+        }
         const knownBy = Array.isArray(op.knownBy) ? toList(op.knownBy) : null;
         const due = typeof op.due === 'string' ? op.due.trim().slice(0, 80) : null;
         const rel = relationTag(cat, op);
@@ -659,7 +671,7 @@ function parseEvents(block) {
             items: toList(e.items),
             keywords: toList(e.keywords),
             tags: toList(e.tags).slice(0, 6),
-            when: String(e.when || '').trim().slice(0, 80),
+            when: cleanWhen(String(e.when || '').trim()).slice(0, 80),
             importance: clampInt(e.importance, 1, 5, 3),
             ...(String(e.meaning || '').trim() ? { meaning: String(e.meaning).replace(/\s+/g, ' ').trim().slice(0, 240) } : {}),
             ...(getSettings().lockerEnabled && normMail(e.message ?? e.mail) ? { mail: normMail(e.message ?? e.mail) } : {}),

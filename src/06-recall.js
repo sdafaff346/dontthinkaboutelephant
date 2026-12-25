@@ -116,8 +116,10 @@ function buildCorpus(memory) {
             if (!group.length) return;
             const whole = group.map(g => g.line).join('\n');
             const text = whole.slice(0, s.rawChunkChars);
+            // Shown without status bars; the searched text stays, so nothing is indexed again.
+            const shown = group.map(g => g.show).filter(Boolean).join('\n') || whole;
             const starred = group.some(g => isStarred(chat[g.i]));
-            items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: whole.length > text.length ? endAtSentence(text) : text, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
+            items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: shown.length > s.rawChunkChars ? endAtSentence(shown.slice(0, s.rawChunkChars)) : shown, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
             group = [];
         };
         for (let i = 0; i <= rawEnd; i++) {
@@ -129,7 +131,8 @@ function buildCorpus(memory) {
             if (allMode && msg.extra?.isSmallSys) continue;
             const line = messageLine(msg, i);
             if (line.length < 8) continue;
-            group.push({ i, line });
+            const show = messageLine(msg, i, { bare: true });
+            group.push({ i, line, show: /^\[#[^\]]*\] [^\n]*: $/.test(show) ? '' : show });
             if (group.length >= s.rawChunkMessages) flush();
         }
         flush();

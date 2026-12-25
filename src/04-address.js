@@ -372,7 +372,7 @@ function addressNowText(memory) {
         return line ? `${m.name}: ${line}` : '';
     }).filter(Boolean);
     if (!lines.length) return '';
-    return `Forms of address and speech (use exactly these words, in this script, and keep each speech level; they change only when the story changes them): ${lines.join(' | ')}`;
+    return `Forms of address and speech (their usual words, spelled exactly like this, in this script; keep each speech level. When a relationship note or the newest messages show another word for this situation, such as in private or in public, use that one): ${lines.join(' | ')}`;
 }
 
 function applyVoices(memory, voices, batch, episodeId = '') {
@@ -384,6 +384,8 @@ function applyVoices(memory, voices, batch, episodeId = '') {
         if (!v || typeof v !== 'object') continue;
         const name = String(v.name || '').trim();
         if (!name || normName(name) === normName(name1)) continue;
+        // The model says this speaker is in the notes under another script.
+        if (typeof v.also === 'string' && v.also.trim() && !linkSpelling(memory, v.also, name)) linkSpelling(memory, name, v.also);
         const exists = castFind(memory, name);
         const quotes = Array.isArray(v.quotes) ? v.quotes : [];
         const speech = typeof v.speech === 'string' ? v.speech.trim() : '';
@@ -460,6 +462,12 @@ function presentNames(memory) {
 // the scene note leaves them out.
 function sceneNames(memory) {
     const names = presentNames(memory);
+    // v2.8.26: "소청" in the scene note is Su Qing in the cast: every spelling of a person who is
+    // here counts, or their voice was left out.
+    for (const m of memory.cast || []) {
+        const own = memberNames(m);
+        if (names.some(p => own.some(n => normName(n) === p || sameCharacterName(p, n)))) names.push(...own.map(normName).filter(n => n && !names.includes(n)));
+    }
     const { name2, groupId } = ctx();
     const card = normName(name2);
     if (names.length && card && !groupId && !names.includes(card) && !ensembleCardName(memory)) names.push(card);

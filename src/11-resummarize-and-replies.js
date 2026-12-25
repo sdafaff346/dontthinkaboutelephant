@@ -270,7 +270,7 @@ ${getPrompt('voiceCheck')}` : ''}`);
 [JSON array of updates; [] if nothing changed]
 </ledger>
 Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again. Always include one scene op for the situation at the end of the new reply (time, place, who is present, mood), even when nothing about it changed; a phone call or messages count as their own place and time.
-Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Keep it minimal. ${languageRule()}`);
+Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"learn","cat":"...","key":"<key of a secret in the memory>","who":["<everyone who found it out>"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Go through every entry marked "known only by" and send a learn op when someone else was told it or saw it. ${unlinkedNote(getMemory(false), 'send {"op":"same","name":"<name in the notes>","also":"<scene name>"}.')} Keep it minimal. ${languageRule()}`);
     }
     return parts.join('\n');
 }
@@ -441,11 +441,14 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         }
         if (doState && !moved()) {
             // v2.8.7: read op and category names the way summaries do ("update", "characters").
-            const ops = (parseJsonLenient(extractTag(out, 'ledger') || '') || []).filter(op => {
+            const sent = parseJsonLenient(extractTag(out, 'ledger') || '') || [];
+            let linked = 0;
+            for (const op of sent) if (op?.op === 'same' && linkSpelling(memory, op.name, op.also)) linked++;
+            const ops = sent.filter(op => {
                 if (!op || typeof op !== 'object') return false;
                 const kind = ledgerOpKind(op);
                 if (kind === 'scene') return true;
-                return ['set', 'close'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
+                return ['set', 'close', 'learn'].includes(kind) && ['character', 'relation', 'thread', 'item', 'fact'].includes(ledgerCat(op.cat ?? op.category));
             });
             const before = ledgerSnapshot(memory, ops);
             // "Nothing changed" is an answer too: the notes are checked as of this reply, so the
@@ -460,7 +463,11 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();
                 updateStatus();
+            } else if (linked) {
+                ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+                refreshInjection();
             }
+            if (linked) turnNotes.push(`같은 인물의 다른 이름 ${linked}개 연결`);
         }
         if (doState && !turnNotes.some(n => n.startsWith('상태'))) turnNotes.push('상태 변화 없음');
         logActivity('check', turnNotes.join(' · '), turnLevel);

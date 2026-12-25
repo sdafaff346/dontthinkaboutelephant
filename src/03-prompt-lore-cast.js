@@ -308,6 +308,44 @@ function dedupeCast(memory) {
     return merged;
 }
 
+// ---- v2.8.26: one person under two scripts ("Su Qing" on the card, 소청 in the story)
+// Spelling cannot tell that they are the same, so the model is asked, and only when somebody in
+// the scene has no notes while a cast member written in another script is not in the scene.
+const nameScript = (n) => (hasHangul(n) ? 'ko' : /[\u3040-\u30ff]/.test(n) ? 'ja' : /[\u3400-\u9fff]/.test(n) ? 'han' : isLatinName(n) ? 'latin' : '');
+
+function unlinkedNames(memory) {
+    const none = { names: [], cast: [] };
+    if (!memory?.cast?.length) return none;
+    const here = new Set(sceneNames(memory));
+    const me = normName(ctx().name1 || '');
+    const known = memory.cast.filter(m => m.core || m.speech);
+    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、/&]/).map(x => x.trim())
+        .filter(x => x && x.length <= 30 && nameScript(x) && normName(x) !== me && !known.some(m => memberNames(m).some(n => normName(n) === normName(x) || sameCharacterName(n, x))));
+    if (!names.length) return none;
+    const cast = known.filter(m => !memberNames(m).some(n => here.has(normName(n)) || normName(n) === me)
+        && names.some(x => memberNames(m).every(n => nameScript(n) !== nameScript(x)))).map(m => m.name).slice(0, 30);
+    return cast.length ? { names: names.slice(0, 6), cast } : none;
+}
+
+function unlinkedNote(memory, how) {
+    const { names, cast } = unlinkedNames(memory);
+    if (!names.length) return '';
+    return `The scene names ${names.join(', ')} have no character notes, while the notes list these people in another script: ${cast.join(', ')}. When one of them is certainly the same person (the same name read in another language), ${how} Leave it out when you are not sure.`;
+}
+
+// Only a pair that unlinkedNames offered is joined, so a wrong answer cannot mix up two people
+// who are both known.
+function linkSpelling(memory, castName, other) {
+    const { names, cast } = unlinkedNames(memory);
+    const alias = names.find(x => normName(x) === normName(other));
+    const name = cast.find(x => normName(x) === normName(castName));
+    const member = name && memory.cast.find(m => m.name === name);
+    if (!alias || !member || memberNames(member).some(n => nameScript(n) === nameScript(alias))) return false;
+    member.aliases = [...new Set([...(member.aliases || []), alias])].slice(0, 10);
+    dedupeCast(memory);
+    return true;
+}
+
 function normQuote(text) {
     return String(text || '').toLowerCase().replace(/[\s"'`“”‘’「」『』《》〈〉()[\]{}…·.,!?~\-—–:;。、！？，＊*_]/g, '');
 }
