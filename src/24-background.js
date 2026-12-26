@@ -154,6 +154,7 @@ function retagMessages(messages, oldMemory, newMemory) {
             if (!msg) continue;
             msg.extra = msg.extra || {};
             msg.extra.lm_owner = owner;
+            msg.extra.lm_at = i; // as tagMessages does: later deletions count from here (v2.8.27)
             msg.extra.lm_sig = hashString(String(msg.mes ?? ''));
         }
     };
@@ -607,7 +608,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
             `<p>백그라운드 압축이 도는 동안 이 채팅의 기억이 바뀌었어요. 결과를 넣으면 그 사이 바꾼 내용은 백그라운드 결과로 바뀌어요.</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
             { okButton: '결과 넣기', cancelButton: '버리기' });
         if (!ok) { await drop(); return false; }
-        if (ctx().getCurrentChatId() !== chatId) return false;
+        if (ctx().getCurrentChatId() !== chatId || busy) return false;
     }
     const before = memory.cursor;
     await restoreMemory(result.memory, `백그라운드 압축 #${before + 1}-#${cursor}`);

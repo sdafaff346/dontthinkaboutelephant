@@ -130,9 +130,14 @@ function positionMap(chat) {
     });
     olds.sort((a, b) => a - b);
     // Last known position at or below x / at or above x, by binary search.
+    // v2.8.27: whether any message moved at all (deleting only the newest ones moves none).
+    const moved = olds.some(at => now.get(at) !== at);
     const below = (x) => { let lo = 0, hi = olds.length - 1, r = -1; while (lo <= hi) { const mid = (lo + hi) >> 1; if (olds[mid] <= x) { r = mid; lo = mid + 1; } else hi = mid - 1; } return r; };
     return {
         size: olds.length,
+        moved,
+        // Where exactly this message is now, or -1 when it is gone (or was never summarized).
+        exact(x) { return now.has(x) ? now.get(x) : -1; },
         // A range [from, to]: its first and last surviving message. null when none survived.
         range(from, to) {
             let a = below(from - 1) + 1;
@@ -144,9 +149,10 @@ function positionMap(chat) {
         // neighbour below, or kept when nothing below it moved.
         point(x) {
             const k = below(x);
-            if (k < 0) return x;
-            if (olds[k] === x) return now.get(x);
-            return x - (olds[k] - now.get(olds[k]));
+            if (k >= 0 && olds[k] === x) return now.get(x);
+            const y = k < 0 ? x : x - (olds[k] - now.get(olds[k]));
+            // A deleted message's number stays before the next one that is still there.
+            return k + 1 < olds.length ? Math.min(y, now.get(olds[k + 1])) : y;
         },
     };
 }
@@ -154,7 +160,9 @@ function positionMap(chat) {
 function stampPositions(chat) {
     let changed = false;
     chat.forEach((m, i) => {
-        if (m?.extra?.lm_owner && m.extra.lm_at !== i) { m.extra.lm_at = i; changed = true; }
+        // v2.8.27: also a message whose summary was taken away (rewind, reset). Its old position
+        // stayed behind and moved the same numbers a second time at the next deletion.
+        if ((m?.extra?.lm_owner || Number.isInteger(m?.extra?.lm_at)) && m.extra.lm_at !== i) { m.extra.lm_at = i; changed = true; }
     });
     return changed;
 }
@@ -193,15 +201,83 @@ function remapStoredNumbers(memory, map, before, byId) {
         const r = move(x.start, x.end, x.episodeId);
         if (r) [x.start, x.end] = r;
     }
-    if (map.size) for (const h of memory.hooks || []) if (h.from >= 0) h.from = map.point(h.from);
-    if (map.size) for (const m of memory.cast || []) for (const q of m.quotes || []) if (q.at >= 0) q.at = map.point(q.at);
     moveAuditMarks(memory, map);
-    // 사물함: where each item changed hands.
-    if (map.size) {
-        for (const e of memory.ledger?.entries || []) {
-            for (const t of e.trail || []) if (t.at >= 0) t.at = map.point(t.at);
+    if (!map.size) return;
+    const shift = (obj, key) => { if (obj && Number.isInteger(obj[key]) && obj[key] >= 0) obj[key] = map.point(obj[key]); };
+    for (const h of memory.hooks || []) { shift(h, 'from'); shift(h, 'resolvedAt'); }
+    for (const m of memory.cast || []) {
+        for (const q of m.quotes || []) shift(q, 'at');
+        // v2.8.27: when a trait changed and when a form of address was first and last heard.
+        for (const g of m.growth || []) shift(g, 'at');
+        for (const c of m.calls || []) { shift(c, 'first'); shift(c, 'last'); }
+    }
+    // v2.8.27: the parts of the story so far, which show the model the messages they cover.
+    for (const p of memory.saga?.parts || []) {
+        if (p.from >= 0) { const r = move(p.from, p.to, SAGA_OWNER); if (r) [p.from, p.to] = r; } else shift(p, 'to');
+    }
+    // v2.8.27: when a record last changed. Left behind, a relation note looked newer than the
+    // feelings after it, and the scene looked fresher than it was.
+    const entry = (e) => {
+        shift(e, 'updatedAt');
+        shift(e, 'firstAt');
+        for (const t of e?.trail || []) shift(t, 'at'); // 사물함: where each item changed hands
+    };
+    for (const e of memory.ledger?.entries || []) entry(e);
+    shift(memory.ledger?.scene, 'at');
+    shift(memory, 'memoAt');
+    // Copies that are compared with the records above when a reply is swiped away.
+    for (const e of memory.checkpoint?.entries || []) entry(e);
+    for (const t of memory.liveTurns || []) {
+        shift(t, 'at');
+        shift(t, 'memoFrom');
+        for (const side of [t.before, t.after]) {
+            shift(side?.scene, 'at');
+            for (const e of Object.values(side?.entries || {})) entry(e);
         }
     }
+    for (const q of memory.evalSet?.questions || []) { shift(q, 'from'); shift(q, 'to'); }
+    for (const q of memory.qna || []) for (const src of q?.sources || []) { shift(src, 'from'); shift(src, 'to'); }
+}
+
+// v2.8.27: undo steps are copies of the memory with the numbers of their time. After a deletion
+// in the middle, undoing put the old numbers back and tied summaries to the wrong messages.
+function remapUndoSteps(memory, map) {
+    if (!map.size || !map.moved || !memory.history?.length) return;
+    const forget = getSettings().autoForgetDeleted;
+    for (const step of memory.history) {
+        let prev;
+        try { prev = JSON.parse(step.snap); } catch { continue; }
+        if (!prev?.ledger || !prev.saga || !Array.isArray(prev.timeline)) continue;
+        const before = new Map(prev.timeline.map(n => [n.id, { from: n.from, to: n.to }]));
+        const gone = new Set();
+        prev.timeline = prev.timeline.filter(n => {
+            if (!(n.from >= 0)) return true;
+            const left = rangeIndices(n.from, n.to).filter(i => map.exact(i) >= 0).length;
+            const r = map.range(n.from, n.to);
+            if (!r) {
+                if (forget) { gone.add(n.id); return false; }
+                Object.assign(n, { from: -2, to: -2, stale: true });
+                return true;
+            }
+            if (n.msgCount && left < n.msgCount) n.stale = true;
+            [n.from, n.to] = r;
+            return true;
+        });
+        if (prev.saga.text && prev.saga.coversTo >= 0) {
+            const r = map.range(0, prev.saga.coversTo);
+            if (r) prev.saga.coversTo = r[1];
+            else if (forget) { prev.saga = { text: '', coversTo: -1 }; gone.add(SAGA_OWNER); }
+        }
+        if (gone.size) {
+            prev.events = (prev.events || []).filter(e => !gone.has(e.episodeId));
+            prev.shifts = (prev.shifts || []).filter(x => !gone.has(x.episodeId));
+        }
+        prev.cursor = prev.cursor >= 0 ? map.range(0, prev.cursor)?.[1] ?? -1 : prev.cursor;
+        prev.hiddenRanges = listToRanges(rangesToList(prev.hiddenRanges).map(i => map.exact(i)).filter(i => i >= 0));
+        remapStoredNumbers(prev, map, before, new Map(prev.timeline.map(n => [n.id, n])));
+        step.snap = JSON.stringify(prev);
+    }
+    undoStepsChanged(memory);
 }
 
 // Older versions stretched every event inside a merged chapter to the whole chapter's range
@@ -312,6 +388,7 @@ async function reconcileAfterDeletion() {
     // Each event, archived scene and change moves with its own messages; it is never stretched
     // to the range of the chapter that now holds it.
     remapStoredNumbers(memory, positions, before, new Map(memory.timeline.map(n => [n.id, n])));
+    remapUndoSteps(memory, positions);
     // Saved right away: a stale stored position would move the same numbers twice next time.
     const restamped = stampPositions(chat);
     let maxOwned = -1;
@@ -421,6 +498,7 @@ async function runUnhideAll({ scope = null } = {}) {
     if (busy) return toastr.warning('작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
+    const chatId = c.getCurrentChatId();
     const memory = getMemory(false);
     const ours = new Set();
     c.chat.forEach((m, i) => { if (m?.is_system && m.extra?.lm_hidden) ours.add(i); });
@@ -451,6 +529,7 @@ async function runUnhideAll({ scope = null } = {}) {
     }
     const mine = pick === 'others' ? [] : [...ours];
     const theirs = pick === 'ours' ? [] : others;
+    if (blockedAfterAsk(chatId)) return;
     const idx = [...mine, ...theirs];
     if (!idx.length) return toastr.info('다시 보이게 할 메시지가 없어요.', APP_NAME);
     setHidden(idx, false);

@@ -578,6 +578,14 @@ function lmInput(header, text, value = '', options = {}) {
     return ctx().Popup.show.input(header, text, value, { allowVerticalScrolling: true, ...options });
 }
 
+// v2.8.27: a question window can stay open for minutes. Meanwhile auto-compress (or another job)
+// may have started, or the chat may have been switched. Ask again right before the work begins.
+function blockedAfterAsk(chatId) {
+    if (busy) { toastr.warning('창이 열려 있는 동안 다른 작업이 시작됐어요. 끝난 뒤에 다시 해 주세요.', APP_NAME); return true; }
+    if (!stillSameChat(chatId)) { toastr.warning('그 사이 채팅이 바뀌어서 하지 않았어요.', APP_NAME); return true; }
+    return false;
+}
+
 // A test panel belongs to one chat.
 function refreshMemTestOnChatChange() {
     if (memTestPanel?.isConnected) renderMemTest();

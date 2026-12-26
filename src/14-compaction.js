@@ -217,7 +217,7 @@ Reply with exactly this block and nothing else:
     for (const x of memory.shifts || []) if (runIds.includes(x.episodeId)) x.episodeId = SAGA_OWNER;
     for (const a of memory.archive) if (runIds.includes(a.ownerId)) a.ownerId = SAGA_OWNER;
     const from = run.reduce((m, n) => (n.from >= 0 && (m < 0 || n.from < m) ? n.from : m), -1);
-    const to = run[run.length - 1].to;
+    const to = Math.max(run[run.length - 1].to, memory.saga.coversTo ?? -1);
     setSagaParts(memory, [...(memory.saga.parts || []), { id: newId(), from, to, text: part, when: joinWhen(run[0].when, run[run.length - 1].when) }], to);
     memory.timeline = memory.timeline.filter(n => !runIds.includes(n.id));
     return true;
@@ -513,13 +513,15 @@ async function compactInternalImpl(chatId, { force }) {
     const failed = new Set();
     const failCount = new Map();
     let lastError = null;
+    let retry = false;
     // A manual 정리 may use a different model, so let it try the saga again.
     if (force) { const m0 = getMemory(true); if (m0) delete m0.sagaCondenseFailed; }
     for (let iteration = 0; iteration < (force ? 60 : 25); iteration++) {
         if (abortController?.signal.aborted || !stillSameChat(chatId)) break;
         const memory = getMemory(true);
         const overBudget = estTokens(buildMemoryTextRaw(memory)) > s.memoryBudget;
-        const forceThisRound = force && iteration === 0;
+        const forceThisRound = force && (iteration === 0 || retry);
+        retry = false;
         let step = null;
         const structural = memory.timeline.filter(n => n.tier === 'episode').length > s.maxEpisodes
             || memory.timeline.filter(n => n.tier === 'chapter').length > s.maxChapters;
@@ -538,11 +540,13 @@ async function compactInternalImpl(chatId, { force }) {
                 // Models sometimes refuse once and then comply, so give each step a second chance.
                 failCount.set(name, (failCount.get(name) || 0) + 1);
                 if (failCount.get(name) >= 2 || isAuthError(err)) failed.add(name);
+                else retry = true;
                 lastError = err;
                 console.warn(LOG_PREFIX, `compaction step ${name} failed`, err);
             }
         };
-        if (pruneLedger(memory) && !structural) step = 'prune';
+        const pruned = pruneLedger(memory);
+        if (pruned && !structural) step = 'prune';
         await tryStep('chapter', () => stepChapter(memory, false));
         await tryStep('saga', () => stepSaga(memory, false));
         if (overBudget || forceThisRound) {
@@ -569,8 +573,12 @@ async function compactInternalImpl(chatId, { force }) {
             await tryStep('ledger:again', () => condenseLedger(memory, ledgerLimit, { again: true }));
             await tryStep('ledger:last', () => trimLedger(memory, 0.4, { deepest: true, last: true, limit: ledgerLimit }));
         }
+        // Small records moved to the archive are a change too, also when merging did not work.
+        if (!step && pruned) step = 'prune';
         if (!step) {
             memory.history.pop();
+            // v2.8.27: the second chance promised above. The run used to end here instead.
+            if (retry) continue;
             break;
         }
         if (!stillSameChat(chatId)) break;
@@ -596,7 +604,7 @@ async function runCompact() {
     try {
         const did = await compactInternal(chatId, { force: true });
         if (did) syncAfter();
-        toastr[did ? 'success' : 'info'](did ? '덜 중요한 기억을 압축했습니다.' : '더 압축할 기억이 없습니다.');
+        toastr[did ? 'success' : 'info'](did ? '덜 중요한 기억을 압축했습니다.' : lastCompactRefused.length ? '모델이 두 번 다 거부하거나 형식을 틀려서 정리하지 못했어요. 활동 기록에 이유가 있어요.' : '더 압축할 기억이 없습니다.');
         const after = getMemory(false);
         const total = after ? estTokens(buildMemoryText(after)) : 0;
         if (after && total > getSettings().memoryBudget) {

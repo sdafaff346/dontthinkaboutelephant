@@ -614,6 +614,8 @@ function findStatusBars(text, { raw = null, noPin = false } = {}) {
     const re = statusRegex();
     if (re) {
         const out = [];
+        // v2.8.27: a pattern written with tags cannot match the text after its tags were removed.
+        if (raw && raw !== text && re.source.includes('<') && !String(text).match(re)) return barsFromRegex(rawForStatus(raw), re, { html: true });
         for (const m of String(text).matchAll(re)) {
             if (!m[0].trim()) continue;
             const body = (m[1] ?? m[0]).trim();
@@ -670,7 +672,9 @@ function latestStatus(memory = getMemory(false), before = null) {
             return bar;
         }
     }
-    return before === null && memory?.statusBar?.raw ? memory.statusBar : null;
+    // Remembered from before the part just looked through. One from inside it was in a message
+    // that has since been deleted, swiped away or edited (v2.8.27).
+    return before === null && memory?.statusBar?.raw && memory.statusBar.at <= end - 300 ? memory.statusBar : null;
 }
 
 function statusOneLine(bar) {
@@ -940,13 +944,14 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     const memory = getMemory(false);
     if (!memory || !indices.length) return toastr.info('요약 구간 안에 빠져 있는 이야기 메시지가 없어요.', APP_NAME);
     const s = getSettings();
+    const chatId = ctx().getCurrentChatId();
     const groups = groupStoryGaps(indices);
     if (ask) {
         const ok = await lmConfirm('이야기로 바꾼 메시지 넣기',
             `이미 요약한 구간 안에 이야기로 바꾼 메시지가 ${indices.length}개 있어요 (#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}). 압축이 지나간 자리라 그냥 두면 요약되지 않고 AI에게 원문 그대로 계속 보내져요.<br><br>지금 ${groups.length}번 요약해서 그 자리에 에피소드로 끼워 넣고, 원본은 AI에게서 숨길까요? 주변 기억은 그대로 둬요.`);
         if (!ok) { toastr.info('나중에 설정 → 챙길 것 → QR 메시지 분류에서 저장하면 다시 물어봐요.', APP_NAME); return; }
+        if (blockedAfterAsk(chatId)) return;
     }
-    const chatId = ctx().getCurrentChatId();
     const { chat } = ctx();
     busy = true;
     abortController = new AbortController();

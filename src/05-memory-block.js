@@ -133,6 +133,8 @@ async function runCanonPick() {
         await persistChat();
         toastr.success(`핵심 사실 ${memory.canon.facts.length}개를 골랐어요.`, APP_NAME);
     } catch (err) {
+        // Nothing was changed, so there is nothing to undo.
+        if (memory.history[memory.history.length - 1]?.label === '핵심 사실 고르기') memory.history.pop();
         if (String(err?.message) === 'aborted') toastr.info('중지했습니다.');
         else reportError('핵심 사실 고르기 실패', err);
     } finally {

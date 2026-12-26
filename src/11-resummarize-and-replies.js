@@ -53,14 +53,15 @@ async function runFillGaps({ asked = false } = {}) {
     const memory = getMemory(false);
     const gaps = summaryGaps(memory);
     if (!gaps.length) return toastr.info('요약이 빠진 구간이 없어요.');
+    const chatId = ctx().getCurrentChatId();
     if (!asked) {
         const ok = await lmConfirm('빈 구간 다시 요약',
             `요약이 빠진 구간이 있어요: ${gapLabel(gaps)}.<br><br>지금 다시 요약할까요? 요약한 뒤 원본은 다른 구간처럼 숨겨요. 되돌리기로 되돌릴 수 있어요.`);
-        if (!ok) return;
+        if (!ok || blockedAfterAsk(chatId)) return;
+        if (JSON.stringify(summaryGaps(memory)) !== JSON.stringify(gaps)) return toastr.info('창이 열려 있는 동안 기억이 바뀌었어요. 한 번 더 눌러 주세요.', APP_NAME);
     }
     const s = getSettings();
     const { chat } = ctx();
-    const chatId = ctx().getCurrentChatId();
     const batches = gaps.flatMap(g => planBatches(g.from, g.to));
     if (!batches.length) return toastr.info('요약할 내용이 없어요.');
     busy = true;
@@ -68,6 +69,7 @@ async function runFillGaps({ asked = false } = {}) {
     setBusyUI(true);
     const undoMark = beginUndoGroup(memory);
     let added = 0;
+    let saved = 0;
     try {
         for (const batch of batches) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
@@ -88,6 +90,7 @@ async function runFillGaps({ asked = false } = {}) {
                 pinned: false, condensed: 0, includeHidden: false,
                 stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: node.verified || false,
                 msgCount: batch.to - batch.from + 1,
+                shiftScan: !!s.changesEnabled,
             };
             const at = memory.timeline.findIndex(n => n.from > batch.from);
             if (at < 0) memory.timeline.push(fresh); else memory.timeline.splice(at, 0, fresh);
@@ -105,6 +108,7 @@ async function runFillGaps({ asked = false } = {}) {
         }
         if (added && stillSameChat(chatId)) {
             await persistChat();
+            saved = added;
             const left = summaryGaps(memory);
             toastr.success(`빈 구간을 에피소드 ${added}개로 채웠어요.${left.length ? ` 남은 구간: ${gapLabel(left)}` : ''}`, APP_NAME);
             logActivity('compress', `빈 구간 요약: 에피소드 ${added}개`);
@@ -116,6 +120,10 @@ async function runFillGaps({ asked = false } = {}) {
         else reportError('빈 구간 요약 실패', err);
     } finally {
         endUndoGroup(stillSameChat(chatId) ? getMemory(false) : null, undoMark, added ? `빈 구간 요약 (${added}개)` : '');
+        // v2.8.27: stopped or failed part way: the gaps filled before that are kept as well.
+        if (added > saved && stillSameChat(chatId)) {
+            try { await persistChat(); } catch (err) { console.warn(LOG_PREFIX, 'gap save failed', err); }
+        }
         busy = false;
         abortController = null;
         setBusyUI(false);
@@ -134,12 +142,13 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
     const { chat } = ctx();
     const indices = [];
     chat.forEach((m, i) => { if (m?.extra?.lm_owner === nodeId) indices.push(i); });
-    const lines = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim())).map(i => messageLine(chat[i], i, { thoughts: true }));
+    const used = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim()));
+    const lines = used.map(i => messageLine(chat[i], i, { thoughts: true }));
     if (!lines.length) return toastr.warning('원본 메시지를 찾지 못했어요.');
     if (estTokens(lines.join('\n')) > s.batchTokens) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
-    const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices, notes };
+    const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices: used, notes }; // one number per line
     // v2.8.7: only the newest memory may update the fact sheet, scene and foreshadowing. An older
     // stretch describes how things were back then (strangers, the first place they met), and
     // writing that over the present turned a married couple back into strangers. This is what
@@ -456,9 +465,10 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             // v2.8.13: that mark is kept apart from the scene's own mark. The scene used to be
             // stamped "as of this reply" even when the memo left its time and place alone, so an
             // old park bench stayed the "current" place through a later phone call at night.
+            const memoFrom = memoAt(memory);
             memory.memoAt = Math.max(memory.memoAt ?? -1, messageId);
             if (applyLedgerOps(memory, ops, messageId, { unseen })) {
-                recordLiveTurn(memory, msg, messageId, ops, before, unseen);
+                recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();
@@ -495,7 +505,8 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         renderLive();
         const next = pendingTurn;
         pendingTurn = null;
-        if (next !== null && next !== messageId && stillSameChat(chatId)) setTimeout(() => afterTurn(next), 0);
+        // The same number can be another reply by now: the user swiped while this one was checked.
+        if (next !== null && (next !== messageId || moved()) && stillSameChat(chatId)) setTimeout(() => afterTurn(next), 0);
     }
 }
 

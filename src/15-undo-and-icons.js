@@ -1,5 +1,26 @@
 // ---------------------------------------------------------------- undo / reset
 
+// A step can be older than a deletion at the end of the chat.
+function fitToChat(memory) {
+    const last = ctx().chat.length - 1;
+    memory.timeline = memory.timeline.filter(n => !(n.from > last));
+    for (const n of memory.timeline) if (n.to > last) { n.to = last; n.stale = true; }
+    if (memory.saga?.coversTo > last) memory.saga.coversTo = last;
+    if (memory.cursor > last) memory.cursor = last;
+    // The archive is not part of a step. What is back in the timeline or the ledger leaves it
+    // (a second copy there would also keep it from being archived again), and what a merged
+    // chapter held goes back under that chapter.
+    const live = new Set([...memory.timeline, ...memory.ledger.entries].map(x => x.id));
+    memory.archive = memory.archive.filter(a => !live.has(a.id));
+    for (const a of memory.archive) {
+        if (a.kind !== 'timeline' || !a.ownerId || !(a.from >= 0)) continue;
+        const inSaga = a.ownerId === SAGA_OWNER && memory.saga.text && a.to <= memory.saga.coversTo;
+        if (inSaga || live.has(a.ownerId)) continue;
+        const owner = memory.timeline.find(n => n.from >= 0 && a.from >= n.from && a.to <= n.to);
+        if (owner) a.ownerId = owner.id;
+    }
+}
+
 async function runUndo() {
     if (busy) return toastr.warning('작업 중에는 되돌릴 수 없습니다.');
     const memory = getMemory(false);
@@ -12,9 +33,24 @@ async function runUndo() {
     const nowHidden = new Set(rangesToList(memory.hiddenRanges));
     ctx().chat.forEach((m, i) => { if (m?.is_system && m.extra?.lm_hidden) nowHidden.add(i); });
     const toUnhide = [...nowHidden].filter(i => !prevHidden.has(i));
+    // v2.8.27: and the other way round. A rewind (or deleting a memory) shows the originals again;
+    // undoing it brought the summary back and left them visible, so the AI got the same scenes
+    // twice. A message that still belongs to a summary was shown by the user's own hand: it stays.
+    const { chat } = ctx();
+    const toHide = [];
+    for (const i of prevHidden) {
+        const m = chat[i];
+        if (!m) prevHidden.delete(i);
+        else if (!m.is_system && m.extra?.lm_owner) prevHidden.delete(i);
+        else if (!m.is_system) toHide.push(i);
+    }
+    setHidden(toHide, true);
     setHidden(toUnhide, false);
     for (const i of toUnhide) { const m = ctx().chat[i]; if (m?.extra) delete m.extra.lm_hidden; }
     for (const key of Object.keys(previous)) memory[key] = previous[key];
+    if (!('memoAt' in previous)) delete memory.memoAt;
+    memory.hiddenRanges = listToRanges([...prevHidden].sort((a, b) => a - b));
+    fitToChat(memory);
     retagFromRanges(memory);
     await persistChat();
     refreshInjection();
@@ -89,6 +125,7 @@ async function runReset({ only = null } = {}) {
     const memory = getMemory(false);
     if (!memory) return toastr.info('기억이 없습니다.');
     const c = ctx();
+    const chatId = c.getCurrentChatId();
     const hiddenCount = rangesToList(memory.hiddenRanges).length;
     const body = document.createElement('div');
     body.innerHTML = `<div class="lm-root lm-reset">
@@ -126,7 +163,7 @@ async function runReset({ only = null } = {}) {
     });
     sync();
     const ok = await new c.Popup(body, c.POPUP_TYPE.CONFIRM, '', { okButton: '고른 것 지우기', cancelButton: '취소', leftAlign: true, allowVerticalScrolling: true }).show();
-    if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
+    if (ok !== c.POPUP_RESULT.AFFIRMATIVE || blockedAfterAsk(chatId)) return;
     const parts = boxes().filter(b => b.checked).map(b => b.value);
     if (!parts.length) return toastr.info('고른 게 없어서 아무것도 지우지 않았어요.');
     const keepHidden = body.querySelector('input[name=lm_reset_hidden]:checked')?.value !== 'show';

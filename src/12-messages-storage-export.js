@@ -133,9 +133,10 @@ async function pinMessage(id) {
     const c = ctx();
     const msg = c.chat[id];
     if (!msg) return;
+    const chatId = c.getCurrentChatId();
     const value = await lmInput('기억에 새기기', '코끼리가 꼭 기억할 내용으로 다듬어 주세요. 이 내용은 항상 AI에게 전달돼요.', stripMessage(msg.mes).slice(0, 500), { rows: 6 });
     const text = String(value ?? '').trim();
-    if (!text) return;
+    if (!text || blockedAfterAsk(chatId)) return;
     const memory = getMemory(true);
     pushHistory(memory, '기억에 새기기');
     const added = addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
@@ -311,6 +312,7 @@ async function openBackups() {
     const c = ctx();
     const lf = store();
     if (!lf) return toastr.error('이 브라우저에서는 백업 저장소를 쓸 수 없어요.');
+    const chatId = c.getCurrentChatId();
     let list = (await lf.getItem(backupKey())) || [];
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>백업</h3>
@@ -340,6 +342,7 @@ async function openBackups() {
             if (busy) return toastr.warning('작업 중에는 백업으로 되돌릴 수 없어요. 작업이 끝난 뒤에 해 주세요.');
             const item = list.find(b => b.at === Number(restore.dataset.restore));
             if (!item || !await lmConfirm('백업으로 되돌리기', `${esc(item.label)} (${new Date(item.at).toLocaleString()}) 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
+            if (blockedAfterAsk(chatId)) return;
             await restoreMemory(item.data, '백업 복원');
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
@@ -377,7 +380,18 @@ function carryOver(memory) {
     (m.hooks || []).forEach(h => { h.from = -1; if (h.status === 'resolved') h.resolvedAt = -1; });
     m.timeline.forEach(n => { n.review = null; });
     m.saga.coversTo = -1;
-    m.ledger.entries.forEach(e => { e.updatedAt = -1; });
+    // v2.8.27: the parts of the story so far still named the old chat's messages in the prompt.
+    (m.saga.parts || []).forEach(mark);
+    m.ledger.entries.forEach(e => {
+        e.updatedAt = -1;
+        delete e.firstAt;
+        (e.trail || []).forEach(t => { if (t.at >= 0) t.at = -1; });
+    });
+    // Notes about the old chat's own messages.
+    m.liveTurns = [];
+    m.checkpoint = null;
+    m.statusBar = null;
+    m.audit = null;
     (m.cast || []).forEach(member => {
         member.quotes.forEach(q => { if (q.at >= 0) q.at = -2; });
         member.growth.forEach(g => { g.at = -1; });
@@ -401,8 +415,10 @@ async function saveHandoff() {
 }
 
 async function applyHandoff(data) {
+    const chatId = ctx().getCurrentChatId();
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
+    if (blockedAfterAsk(chatId)) return false;
     await restoreMemory({ ...data.memory, cursor: -1, memoAt: -1, hiddenRanges: [] }, '이어가기');
     toastr.success('이전 채팅의 기억을 이어받았어요.', APP_NAME);
     return true;

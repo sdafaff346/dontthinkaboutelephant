@@ -402,13 +402,14 @@ async function harvestVoices() {
     const speakers = speakerSamples();
     if (!speakers.length) return toastr.info('말투를 모을 만큼 대사가 쌓인 캐릭터가 없어요.');
     const memory = getMemory(true);
+    const chatId = ctx().getCurrentChatId();
     const existing = speakers.map(sp => castFind(memory, sp.name)).filter(m => m && m.speech && !m.lockSpeech);
     let overwrite = false;
     if (existing.length) {
         overwrite = await lmConfirm('말투 다시 모으기',
             `이미 말투 설명이 있는 인물 ${existing.length}명(${existing.map(m => m.name).join(', ')})도 원본 대사를 보고 새로 고칠까요?\n\n"아니요"를 누르면 비어 있는 칸만 채우고 대사 샘플만 더해요. 잠근 인물은 어느 쪽이든 건드리지 않아요.`);
+        if (blockedAfterAsk(chatId)) return;
     }
-    const chatId = ctx().getCurrentChatId();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -507,6 +508,7 @@ async function runFindShifts() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const memory = getMemory(true);
+    const chatId = ctx().getCurrentChatId();
     const episodes = shiftlessEpisodes(memory);
     const relations = unlabeledRelations(memory);
     if (!episodes.length && !relations.length) return toastr.info('찾을 게 없어요. 모든 기억에 관계·변화가 이미 정리돼 있어요.', '관계·변화 찾기');
@@ -525,8 +527,7 @@ async function runFindShifts() {
     const ok = await lmConfirm('관계·변화 찾기',
         `저장된 요약을 읽고 관계도에 쓸 짧은 사이 이름과 감정·관계 변화를 채워요. 원본 메시지는 다시 읽지 않아요.<br><br>요약 ${episodes.length}개 · 관계 항목 ${relations.length}개 · 모델 호출 약 ${calls}번<br>이미 정리된 요약과 직접 고친 내용은 건드리지 않아요.`,
         { okButton: '찾기', cancelButton: '취소' });
-    if (!ok) return;
-    const chatId = ctx().getCurrentChatId();
+    if (!ok || blockedAfterAsk(chatId)) return;
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);

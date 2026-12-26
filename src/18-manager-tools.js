@@ -40,6 +40,7 @@ async function runAlignLanguage() {
     if (!lang) return toastr.info('설정 → 요약 → "요약 언어"를 English 같은 한 언어로 정하면 쓸 수 있어요.', APP_NAME);
     const memory = getMemory(false);
     if (!memory || !hasContent(memory)) return toastr.info('맞출 기억이 아직 없어요.');
+    const chatId = ctx().getCurrentChatId();
     const fields = foreignFields(memory, lang);
     const label = { en: '영어', ko: '한국어', ja: '일본어', zh: '중국어' }[getSettings().language] || lang;
     if (!fields.length) return toastr.success(`기억이 이미 모두 ${label}로 적혀 있어요.`, APP_NAME);
@@ -48,8 +49,7 @@ async function runAlignLanguage() {
     const calls = Math.max(1, Math.ceil(tokens / Math.max(400, Math.min(TRANSLATE_BATCH_TOKENS, Math.floor(getSettings().maxOutputTokens * 0.45)))), Math.ceil(fields.length / 12));
     const ok = await lmConfirm('기억을 요약 언어로 맞추기',
         `기억 중 ${fields.length.toLocaleString()}곳이 ${label}가 아닌 말로 적혀 있어요. 요약 모델을 ${calls}번쯤 불러 ${label}로 옮겨요. 이름과 대사 인용은 그대로 둬요. 다시 요약하지 않아도 되고, 되돌리기로 되돌릴 수 있어요. 진행할까요?`);
-    if (!ok) return;
-    const chatId = ctx().getCurrentChatId();
+    if (!ok || blockedAfterAsk(chatId)) return;
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -926,6 +926,7 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
     if (busy) return toastr.warning('작업 중입니다.');
     const memory = getMemory(false);
     if (!memory || !hasContent(memory)) return toastr.info('지울 기억이 없어요.');
+    const chatId = ctx().getCurrentChatId();
     const { chat } = ctx();
     if (cut === null) {
         const suggested = foreignTailCut(memory);
@@ -943,7 +944,7 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
         const ok = await lmConfirm(`#${cut - 1}까지의 기억만 남기기`, cutSummaryText(memory, plan).join('<br>') + '<br><br>되돌리기로 되돌릴 수 있어요. 진행할까요?');
         if (!ok) return;
     }
-    const chatId = ctx().getCurrentChatId();
+    if (blockedAfterAsk(chatId)) return;
     const done = cutMemoryAt(memory, cut);
     if (!stillSameChat(chatId)) return;
     await persistChat();
@@ -1003,6 +1004,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     const memory = getMemory(true);
     const root = document.createElement('div');
     const t0 = performance.now();
+    const opened = managerSnapshot(memory);
     const lazy = new Map();
     const html = iconsToRefs(managerHtml(memory, lazy));
     const t1 = performance.now();
@@ -1054,7 +1056,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
         afterSave = action;
         await popup.completeAffirmative();
     };
-    const saveManagerEdits = () => saveManagerEditsImpl({ root, memory, chatId });
+    const saveManagerEdits = () => saveManagerEditsImpl({ root, memory, chatId, opened });
 
     const lastPicked = new WeakMap();
     const paneOf = (el) => el.closest('.lm-pane');
@@ -1353,7 +1355,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_storydoc, #lm_fix_words, #lm_audit, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_storydoc, #lm_fix_words, #lm_audit, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_statusdetect, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -1564,6 +1566,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             }
             if (!data || !Array.isArray(data.timeline) || !data.ledger) throw new Error('코끼리를 생각하지마 기억 파일이 아니에요.');
             if (!await lmConfirm('기억 가져오기', '현재 기억을 파일 내용으로 바꿀까요? 되돌리기로 취소할 수 있어요.')) return;
+            if (blockedAfterAsk(chatId)) return;
             await closeThen(async () => {
                 await restoreMemory(data, '가져오기');
                 toastr.success('기억을 가져왔어요.');
@@ -1601,12 +1604,81 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     if (saved && afterSave) await afterSave();
 }
 
-async function saveManagerEditsImpl({ root, memory, chatId }) {
-    if (!stillSameChat(chatId)) return toastr.warning('채팅이 바뀌어서 저장하지 않았습니다.');
+// v2.8.27: the manager can stay open while automatic work goes on (compress, the light memo).
+// Saving used to write back the lists as they were drawn, so summaries made in the meantime were
+// lost while their messages stayed hidden. What was there at opening is kept to tell the user's
+// changes apart from the others.
+const MANAGER_KEYS = ['frame', 'cast', 'saga', 'timeline', 'ledger', 'events', 'shifts', 'archive', 'wiki', 'hooks'];
+
+function managerSnapshot(memory) {
+    return JSON.stringify({ cursor: memory.cursor, ...Object.fromEntries(MANAGER_KEYS.map(k => [k, memory[k]])) });
+}
+
+// Three versions of one list: at opening, in the window, now. Only what the user changed is put on
+// what is there now.
+function mergeEditedList(base, edited, now) {
+    const was = new Map((base || []).map(x => [x.id, x]));
+    const mine = new Map((edited || []).map(x => [x.id, x]));
+    const out = [];
+    for (const x of now || []) {
+        if (!was.has(x.id)) { out.push(x); continue; }
+        if (!mine.has(x.id)) continue; // deleted in the window
+        out.push(mergeEditedFields(was.get(x.id), mine.get(x.id), x));
+    }
+    const current = new Set((now || []).map(x => x.id));
+    for (const x of edited || []) if (!was.has(x.id) && !current.has(x.id)) out.push(x); // added in the window
+    return out;
+}
+
+function mergeEditedFields(base, edited, now) {
+    const out = { ...now };
+    // An empty box is the same as a field that was never set.
+    const text = (v) => (v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && !v.length) ? '' : JSON.stringify(v));
+    for (const k of new Set([...Object.keys(base || {}), ...Object.keys(edited || {})])) {
+        if (text(base?.[k]) !== text(edited?.[k])) out[k] = edited?.[k];
+    }
+    return out;
+}
+
+function mergeManagerEdits(base, edited, now) {
+    const out = { frame: mergeEditedFields(base.frame, edited.frame, now.frame) };
+    for (const k of ['cast', 'timeline', 'events', 'shifts', 'archive', 'hooks']) out[k] = mergeEditedList(base[k], edited[k], now[k]);
+    out.ledger = {
+        ...now.ledger,
+        entries: mergeEditedList(base.ledger.entries, edited.ledger.entries, now.ledger.entries),
+        scene: mergeEditedFields(base.ledger.scene, edited.ledger.scene, now.ledger.scene),
+    };
+    out.wiki = { ...now.wiki, pages: mergeEditedList(base.wiki?.pages, edited.wiki?.pages, now.wiki?.pages) };
+    if (String(base.saga.text || '') === String(edited.saga.text || '')) out.saga = now.saga;
+    else if (String(base.saga.text || '') === String(now.saga.text || '')) out.saga = edited.saga;
+    else {
+        const parts = mergeEditedList(base.saga.parts, edited.saga.parts, now.saga.parts);
+        out.saga = { ...now.saga, parts, text: joinSagaParts(parts) };
+    }
+    return out;
+}
+
+async function saveManagerEditsImpl({ root, memory, chatId, opened = null }) {
+    if (busy && stillSameChat(chatId)) {
+        toastr.info('다른 작업이 끝나면 바로 저장할게요. 채팅을 옮기지 말아 주세요.', APP_NAME);
+        while (busy && stillSameChat(chatId)) await sleep(200);
+    }
+    // false, not the notice itself: what was to follow the save must not run without it (v2.8.27).
+    if (!stillSameChat(chatId)) { toastr.warning('채팅이 바뀌어서 저장하지 않았습니다.'); return false; }
     const current = getMemory(true);
-    if (current !== memory) return toastr.warning('기억이 바뀌어서 저장하지 않았습니다. 다시 열어주세요.');
+    if (current !== memory) { toastr.warning('기억이 바뀌어서 저장하지 않았습니다. 다시 열어주세요.'); return false; }
     const t0 = performance.now();
-    const edited = collectManager(root, memory);
+    let edited;
+    if (opened && opened !== managerSnapshot(current)) {
+        const base = { ...memory, ...JSON.parse(opened) };
+        const mine = collectManager(root, base);
+        edited = mergeManagerEdits(base, mine, current);
+        const still = new Set(current.timeline.map(n => n.id));
+        const texts = new Map(base.timeline.map(n => [n.id, n.text]));
+        const lost = mine.timeline.filter(n => !still.has(n.id) && texts.get(n.id) !== n.text).length;
+        if (lost) toastr.warning(`고친 요약 ${lost}개는 그 사이 다른 기억으로 합쳐져서 넣지 못했어요. 합쳐진 기억에서 다시 고쳐 주세요.`, APP_NAME, { timeOut: 12000 });
+        logActivity('manager', '기억장을 열어 둔 동안 기억이 바뀌어서, 고친 부분만 새 기억에 합쳤어요');
+    } else edited = collectManager(root, memory);
     const t1 = performance.now();
     pushHistory(current, '직접 편집');
     const keptIds = new Set(edited.timeline.map(n => n.id));
@@ -1616,7 +1688,7 @@ async function saveManagerEditsImpl({ root, memory, chatId }) {
         edited.shifts = (edited.shifts || []).filter(x => !removedIds.has(x.episodeId));
         edited.archive = edited.archive.filter(a => !removedIds.has(a.ownerId));
     }
-    for (const key of ['frame', 'cast', 'saga', 'timeline', 'ledger', 'events', 'shifts', 'archive', 'wiki', 'hooks']) current[key] = edited[key];
+    for (const key of MANAGER_KEYS) current[key] = edited[key];
     // A hand edit should show up in the memory block itself, not as a "changed since" note.
     current.rev = (current.rev || 0) + 1;
     const shown = root.querySelector('#lm_restore_mode')?.value === 'show';

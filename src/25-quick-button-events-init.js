@@ -210,6 +210,17 @@ function checkOtherMemoryExtensions() {
     toastr.warning(`${others.join(', ')}도 켜져 있어요. 기억 확장 둘이 함께 요약하고 넣으면 같은 이야기가 프롬프트에 두 번 들어가고 API도 두 배로 써요. 하나만 켜 두세요.`, APP_NAME, { timeOut: 12000 });
 }
 
+// v2.8.27: another reply now stands where the memo had read up to. It has not been read yet.
+function memoNotRead(id) {
+    const memory = getMemory(false);
+    const n = Number(id);
+    if (!memory || !Number.isInteger(n) || ctx().chat[n]?.extra?.lm_turn || n <= memory.cursor) return;
+    let changed = false;
+    if (memory.memoAt >= n) { memory.memoAt = n - 1; changed = true; }
+    if (memory.ledger.scene.at === n) { memory.ledger.scene.at = n - 1; changed = true; }
+    if (changed) ctx().saveMetadataDebounced?.();
+}
+
 function forgetCarriedSwipeData(id) {
     const msg = ctx().chat[id];
     if (!msg?.extra) return;
@@ -220,6 +231,7 @@ function forgetCarriedSwipeData(id) {
     decorateMessage(id);
     // The swipe the user left made live changes to the fact sheet; roll them back like a swipe away.
     undoRemovedLiveTurns();
+    memoNotRead(id);
 }
 
 async function onMessageDeleted() {
@@ -236,13 +248,15 @@ async function onMessageDeleted() {
     if (!memory) return;
     if (memory.ledger.scene.at > last) memory.ledger.scene.at = last;
     if (memory.memoAt > last) memory.memoAt = last;
+    for (const e of memory.ledger.entries) if (e.updatedAt > last) e.updatedAt = last;
+    for (const h of memory.hooks || []) if (h.resolvedAt > last) h.resolvedAt = last;
     moveAuditMarks(memory);
     ctx().saveMetadataDebounced?.();
 }
 
 function onMessageSwiped(id) {
     onMessageEdited(id);
-    try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
+    try { undoRemovedLiveTurns(); memoNotRead(id); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
 }
 
 // ---------------------------------------------------------------- init

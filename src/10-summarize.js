@@ -374,13 +374,17 @@ function mergeLedgerValue(oldValue, newValue) {
 // unseen: keys (ledgerKey) that changed after the prompt for these ops was built, so the model
 // never saw them. That happens when several stretches are summarized at once: a "set" there is
 // merged into the entry instead of replacing it, and a "delete" of it is ignored (v2.8.2).
+function findLedgerEntry(entries, cat, key) {
+    const same = (a, b) => (cat === 'relation' ? relationKey(a) : String(a)).toLowerCase() === String(b).toLowerCase()
+        || (cat === 'item' && itemKeyNorm(a) && itemKeyNorm(a) === itemKeyNorm(b));
+    return entries.find(e => e.cat === cat && (same(e.key, key) || (cat === 'item' && (e.aliases || []).some(a => same(a, key)))));
+}
+
 function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     let applied = 0;
     const entries = memory.ledger.entries;
-    const same = (cat, a, b) => (cat === 'relation' ? relationKey(a) : String(a)).toLowerCase() === String(b).toLowerCase()
-        || (cat === 'item' && itemKeyNorm(a) && itemKeyNorm(a) === itemKeyNorm(b));
-    const find = (cat, key) => entries.find(e => e.cat === cat && (same(cat, e.key, key) || (cat === 'item' && (e.aliases || []).some(a => same(cat, a, key)))));
+    const find = (cat, key) => findLedgerEntry(entries, cat, key);
     for (const op of ops) {
         if (!op || typeof op !== 'object') continue;
         const kind = ledgerOpKind(op);
@@ -461,7 +465,7 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
                 if (cat === 'item') applyItemFields(entries[entries.length - 1], op, atIndex);
             }
             applied++;
-        } else if (kind === 'close' && existing) {
+        } else if (kind === 'close' && existing && !existing.pinned) { // v2.8.27: pinned stays open too
             existing.status = 'closed';
             existing.updatedAt = atIndex;
             applied++;
@@ -490,15 +494,18 @@ function ledgerSnapshot(memory, ops) {
     for (const op of ops || []) {
         const kind = op && typeof op === 'object' ? ledgerOpKind(op) : '';
         if (kind === 'scene' || !(op?.cat ?? op?.category) || !op?.key) continue;
-        const k = ledgerKey(op.cat ?? op.category, op.key);
+        // v2.8.27: found the way applyLedgerOps finds it. An item written under another spelling
+        // was changed but not noted here, so swiping that reply away left the change in place.
+        const cat = ledgerCat(op.cat ?? op.category);
+        const e = findLedgerEntry(memory.ledger.entries, cat, cat === 'relation' ? relationKey(op.key) : String(op.key).trim());
+        const k = e ? ledgerKey(e.cat, e.key) : ledgerKey(cat, op.key);
         if (k in entries) continue;
-        const e = memory.ledger.entries.find(x => ledgerKey(x.cat, x.key) === k);
         entries[k] = e ? structuredClone(e) : null;
     }
     return { scene: structuredClone(memory.ledger.scene || {}), entries };
 }
 
-function recordLiveTurn(memory, msg, messageId, ops, before, unseen = null) {
+function recordLiveTurn(memory, msg, messageId, ops, before, unseen = null, memoFrom = null) {
     if (!getSettings().liveStateUndo) return;
     const after = ledgerSnapshot(memory, ops);
     const id = newId();
@@ -506,7 +513,7 @@ function recordLiveTurn(memory, msg, messageId, ops, before, unseen = null) {
     msg.extra.lm_turn = id;
     // Only the unseen keys this memo touched, so a swipe back merges them again instead of replacing.
     const blind = Object.keys(after.entries).filter(k => unseen?.has(k));
-    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after, ...(blind.length ? { unseen: blind } : {}) }].slice(-40);
+    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after, ...(Number.isInteger(memoFrom) ? { memoFrom } : {}), ...(blind.length ? { unseen: blind } : {}) }].slice(-40);
 }
 
 function undoRemovedLiveTurns() {
@@ -521,6 +528,7 @@ function undoRemovedLiveTurns() {
         applyLedgerOps(memory, t.ops, t.at, { unseen: Array.isArray(t.unseen) ? new Set(t.unseen) : null });
         t.after = ledgerSnapshot(memory, t.ops);
         t.reverted = false;
+        if (Number.isInteger(t.memoFrom)) memory.memoAt = Math.max(memory.memoAt ?? -1, t.at);
         redone++;
     }
     const gone = memory.liveTurns.filter(t => !t.reverted && !shown.has(t.id));
@@ -556,7 +564,12 @@ function undoRemovedLiveTurns() {
             restored++;
         }
     }
-    for (const t of gone) t.reverted = true;
+    // v2.8.27: one memo covers several replies. When its notes go, the replies before the removed
+    // one have to be read again, or what happened in them was never noted.
+    for (const t of gone) {
+        t.reverted = true;
+        if (Number.isInteger(t.memoFrom) && (memory.memoAt ?? -1) <= t.at) memory.memoAt = Math.min(memory.memoAt ?? -1, t.memoFrom);
+    }
     if (redone) logActivity('check', `다시 보이는 답변의 자동 메모 ${redone}건을 다시 적용했어요`);
     if (restored || redone) {
         ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : persistChat();
@@ -739,6 +752,7 @@ function pushHistory(memory, label) {
     // trimming here could throw away the snapshot from before the job.
     if (undoGroupDepth) return;
     while (memory.history.length > max) memory.history.shift();
+    queueUndoSave(memory);
 }
 
 // One button press = one undo. A full compress saves a snapshot per batch, and the
@@ -762,6 +776,7 @@ function endUndoGroup(memory, mark, label) {
     if (undoGroupDepth) return;
     const max = getSettings().maxUndo;
     while (h.length > Math.max(max, 0)) h.shift();
+    queueUndoSave(memory);
 }
 
 // v2.8.8: undo steps are kept in the browser store (where backups are), not in the chat file.
@@ -807,6 +822,13 @@ function attachUndo(memory) {
     }).catch(err => console.warn(LOG_PREFIX, 'undo steps not loaded', err));
 }
 
+// The steps themselves were rewritten: the short signature cannot tell, so store them again.
+function undoStepsChanged(memory) {
+    const chatId = undoChat.get(memory);
+    if (chatId) undoSaved.delete(chatId);
+    queueUndoSave(memory);
+}
+
 function queueUndoSave(memory) {
     const chatId = memory && undoChat.get(memory);
     if (!chatId) return;
@@ -816,6 +838,8 @@ function queueUndoSave(memory) {
 
 async function flushUndo() {
     undoTimer = null;
+    // In the middle of a job the steps are not folded together yet; endUndoGroup asks again.
+    if (undoGroupDepth) return;
     const jobs = [...undoPending];
     undoPending.clear();
     const lf = store();
@@ -1076,6 +1100,15 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (!batches.length) return toastr.info('요약할 내용이 없습니다.');
     }
     if ((!all && !picked) || auto) batches = batches.slice(0, 1);
+    const chatId = ctx().getCurrentChatId();
+    const cursorAtAsk = getMemory(false)?.cursor ?? -1;
+    // The stretch was worked out before the question window opened.
+    const outdated = () => {
+        if (blockedAfterAsk(chatId)) return true;
+        if ((getMemory(false)?.cursor ?? -1) === cursorAtAsk && batches[batches.length - 1].to < ctx().chat.length) return false;
+        toastr.info('창이 열려 있는 동안 기억이 바뀌었어요. 한 번 더 눌러 주세요.', APP_NAME);
+        return true;
+    };
     if (picked) {
         const est = estimateCompress(batches);
         const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 고급의 '한 번에 보내는 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
@@ -1099,7 +1132,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             },
         );
         if (ok === 2 && canKeep) return runCompress({ upTo: keepTo, skipGaps: true });
-        if (!ok) return;
+        if (!ok || outdated()) return;
     } else if (batches.length > 1) {
         const est = estimateCompress(batches);
         const canBg = !globalThis.__LM_DETACHED__ && !!SELF_URL && getSettings().bgCompress && !bgQueuedFor();
@@ -1109,11 +1142,11 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             canBg ? { customButtons: [{ text: '백그라운드로', result: 2, appendAtEnd: true }] } : {},
         );
         if (ok === 2) return startBackgroundCompress({ asked: true });
-        if (!ok) return;
+        if (!ok || outdated()) return;
     }
     if (!includeHidden && !s.summarizeHidden) noteHiddenSkipped(hiddenSkipped(batches[0].from, batches[batches.length - 1].to), { auto });
 
-    const chatId = ctx().getCurrentChatId();
+    if (busy) return auto ? undefined : toastr.warning('이미 작업 중입니다.');
     busy = true;
     abortController = new AbortController();
     compressIsAuto = auto;
@@ -1181,7 +1214,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                         const choice = await previewEpisode(summary, batch);
                         if (choice.action === 'retry') {
                             setProgress(`다시 요약 중 (#${batch.from}~#${batch.to})`);
-                            summary = await summarizeBatch(memory, batch);
+                            summary = await one(batch); // checked like the first one (v2.8.27)
                             continue;
                         }
                         if (choice.action === 'stop') stop = true;

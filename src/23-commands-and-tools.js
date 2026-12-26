@@ -295,6 +295,7 @@ async function importOldSummary({ text = null, upTo = null } = {}) {
     if (memory.cursor >= 0 || memory.timeline.length || memory.saga?.text) {
         { toastr.warning('이 채팅에는 이미 기억이 있어요. 예전 요약 가져오기는 아직 요약하지 않은 채팅에서만 쓸 수 있어요. 기억장 → 더보기 → 초기화로 비운 뒤에 다시 해 주세요.', '예전 요약 가져오기', { timeOut: 12000 }); return false; }
     }
+    const chatId = ctx().getCurrentChatId();
     const last = ctx().chat.length - 1;
     if (text === null) {
         text = await lmInput('예전 요약 가져오기', '<p>다른 확장이나 로어북·메모장에 적어 둔 줄거리 요약을 붙여넣어 주세요. "지금까지의 이야기"로 들어가고, 그 다음부터 코끼리가 이어서 요약해요.</p>', '', { rows: 10, wide: true });
@@ -305,6 +306,12 @@ async function importOldSummary({ text = null, upTo = null } = {}) {
         if (v === null || v === false || v === '') return false;
         upTo = clampInt(v, 0, last, -1);
         if (upTo < 0) { toastr.warning('번호를 다시 확인해 주세요.'); return false; }
+    }
+    if (blockedAfterAsk(chatId)) return false;
+    // An automatic compress may have finished while the windows were open.
+    if (memory.cursor >= 0 || memory.timeline.length || memory.saga?.text) {
+        toastr.warning('창이 열려 있는 동안 이 채팅에 기억이 생겨서 넣지 않았어요.', APP_NAME);
+        return false;
     }
     pushHistory(memory, '예전 요약 가져오기');
     memory.saga = { text: String(text).trim(), coversTo: upTo };

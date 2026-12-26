@@ -17,6 +17,8 @@ async function withStyle(id, fn) {
         return await fn();
     } finally {
         Object.assign(s, saved);
+        // A save in the meantime (any setting, any extension) wrote the borrowed style (v2.8.27).
+        ctx().saveSettingsDebounced?.();
     }
 }
 
@@ -83,6 +85,7 @@ async function compareStyles() {
     const options = { [CURRENT_STYLE]: currentLabel, ...Object.fromEntries(Object.entries(styles).map(([id, st]) => [id, st.label])) };
     const other = Object.keys(styles).find(id => id !== s.promptStyle) || 'default';
     const est = estimateCompress([sample.batch]);
+    const chatId = c.getCurrentChatId();
     const pick = document.createElement('div');
     pick.innerHTML = `
 <div class="lm-root lm-cmp-setup">
@@ -94,12 +97,11 @@ async function compareStyles() {
 </div>`;
     applyThemeMode(pick.firstElementChild);
     const ok = await new c.Popup(pick, c.POPUP_TYPE.CONFIRM, '', { okButton: '비교 시작', cancelButton: '취소', allowVerticalScrolling: true }).show();
-    if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
+    if (ok !== c.POPUP_RESULT.AFFIRMATIVE || blockedAfterAsk(chatId)) return;
     const a = pick.querySelector('#lm_cmp_a').value;
     const b = pick.querySelector('#lm_cmp_b').value;
     if (a === b) return toastr.info('서로 다른 두 방식을 골라 주세요.');
 
-    const chatId = c.getCurrentChatId();
     const results = {};
     busy = true;
     abortController = new AbortController();
@@ -400,9 +402,10 @@ async function openMerge() {
     if (!src?.memory) { toastr.info('가져올 기억을 골라 주세요.'); return false; }
     const parts = [...root.querySelectorAll('.lm-merge-part input:checked')].map(x => x.value);
     if (!parts.length) { toastr.info('합칠 항목을 하나 이상 골라 주세요.'); return false; }
-    if (!stillSameChat(chatId)) return false;
+    if (blockedAfterAsk(chatId)) return false;
     const already = (getMemory(true).merged || []).some(x => x.label === src.label);
     if (already && !await lmConfirm('기억 합치기', `"${src.label}"의 기억은 이미 한 번 합쳤어요. 또 합칠까요? (겹치는 기록은 건너뛰어요)`)) return false;
+    if (blockedAfterAsk(chatId)) return false;
     return runMerge(src.memory, src.label, parts);
 }
 
