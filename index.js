@@ -11067,9 +11067,14 @@ function summaryGaps(memory) {
     const end = Math.min(memory.cursor, chat.length - 1);
     const gaps = [];
     let cur = null;
+    // v2.8.28: before v2.8.27 a summary could be lost while its messages kept its mark. Such a mark
+    // stands for nothing, unless another summary covers that message.
+    const live = new Set([SAGA_OWNER, ...memory.timeline.map(n => n.id)]);
+    const covered = (i) => memory.timeline.some(n => n.from >= 0 && n.from <= i && i <= n.to);
     for (let i = start; i <= end; i++) {
         const m = chat[i];
-        if (m?.extra?.lm_owner) {
+        const owner = m?.extra?.lm_owner;
+        if (owner && (live.has(owner) || covered(i))) {
             if (cur) gaps.push(cur);
             cur = null;
             continue;
@@ -11096,7 +11101,7 @@ function timelineCards(memory) {
     if (!gaps.length) return memory.timeline.map(nodeCard).join('');
     const items = [
         ...memory.timeline.map(n => ({ from: n.from, html: nodeCard(n) })),
-        ...gaps.map(g => ({ from: g.from, html: `<div class="lm-gap-card" data-gap-from="${g.from}" data-gap-to="${g.to}">${icon('alert')}<div class="lm-gap-text"><b>#${g.from}~#${g.to} 요약 없음</b><span>이 구간의 기억이 지워졌어요. 다시 요약하면 이 자리에 들어가요.</span></div><button type="button" class="lm-chipbtn lm-fill-gap">${icon('sparkle')}<span>다시 요약</span></button></div>` })),
+        ...gaps.map(g => ({ from: g.from, html: `<div class="lm-gap-card" data-gap-from="${g.from}" data-gap-to="${g.to}">${icon('alert')}<div class="lm-gap-text"><b>#${g.from}~#${g.to} 요약 없음</b><span>이 구간은 요약한 기억이 없어요. 다시 요약하면 이 자리에 들어가요.</span></div><button type="button" class="lm-chipbtn lm-fill-gap">${icon('sparkle')}<span>다시 요약</span></button></div>` })),
     ];
     // Stable: a memory and a gap never share a start.
     return items.sort((a, b) => a.from - b.from).map(x => x.html).join('');
@@ -12518,7 +12523,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.27';
+const EXT_VERSION = '2.8.28';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
