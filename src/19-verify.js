@@ -454,7 +454,7 @@ async function verifyAfterSummary(memory, batch, summary, { mode: forced = null 
             logActivity('compress', `${range} 요약에서 틀린 곳 ${issues.length}개를 찾아 다시 요약하는 중`, 'warn');
             setProgress(`지적받은 곳을 반영해서 다시 요약 중 (${range})`);
             const fixed = await summarizeBatch(memory, { ...batch, notes: reviewerNotes(issues) });
-            if (!fixed.node.blocked) {
+            if (!fixed.node.blocked && !fixed.node.cutOff) {
                 summary = fixed;
                 setProgress(`고친 요약 검수 중 (${range})`);
                 targets = verifyTargets(memory, summary.node, summary);

@@ -115,6 +115,13 @@ function currentChatRef() {
     return { chatId, characterId: c.characterId, avatar: ch.avatar, chName: ch.name, label: chatLabel(ch.name || c.name2 || '채팅', chatId) };
 }
 
+// v2.8.30: where the job's character is now. A job can wait through a reload, and the list may
+// have been reordered since; the card file tells which one it is.
+function bgCharacter(ref, characters) {
+    const id = (characters || []).findIndex(c => c?.avatar === ref.avatar);
+    return id >= 0 ? { id, name: characters[id].name || ref.chName } : { id: undefined, name: ref.chName };
+}
+
 async function readChatFile(ref) {
     const headers = ctx().getRequestHeaders();
     const res = ref.groupId
@@ -286,7 +293,8 @@ async function runBackgroundJob(entry) {
     Object.assign(settings, { previewBeforeSave: false, vectorEnabled: false, webFont: false, quickButton: false, checkContradictions: false, liveStateUpdate: false, autoBackupEvery: 0, autoCompress: false });
     const real = SillyTavern.getContext();
     const name1 = real.name1;
-    const name2 = ref.groupId ? real.name2 : (real.characters?.[ref.characterId]?.name || real.name2);
+    const who = ref.groupId ? { id: ref.characterId, name: real.name2 } : bgCharacter(ref, real.characters);
+    const name2 = who.name || real.name2;
     const keepRecent = Number(settings.keepRecent) || 0;
     const end = chat.length - 1 - keepRecent;
     if (end <= (baseMemory.cursor ?? -1)) return { nothing: true };
@@ -296,7 +304,7 @@ async function runBackgroundJob(entry) {
         chatMetadata: meta,
         name1,
         name2,
-        characterId: ref.characterId,
+        characterId: who.id,
         groupId: ref.groupId,
         extensionSettings: new Proxy({}, { get: (_t, k) => (k === MODULE ? settings : SillyTavern.getContext().extensionSettings[k]), has: (_t, k) => k === MODULE || k in SillyTavern.getContext().extensionSettings }),
         getCurrentChatId: () => ref.chatId,

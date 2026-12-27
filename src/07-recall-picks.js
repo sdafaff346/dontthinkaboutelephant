@@ -50,6 +50,18 @@ function pickKey(item) {
     return `${item.kind}:${item.from ?? ''}:${item.to ?? ''}:${hashString(String(item.display || ''))}`;
 }
 
+// v2.8.30: the numbers of waiting picks move with a deletion, like every other stored number.
+function movePicks(map) {
+    const p = recallPicks();
+    if (!map.size || !p?.items.length) return;
+    const at = (n) => (Number.isInteger(n) && n >= 0 ? map.point(n) : n);
+    const items = p.items.map(x => {
+        const moved = { ...x, from: at(x.from), to: at(x.to) };
+        return { ...moved, key: pickKey(moved) };
+    });
+    savePicks({ items, usedAt: p.usedAt === null ? null : at(p.usedAt) }, { now: false });
+}
+
 function isPicked(item) {
     const p = recallPicks();
     if (!p || p.usedAt !== null) return false;

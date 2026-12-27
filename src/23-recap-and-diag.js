@@ -13,6 +13,9 @@ function messageTime(msg) {
     if (typeof d === 'number') return d < 1e12 ? d * 1000 : d;
     const text = String(d).trim();
     if (/^\d+$/.test(text)) { const n = Number(text); return n < 1e12 ? n * 1000 : n; }
+    // Older SillyTavern files: "2023-12-6@11h 8m 33s 123ms", in local time.
+    const old = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})\s*@\s*(\d{1,2})h\s*(\d{1,2})m(?:\s*(\d{1,2})s)?/);
+    if (old) return new Date(+old[1], old[2] - 1, +old[3], +old[4], +old[5], +(old[6] || 0)).getTime();
     let t = Date.parse(text);
     if (Number.isNaN(t)) t = Date.parse(text.replace(/(\d)\s*(am|pm)$/i, '$1 $2'));
     return t;
@@ -51,7 +54,7 @@ function awayRecapHtml(data) {
       <h3>${icon('book')}지난 이야기</h3>
       <p class="lm-hint">${when}기억에 있는 내용만 모아 보여줘요. AI에게는 보내지 않아요.</p>
       ${data.story ? `<section><h4>지금까지의 이야기 (마지막 부분)</h4><p>${esc(clipText(data.story, 700))}</p></section>` : ''}
-      ${data.recent.length ? `<section><h4>최근 장면</h4><ul>${data.recent.map(n => `<li><b>${esc(n.title || '')}</b> <span class="lm-range">#${n.from}~#${n.to}</span><br>${esc(clipText(n.text, 220))}</li>`).join('')}</ul></section>` : ''}
+      ${data.recent.length ? `<section><h4>최근 장면</h4><ul>${data.recent.map(n => `<li><b>${esc(n.title || '')}</b> <span class="lm-range">${n.from >= 0 ? `#${n.from}~#${n.to}` : n.from === -1 ? '이전 채팅' : '원본 삭제됨'}</span><br>${esc(clipText(n.text, 220))}</li>`).join('')}</ul></section>` : ''}
       ${data.open.length ? `<section><h4>아직 안 풀린 일</h4><ul>${data.open.map(h => `<li>${esc(clipText(h.text, 160))}</li>`).join('')}</ul></section>` : ''}
       <p class="lm-hint">설정 → 챙길 것 → "오랜만에 열면 지난 이야기 보여주기"에서 끌 수 있어요.</p>
     </div>`;

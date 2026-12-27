@@ -213,7 +213,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
         return false;
     }
     const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
-    const n = await saveFixes(memory, chosen, '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
+    // v2.8.30: each goes right behind its sentence, so the latest moment is put in first.
+    const n = await saveFixes(memory, [...chosen].reverse(), '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
     if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
     return n > 0;
 }

@@ -3,14 +3,27 @@
 // and the recent replies themselves all carry it, so a tic or a word the user banned keeps coming
 // back. Words on the user's list are taken out of everything this extension injects and, if
 // wanted, out of the chat history sent with the request (the saved chat is not touched).
+// v2.8.30: a banned word goes together with its ending (한숨을, purring): cutting out only the
+// word left broken bits ("을", "ing") in what the AI reads. It is not taken out of the inside of
+// another word (string is not "ring").
+function bannedPattern(word) {
+    const body = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const LATIN = 'A-Za-z0-9\\u00C0-\\u024F';
+    const isLatin = (ch) => new RegExp(`[${LATIN}]`).test(ch);
+    if (/^[가-힣]$/.test(word)) return `(?<![가-힣])${body}${LONE_TAIL}`;
+    const before = isLatin(word[0]) ? `(?<![${LATIN}])` : '';
+    const last = word[word.length - 1];
+    const after = isLatin(last) ? `(?:['’]s|s|es|ed|ing|ly)?(?![${LATIN}])` : /[가-힣]/.test(last) ? '[가-힣]{0,6}' : '';
+    return before + body + after;
+}
+
 let bannedCache = { src: null, list: [], re: null };
 function bannedList() {
     const src = String(getSettings().bannedWords || '');
     if (bannedCache.src !== src) {
         const list = [...new Set(src.split(/[\n,，、]+/).map(w => w.trim()).filter(w => w.length >= 1).slice(0, 200))]
             .sort((a, b) => b.length - a.length);
-        const esc = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        bannedCache = { src, list, re: list.length ? new RegExp(list.map(esc).join('|'), 'gi') : null };
+        bannedCache = { src, list, re: list.length ? new RegExp(list.map(bannedPattern).join('|'), 'gi') : null };
     }
     return bannedCache;
 }

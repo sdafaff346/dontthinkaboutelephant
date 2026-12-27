@@ -98,7 +98,9 @@ function keyMatches(key, low, raw) {
     const re = keyRegex(key);
     if (re) return re.test(raw);
     if (re === false) return false;
-    return key.length >= 2 && low.includes(key.toLowerCase());
+    if (key.length >= 2) return low.includes(key.toLowerCase());
+    // v2.8.30: a one-letter key (검, 龙) counts too, but a syllable only as a word of its own.
+    return /[가-힣]/.test(key) ? loneSyllable(raw, key) : /[\u4E00-\u9FFF]/.test(key) && low.includes(key);
 }
 
 async function loreFor(text, budget = getSettings().loreTokenBudget) {

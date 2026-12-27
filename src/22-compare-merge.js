@@ -214,7 +214,14 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
         for (const a of src.archive) if (!arIds.has(a.id)) target.archive.push(a);
     }
     if (want.has('ledger')) {
-        const find = (cat, key) => target.ledger.entries.find(e => e.cat === cat && String(e.key).toLowerCase() === String(key).toLowerCase());
+        // v2.8.30: "A <-> B" and "B <-> A" are one relationship, and an item is known under its
+        // other spellings. "A -> B" keeps its direction.
+        const pair = (key) => {
+            const sides = relationKey(key).split(' <-> ');
+            return sides.length === 2 ? sides.map(normName).sort().join('\n') : '';
+        };
+        const find = (cat, key) => findLedgerEntry(target.ledger.entries, cat, cat === 'relation' ? relationKey(key) : String(key))
+            || (cat === 'relation' && pair(key) ? target.ledger.entries.find(e => e.cat === cat && pair(e.key) === pair(key)) : undefined);
         const ids = new Set(target.ledger.entries.map(e => e.id));
         for (const e of src.ledger.entries) {
             if (!e?.key || find(e.cat, e.key)) continue;

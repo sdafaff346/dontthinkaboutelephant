@@ -78,6 +78,14 @@ function retagOwners(fromIds, toId) {
     }
 }
 
+// v2.8.30: a word of one Hangul syllable ("진", "검") is part of countless others (사진, 진짜, 검사).
+// It counts only when it stands alone, with or without a particle or a form of address behind it.
+const LONE_TAIL = '(?:이(?=[가는를도의랑와에야]))?(?:이라고|라고|에게서|한테서|에게|한테|에서|으로|까지|부터|처럼|보다|이랑|하고|이나|이라|께서|은|는|이|가|을|를|의|에|와|과|도|만|로|랑|야|아|씨|님|들|군|양)?(?![가-힣])';
+
+function loneSyllable(text, syllable) {
+    return new RegExp(`(?<![가-힣])${syllable}${LONE_TAIL}`).test(String(text || ''));
+}
+
 function clearTags() {
     for (const msg of ctx().chat) {
         if (!msg?.extra) continue;
@@ -389,6 +397,7 @@ async function reconcileAfterDeletion() {
     // to the range of the chapter that now holds it.
     remapStoredNumbers(memory, positions, before, new Map(memory.timeline.map(n => [n.id, n])));
     remapUndoSteps(memory, positions);
+    movePicks(positions);
     // Saved right away: a stale stored position would move the same numbers twice next time.
     const restamped = stampPositions(chat);
     let maxOwned = -1;

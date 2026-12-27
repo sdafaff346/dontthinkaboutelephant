@@ -805,6 +805,14 @@ function retagOwners(fromIds, toId) {
     }
 }
 
+// v2.8.30: a word of one Hangul syllable ("진", "검") is part of countless others (사진, 진짜, 검사).
+// It counts only when it stands alone, with or without a particle or a form of address behind it.
+const LONE_TAIL = '(?:이(?=[가는를도의랑와에야]))?(?:이라고|라고|에게서|한테서|에게|한테|에서|으로|까지|부터|처럼|보다|이랑|하고|이나|이라|께서|은|는|이|가|을|를|의|에|와|과|도|만|로|랑|야|아|씨|님|들|군|양)?(?![가-힣])';
+
+function loneSyllable(text, syllable) {
+    return new RegExp(`(?<![가-힣])${syllable}${LONE_TAIL}`).test(String(text || ''));
+}
+
 function clearTags() {
     for (const msg of ctx().chat) {
         if (!msg?.extra) continue;
@@ -1116,6 +1124,7 @@ async function reconcileAfterDeletion() {
     // to the range of the chapter that now holds it.
     remapStoredNumbers(memory, positions, before, new Map(memory.timeline.map(n => [n.id, n])));
     remapUndoSteps(memory, positions);
+    movePicks(positions);
     // Saved right away: a stale stored position would move the same numbers twice next time.
     const restamped = stampPositions(chat);
     let maxOwned = -1;
@@ -2789,7 +2798,9 @@ function keyMatches(key, low, raw) {
     const re = keyRegex(key);
     if (re) return re.test(raw);
     if (re === false) return false;
-    return key.length >= 2 && low.includes(key.toLowerCase());
+    if (key.length >= 2) return low.includes(key.toLowerCase());
+    // v2.8.30: a one-letter key (검, 龙) counts too, but a syllable only as a word of its own.
+    return /[가-힣]/.test(key) ? loneSyllable(raw, key) : /[\u4E00-\u9FFF]/.test(key) && low.includes(key);
 }
 
 async function loreFor(text, budget = getSettings().loreTokenBudget) {
@@ -6867,14 +6878,27 @@ async function rerankTop(ranked, query, rescore, source = 'voyage') {
 // and the recent replies themselves all carry it, so a tic or a word the user banned keeps coming
 // back. Words on the user's list are taken out of everything this extension injects and, if
 // wanted, out of the chat history sent with the request (the saved chat is not touched).
+// v2.8.30: a banned word goes together with its ending (한숨을, purring): cutting out only the
+// word left broken bits ("을", "ing") in what the AI reads. It is not taken out of the inside of
+// another word (string is not "ring").
+function bannedPattern(word) {
+    const body = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const LATIN = 'A-Za-z0-9\\u00C0-\\u024F';
+    const isLatin = (ch) => new RegExp(`[${LATIN}]`).test(ch);
+    if (/^[가-힣]$/.test(word)) return `(?<![가-힣])${body}${LONE_TAIL}`;
+    const before = isLatin(word[0]) ? `(?<![${LATIN}])` : '';
+    const last = word[word.length - 1];
+    const after = isLatin(last) ? `(?:['’]s|s|es|ed|ing|ly)?(?![${LATIN}])` : /[가-힣]/.test(last) ? '[가-힣]{0,6}' : '';
+    return before + body + after;
+}
+
 let bannedCache = { src: null, list: [], re: null };
 function bannedList() {
     const src = String(getSettings().bannedWords || '');
     if (bannedCache.src !== src) {
         const list = [...new Set(src.split(/[\n,，、]+/).map(w => w.trim()).filter(w => w.length >= 1).slice(0, 200))]
             .sort((a, b) => b.length - a.length);
-        const esc = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        bannedCache = { src, list, re: list.length ? new RegExp(list.map(esc).join('|'), 'gi') : null };
+        bannedCache = { src, list, re: list.length ? new RegExp(list.map(bannedPattern).join('|'), 'gi') : null };
     }
     return bannedCache;
 }
@@ -7616,6 +7640,18 @@ function picksWaiting() {
 
 function pickKey(item) {
     return `${item.kind}:${item.from ?? ''}:${item.to ?? ''}:${hashString(String(item.display || ''))}`;
+}
+
+// v2.8.30: the numbers of waiting picks move with a deletion, like every other stored number.
+function movePicks(map) {
+    const p = recallPicks();
+    if (!map.size || !p?.items.length) return;
+    const at = (n) => (Number.isInteger(n) && n >= 0 ? map.point(n) : n);
+    const items = p.items.map(x => {
+        const moved = { ...x, from: at(x.from), to: at(x.to) };
+        return { ...moved, key: pickKey(moved) };
+    });
+    savePicks({ items, usedAt: p.usedAt === null ? null : at(p.usedAt) }, { now: false });
 }
 
 function isPicked(item) {
@@ -8864,7 +8900,7 @@ function errorHint(detail) {
             ? '요약 모델과 대신 쓸 모델 모두 이 구간을 거부했어요. 설정 → 요약 탭에서 다른 모델(예: DeepSeek, GLM, Claude)을 "검열되면 대신 쓸 모델"로 골라보세요.'
             : '모델의 검열 필터가 이 구간을 막았어요. 설정 → 요약 탭의 "검열되면 대신 쓸 모델"에 다른 모델 프로필(예: DeepSeek, GLM)을 골라두면 막힐 때만 자동으로 넘겨요.';
     }
-    if (/context|too long|maximum.*token|token.*(limit|exceed)|length/.test(d)) return '보낸 내용이 모델 한도보다 길어요. 범위 탭의 "한 구간 최대 토큰"을 줄여보세요.';
+    if (/context|too long|maximum.*token|token.*(limit|exceed)|length/.test(d)) return '보낸 내용이 모델 한도보다 길어요. 설정 → 요약 → 고급 설정의 "한 구간 최대 토큰"을 줄여보세요.';
     if (/publisher model[\s\S]{0,200}(not found|does not have access)/.test(d)) return 'Vertex AI에서 이 모델을 찾지 못했어요. 이 지역(us-central1, global 등)에 없는 모델이거나 프로젝트에 권한이 없어요. API 연결 → Vertex AI의 지역을 global로 바꾸거나, 그 지역에 있는 모델로 연결 프로필을 다시 저장해주세요.';
     if (/\b404\b|not found|no such model|unknown model/.test(d)) return '모델이나 주소를 찾지 못했어요. 프로필에 저장된 모델 이름을 확인해주세요.';
     if (d.includes('빈 응답')) return '모델이 빈 답을 보냈어요. 생각(추론) 모델이라면 요약 탭의 "응답 최대 토큰"을 8000 이상으로 늘려보세요.';
@@ -9923,7 +9959,7 @@ const LEDGER_SEND_ALL = 40;
 function mentionedIn(text, key) {
     const t = String(text || '').toLowerCase();
     return String(key || '').toLowerCase().split(/\s*(?:<->|->|[,/·()])\s*/).map(x => x.trim()).filter(x => x.length >= 1)
-        .some(x => (x.length >= 2 || /[\uAC00-\uD7AF]/.test(x)) && t.includes(x));
+        .some(x => (x.length >= 2 ? t.includes(x) : /[\uAC00-\uD7A3]/.test(x) && loneSyllable(t, x)));
 }
 
 function relevantLedgerEntries(memory, transcript) {
@@ -10459,6 +10495,12 @@ function attachUndo(memory) {
     const chatId = ctx().getCurrentChatId?.();
     if (chatId === undefined || chatId === null || chatId === '') return;
     undoChat.set(memory, String(chatId));
+    // v2.8.30: the name these steps and the backups are kept under, for a later rename.
+    const c = ctx();
+    if (c.chatMetadata && !c.chatMetadata[HOME_KEY]) {
+        c.chatMetadata[HOME_KEY] = String(chatId);
+        c.saveMetadataDebounced?.();
+    }
     // A chat saved before v2.8.8: its steps move to the browser and leave the file on its next save.
     if (fromFile.length) { queueUndoSave(memory); return; }
     const lf = store();
@@ -10519,6 +10561,35 @@ async function storeUndo(lf, chatId, list) {
     await lf.setItem(UNDO_INDEX_KEY, index);
 }
 
+// v2.8.30: the reply stopped in the middle of the summary (the output limit). `kept` is what came.
+class CutOffError extends Error {
+    constructor(message, kept) {
+        super(message);
+        this.kept = kept;
+    }
+}
+
+// True when <episode> was opened, never closed, nothing follows it and its last sentence is not
+// finished. A model that only forgets the closing tag ends its sentence or goes on to <ledger>.
+function episodeCutOff(out) {
+    const text = String(out || '');
+    if (!/<episode(?:\s[^>]*)?>/i.test(text) || /<\/episode>/i.test(text)) return false;
+    const body = text.slice(text.search(/<episode/i));
+    if (new RegExp(`<(?!/?episode\\b)(${SUMMARY_TAGS.join('|')})(?:\\s[^>]*)?>`, 'i').test(body)) return false;
+    return !/[.!?。！？…~♡♥]["'”’」』)\]*]*\s*(?:```)?\s*$/.test(body);
+}
+
+const cutOffText = (n) => `모델의 답이 짧게 잘린 요약 ${n}개에 "다시 요약" 표시를 했어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 기억장 → 타임라인에서 다시 요약해 주세요.`;
+
+// What is kept of a cut-off summary: its whole sentences.
+function wholeSentences(text) {
+    const t = String(text || '').trim();
+    const m = t.match(/^[\s\S]*[.!?。！？…]["'”’」』)\]]*(?=\s|$|[^\x00-\x7F])/);
+    return m ? m[0].trim() : `${t}…`;
+}
+
+const CUT_DEPTH_MAX = 2; // at most 1 + 2 + 4 requests for one stretch
+
 // When a model blocks a batch, the trigger is usually one scene. Halving the batch
 // isolates it, so the rest of the story still gets remembered.
 async function summarizeBatch(memory, batch, depth = 0) {
@@ -10526,6 +10597,13 @@ async function summarizeBatch(memory, batch, depth = 0) {
         return await summarizeBatchOnce(memory, batch);
     } catch (err) {
         const s = getSettings();
+        const cut = err instanceof CutOffError;
+        if (cut && (depth >= CUT_DEPTH_MAX || batch.lines.length < 4 || abortController?.signal.aborted)) {
+            if (abortController?.signal.aborted) throw new Error('aborted');
+            if (!err.kept?.node) throw new Error('요약 답이 시작하자마자 잘렸어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘려 주세요.');
+            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 나눠도 잘려서 완성된 문장까지만 저장하고 다시 요약 표시를 했어요. 설정 → 요약 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
+            return { ...err.kept, node: { ...err.kept.node, text: wholeSentences(err.kept.node.text), stale: true, cutOff: true } };
+        }
         if (isBlockError(err) && depth > 0 && (depth >= 3 || batch.lines.length < 4)) {
             // Keep a marked gap instead of losing the whole batch; it can be re-summarized
             // later with another model from the timeline ("다시 요약").
@@ -10535,7 +10613,7 @@ async function summarizeBatch(memory, batch, depth = 0) {
                 ops: [], events: [], voices: [], hooks: [], changes: [],
             };
         }
-        if (!isBlockError(err) || !s.splitOnBlock || depth >= 3 || batch.lines.length < 4 || abortController?.signal.aborted) {
+        if (!cut && (!isBlockError(err) || !s.splitOnBlock || depth >= 3 || batch.lines.length < 4 || abortController?.signal.aborted)) {
             if (isBlockError(err)) {
                 const e = new BlockedError(`#${batch.from}~#${batch.to} 구간을 모델이 거부했어요. ${errorDetail(err)}`);
                 e.cause = err;
@@ -10547,10 +10625,11 @@ async function summarizeBatch(memory, batch, depth = 0) {
         const part = (lines, indices, from, to) => ({ ...batch, lines, indices, from, to });
         const a = part(batch.lines.slice(0, mid), batch.indices.slice(0, mid), batch.from, batch.indices[mid] - 1);
         const b = part(batch.lines.slice(mid), batch.indices.slice(mid), batch.indices[mid], batch.to);
-        logActivity('compress', `#${batch.from}~#${batch.to}가 거부돼서 둘로 나눠 다시 요약해요`, 'warn');
-        setProgress(`거부된 구간을 나눠서 다시 요약 중 (#${a.from}~#${a.to})`);
+        logActivity('compress', `#${batch.from}~#${batch.to}${cut ? ' 요약 답이 중간에 잘려서' : '가 거부돼서'} 둘로 나눠 다시 요약해요`, 'warn');
+        const splitWhy = cut ? '답이 잘린' : '거부된';
+        setProgress(`${splitWhy} 구간을 나눠서 다시 요약 중 (#${a.from}~#${a.to})`);
         const ra = await summarizeBatch(memory, a, depth + 1);
-        setProgress(`거부된 구간을 나눠서 다시 요약 중 (#${b.from}~#${b.to})`);
+        setProgress(`${splitWhy} 구간을 나눠서 다시 요약 중 (#${b.from}~#${b.to})`);
         const rb = await summarizeBatch(memory, b, depth + 1);
         if (ra.node.blocked && rb.node.blocked && depth === 0) {
             const e = new BlockedError(`#${batch.from}~#${batch.to} 구간을 모델이 전부 거부했어요. ${errorDetail(err)}`);
@@ -10562,6 +10641,7 @@ async function summarizeBatch(memory, batch, depth = 0) {
             node: {
                 blocked: real.length === 0,
                 stale: ra.node.blocked || rb.node.blocked || !!ra.node.stale || !!rb.node.stale,
+                ...(ra.node.cutOff || rb.node.cutOff ? { cutOff: true } : {}),
                 title: (real[0] || ra).node.title,
                 when: joinWhen(ra.node.when, rb.node.when),
                 importance: Math.max(ra.node.importance, rb.node.importance),
@@ -10621,6 +10701,8 @@ async function summaryAttempts(system, user, batch) {
         const reminder = attempt > 0 ? '\n\nIMPORTANT: your previous reply could not be read because the <episode> block was missing or broken. Start your reply with <episode>, write the lines title:, when:, importance:, keywords: and summary: exactly as in the format, close it with </episode>, then write <ledger>[...]</ledger>. No other text.' : '';
         const out = await callModel(system, user + reminder, { task: 'compress', writesMemory: true, expectTag: 'episode' });
         node = parseNodeBlock(extractTag(out, 'episode'));
+        const cutOff = episodeCutOff(out);
+        if (cutOff && !node) throw new CutOffError('summary cut off', null);
         if (!node && attempt > 0) {
             // Fall back to treating the whole reply as the summary text, unless it is a refusal.
             const fallback = out.replace(/<(ledger|events|changes|voices|hooks)>[\s\S]*?(<\/\1>|$)/gi, '').trim();
@@ -10632,10 +10714,11 @@ async function summaryAttempts(system, user, batch) {
         voices = parseJsonLenient(extractTag(out, 'voices') || '');
         hooks = getSettings().hooksEnabled ? parseJsonLenient(extractTag(out, 'hooks') || '') : null;
         changes = parseChanges(extractTag(out, 'changes'));
+        if (cutOff) throw new CutOffError('summary cut off', { node, ops: [], events: [], voices: [], hooks: [], changes: [] });
         const blocks = summaryBlocks();
         const last = blocks.filter(b => new RegExp(`<${b}>`, 'i').test(out)).pop();
         if (node && last && !new RegExp(`</${last}>`, 'i').test(out)) {
-            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 중간에 잘렸어요. 완성된 부분만 저장했어요. 자주 그러면 설정 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
+            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 중간에 잘렸어요. 완성된 부분만 저장했어요. 자주 그러면 설정 → 요약 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
         }
     }
     return { node, ops, events, voices, hooks, changes };
@@ -10651,7 +10734,7 @@ async function summarizeBatchOnce(memory, batch) {
         // A failed retry keeps the first summary, but 중지 still stops (v2.8.7).
         const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch((err) => {
             if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
-            return null;
+            return null; // refused or cut off: the first one is whole
         });
         if (again?.node && !summaryOffLanguage(again.node.text, target)) ({ node, ops, events, voices, hooks, changes } = again);
         else logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다시 해도 다른 말로 나왔어요. 설정 → 요약 → "요약 언어"를 정한 뒤 기억장 → 더보기 → "기억을 요약 언어로 맞추기"로 옮길 수 있어요.`, 'warn');
@@ -10762,7 +10845,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     };
     if (picked) {
         const est = estimateCompress(batches);
-        const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 고급의 '한 번에 보내는 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
+        const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 요약 → 고급 설정의 '한 구간 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
         // v2.8.15: summarizing up to the newest reply leaves the AI almost no real lines to
         // continue from (only the summary and the next message), and the replies lose their voice.
         const last = ctx().chat.length - 1;
@@ -10805,6 +10888,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     setBusyUI(true);
     let done = 0;
     let gaps = 0;
+    let cuts = 0;
     let reviews = 0;
     let hints = 0;
     let dirty = false;
@@ -10903,7 +10987,8 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     shiftScan: !!s.changesEnabled,
                     ...(s.keepFun ? { fun: 1 } : {}),
                 });
-                if (node.stale) gaps++;
+                if (node.cutOff) cuts++;
+                else if (node.stale) gaps++;
                 // A quick check (no API) only finds names and numbers it could not spot word for
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
@@ -10950,6 +11035,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "확인할 곳"을 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
             if (hints && !auto) toastr.info(`빠른 점검: 원문에서 그대로 못 찾은 이름·숫자가 있는 요약이 ${hints}개 있어요. 번역된 이름이면 괜찮아요. 기억장 → 타임라인에서 볼 수 있어요.`, APP_NAME, { timeOut: 7000 });
             if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
+            if (cuts) toastr.warning(cutOffText(cuts), APP_NAME, { timeOut: 12000 });
             const last = batches[done - 1];
             logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);
             notifyWorkDone(`압축이 끝났어요 · #${batches[0].from}~#${last.to} · ${done}개 구간`);
@@ -11169,6 +11255,7 @@ async function runFillGaps({ asked = false } = {}) {
                 }
             }
             memory.rev = (memory.rev || 0) + 1;
+            if (node.cutOff) toastr.warning(cutOffText(1), APP_NAME, { timeOut: 12000 });
             added++;
         }
         if (added && stillSameChat(chatId)) {
@@ -11239,6 +11326,11 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         }
         const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;
+        // v2.8.30: half an answer does not replace the summary there is.
+        if (fresh.cutOff) {
+            toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
+            return;
+        }
         markStarredNode(fresh, batch);
         pushHistory(memory, `다시 요약 #${batch.from}-#${batch.to}`);
         Object.assign(node, {
@@ -11856,8 +11948,13 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
 // Typed in from the 🐘 menu, the settings panel or the memory book.
 async function promptMustRemember(prefill = '', opts = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const chatId = ctx().getCurrentChatId();
     const value = await lmInput('꼭 기억할 것 추가', '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌거나 지워지지 않고, 답변마다 AI에게 늘 전달돼요. 짧고 분명하게 적을수록 좋아요.', prefill, { rows: 5, okButton: '넣기', cancelButton: '취소' });
     if (value == null || !String(value).trim()) return false;
+    if (!stillSameChat(chatId)) {
+        toastr.warning(`그 사이 채팅이 바뀌어서 넣지 않았어요. 적은 내용: ${esc(String(value).trim())}`, APP_NAME, { timeOut: 20000 });
+        return false;
+    }
     return saveMustRemember(value, opts);
 }
 
@@ -11968,8 +12065,45 @@ async function restoreMemory(data, label) {
 
 // ---------------------------------------------------------------- backups
 
-function backupKey() {
-    return `lm_backups_${hashString(String(ctx().getCurrentChatId()))}`;
+function backupKey(chatId = ctx().getCurrentChatId()) {
+    return `lm_backups_${hashString(String(chatId))}`;
+}
+
+// v2.8.30: backups and undo steps are kept in the browser under the chat's name. The chat file
+// remembers the name it had, so after a rename (or in a branch) they are found and copied over.
+// What was saved further along than this chat goes (a branch made earlier) is left out.
+const HOME_KEY = 'lm_home';
+
+async function followChatName() {
+    const lf = store();
+    const c = ctx();
+    const meta = c.chatMetadata;
+    const chatId = c.getCurrentChatId?.();
+    if (!lf || !meta || !chatId || !getMemory(false) || meta[HOME_KEY] === String(chatId)) return;
+    const old = meta[HOME_KEY];
+    if (old) {
+        const length = c.chat.length;
+        const fits = (m) => !((m?.cursor ?? -1) >= length);
+        const kept = await lf.getItem(backupKey(old));
+        if (Array.isArray(kept) && !(await lf.getItem(backupKey(chatId)))?.length) {
+            const mine = kept.filter(b => fits(b?.data));
+            if (mine.length) await lf.setItem(backupKey(chatId), mine);
+        }
+        const steps = await lf.getItem(undoKey(old));
+        if (Array.isArray(steps) && !(await lf.getItem(undoKey(chatId)))?.length) {
+            const mine = steps.filter(x => { try { return fits(JSON.parse(x.snap)); } catch { return false; } });
+            const memory = getMemory(false);
+            if (mine.length && memory && stillSameChat(chatId) && ctx().chatMetadata === meta) {
+                const known = new Set(memory.history.map(x => x?.at));
+                memory.history.unshift(...mine.filter(x => !known.has(x.at)));
+                while (memory.history.length > Math.max(getSettings().maxUndo, 0)) memory.history.shift();
+                undoStepsChanged(memory);
+            }
+        }
+    }
+    if (!stillSameChat(chatId) || ctx().chatMetadata !== meta) return;
+    meta[HOME_KEY] = String(chatId);
+    c.saveMetadataDebounced?.();
 }
 
 // v2.7.9: a backup can be kept ("계속 보관"): automatic backups no longer push it out. Kept
@@ -11999,6 +12133,7 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
     list.push(item);
     await lf.setItem(backupKey(), trimBackups(list));
+    followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
     return item.keep ? 'kept' : true;
 }
 
@@ -12529,7 +12664,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.29';
+const EXT_VERSION = '2.8.30';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -19743,7 +19878,7 @@ async function verifyAfterSummary(memory, batch, summary, { mode: forced = null 
             logActivity('compress', `${range} 요약에서 틀린 곳 ${issues.length}개를 찾아 다시 요약하는 중`, 'warn');
             setProgress(`지적받은 곳을 반영해서 다시 요약 중 (${range})`);
             const fixed = await summarizeBatch(memory, { ...batch, notes: reviewerNotes(issues) });
-            if (!fixed.node.blocked) {
+            if (!fixed.node.blocked && !fixed.node.cutOff) {
                 summary = fixed;
                 setProgress(`고친 요약 검수 중 (${range})`);
                 targets = verifyTargets(memory, summary.node, summary);
@@ -23206,7 +23341,14 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
         for (const a of src.archive) if (!arIds.has(a.id)) target.archive.push(a);
     }
     if (want.has('ledger')) {
-        const find = (cat, key) => target.ledger.entries.find(e => e.cat === cat && String(e.key).toLowerCase() === String(key).toLowerCase());
+        // v2.8.30: "A <-> B" and "B <-> A" are one relationship, and an item is known under its
+        // other spellings. "A -> B" keeps its direction.
+        const pair = (key) => {
+            const sides = relationKey(key).split(' <-> ');
+            return sides.length === 2 ? sides.map(normName).sort().join('\n') : '';
+        };
+        const find = (cat, key) => findLedgerEntry(target.ledger.entries, cat, cat === 'relation' ? relationKey(key) : String(key))
+            || (cat === 'relation' && pair(key) ? target.ledger.entries.find(e => e.cat === cat && pair(e.key) === pair(key)) : undefined);
         const ids = new Set(target.ledger.entries.map(e => e.id));
         for (const e of src.ledger.entries) {
             if (!e?.key || find(e.cat, e.key)) continue;
@@ -25456,7 +25598,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
         return false;
     }
     const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
-    const n = await saveFixes(memory, chosen, '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
+    // v2.8.30: each goes right behind its sentence, so the latest moment is put in first.
+    const n = await saveFixes(memory, [...chosen].reverse(), '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
     if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
     return n > 0;
 }
@@ -25475,6 +25618,9 @@ function messageTime(msg) {
     if (typeof d === 'number') return d < 1e12 ? d * 1000 : d;
     const text = String(d).trim();
     if (/^\d+$/.test(text)) { const n = Number(text); return n < 1e12 ? n * 1000 : n; }
+    // Older SillyTavern files: "2023-12-6@11h 8m 33s 123ms", in local time.
+    const old = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})\s*@\s*(\d{1,2})h\s*(\d{1,2})m(?:\s*(\d{1,2})s)?/);
+    if (old) return new Date(+old[1], old[2] - 1, +old[3], +old[4], +old[5], +(old[6] || 0)).getTime();
     let t = Date.parse(text);
     if (Number.isNaN(t)) t = Date.parse(text.replace(/(\d)\s*(am|pm)$/i, '$1 $2'));
     return t;
@@ -25513,7 +25659,7 @@ function awayRecapHtml(data) {
       <h3>${icon('book')}지난 이야기</h3>
       <p class="lm-hint">${when}기억에 있는 내용만 모아 보여줘요. AI에게는 보내지 않아요.</p>
       ${data.story ? `<section><h4>지금까지의 이야기 (마지막 부분)</h4><p>${esc(clipText(data.story, 700))}</p></section>` : ''}
-      ${data.recent.length ? `<section><h4>최근 장면</h4><ul>${data.recent.map(n => `<li><b>${esc(n.title || '')}</b> <span class="lm-range">#${n.from}~#${n.to}</span><br>${esc(clipText(n.text, 220))}</li>`).join('')}</ul></section>` : ''}
+      ${data.recent.length ? `<section><h4>최근 장면</h4><ul>${data.recent.map(n => `<li><b>${esc(n.title || '')}</b> <span class="lm-range">${n.from >= 0 ? `#${n.from}~#${n.to}` : n.from === -1 ? '이전 채팅' : '원본 삭제됨'}</span><br>${esc(clipText(n.text, 220))}</li>`).join('')}</ul></section>` : ''}
       ${data.open.length ? `<section><h4>아직 안 풀린 일</h4><ul>${data.open.map(h => `<li>${esc(clipText(h.text, 160))}</li>`).join('')}</ul></section>` : ''}
       <p class="lm-hint">설정 → 챙길 것 → "오랜만에 열면 지난 이야기 보여주기"에서 끌 수 있어요.</p>
     </div>`;
@@ -25740,6 +25886,13 @@ function currentChatRef() {
     return { chatId, characterId: c.characterId, avatar: ch.avatar, chName: ch.name, label: chatLabel(ch.name || c.name2 || '채팅', chatId) };
 }
 
+// v2.8.30: where the job's character is now. A job can wait through a reload, and the list may
+// have been reordered since; the card file tells which one it is.
+function bgCharacter(ref, characters) {
+    const id = (characters || []).findIndex(c => c?.avatar === ref.avatar);
+    return id >= 0 ? { id, name: characters[id].name || ref.chName } : { id: undefined, name: ref.chName };
+}
+
 async function readChatFile(ref) {
     const headers = ctx().getRequestHeaders();
     const res = ref.groupId
@@ -25911,7 +26064,8 @@ async function runBackgroundJob(entry) {
     Object.assign(settings, { previewBeforeSave: false, vectorEnabled: false, webFont: false, quickButton: false, checkContradictions: false, liveStateUpdate: false, autoBackupEvery: 0, autoCompress: false });
     const real = SillyTavern.getContext();
     const name1 = real.name1;
-    const name2 = ref.groupId ? real.name2 : (real.characters?.[ref.characterId]?.name || real.name2);
+    const who = ref.groupId ? { id: ref.characterId, name: real.name2 } : bgCharacter(ref, real.characters);
+    const name2 = who.name || real.name2;
     const keepRecent = Number(settings.keepRecent) || 0;
     const end = chat.length - 1 - keepRecent;
     if (end <= (baseMemory.cursor ?? -1)) return { nothing: true };
@@ -25921,7 +26075,7 @@ async function runBackgroundJob(entry) {
         chatMetadata: meta,
         name1,
         name2,
-        characterId: ref.characterId,
+        characterId: who.id,
         groupId: ref.groupId,
         extensionSettings: new Proxy({}, { get: (_t, k) => (k === MODULE ? settings : SillyTavern.getContext().extensionSettings[k]), has: (_t, k) => k === MODULE || k in SillyTavern.getContext().extensionSettings }),
         getCurrentChatId: () => ref.chatId,
@@ -26441,6 +26595,7 @@ function onChatChanged() {
             if (stillSameChat(openedId)) checkBranchMemory().catch(err => console.warn(LOG_PREFIX, 'branch check', err));
         }, 1500);
     }
+    followChatName().catch(err => console.warn(LOG_PREFIX, 'backups of a renamed chat', err));
     setTimeout(offerHandoff, 600);
     setTimeout(checkOtherMemoryExtensions, 1500);
 }

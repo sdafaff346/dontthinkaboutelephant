@@ -1001,7 +1001,7 @@ function errorHint(detail) {
             ? '요약 모델과 대신 쓸 모델 모두 이 구간을 거부했어요. 설정 → 요약 탭에서 다른 모델(예: DeepSeek, GLM, Claude)을 "검열되면 대신 쓸 모델"로 골라보세요.'
             : '모델의 검열 필터가 이 구간을 막았어요. 설정 → 요약 탭의 "검열되면 대신 쓸 모델"에 다른 모델 프로필(예: DeepSeek, GLM)을 골라두면 막힐 때만 자동으로 넘겨요.';
     }
-    if (/context|too long|maximum.*token|token.*(limit|exceed)|length/.test(d)) return '보낸 내용이 모델 한도보다 길어요. 범위 탭의 "한 구간 최대 토큰"을 줄여보세요.';
+    if (/context|too long|maximum.*token|token.*(limit|exceed)|length/.test(d)) return '보낸 내용이 모델 한도보다 길어요. 설정 → 요약 → 고급 설정의 "한 구간 최대 토큰"을 줄여보세요.';
     if (/publisher model[\s\S]{0,200}(not found|does not have access)/.test(d)) return 'Vertex AI에서 이 모델을 찾지 못했어요. 이 지역(us-central1, global 등)에 없는 모델이거나 프로젝트에 권한이 없어요. API 연결 → Vertex AI의 지역을 global로 바꾸거나, 그 지역에 있는 모델로 연결 프로필을 다시 저장해주세요.';
     if (/\b404\b|not found|no such model|unknown model/.test(d)) return '모델이나 주소를 찾지 못했어요. 프로필에 저장된 모델 이름을 확인해주세요.';
     if (d.includes('빈 응답')) return '모델이 빈 답을 보냈어요. 생각(추론) 모델이라면 요약 탭의 "응답 최대 토큰"을 8000 이상으로 늘려보세요.';

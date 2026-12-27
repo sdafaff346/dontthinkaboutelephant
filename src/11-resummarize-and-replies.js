@@ -110,6 +110,7 @@ async function runFillGaps({ asked = false } = {}) {
                 }
             }
             memory.rev = (memory.rev || 0) + 1;
+            if (node.cutOff) toastr.warning(cutOffText(1), APP_NAME, { timeOut: 12000 });
             added++;
         }
         if (added && stillSameChat(chatId)) {
@@ -180,6 +181,11 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         }
         const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;
+        // v2.8.30: half an answer does not replace the summary there is.
+        if (fresh.cutOff) {
+            toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
+            return;
+        }
         markStarredNode(fresh, batch);
         pushHistory(memory, `다시 요약 #${batch.from}-#${batch.to}`);
         Object.assign(node, {

@@ -123,8 +123,13 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
 // Typed in from the 🐘 menu, the settings panel or the memory book.
 async function promptMustRemember(prefill = '', opts = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const chatId = ctx().getCurrentChatId();
     const value = await lmInput('꼭 기억할 것 추가', '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌거나 지워지지 않고, 답변마다 AI에게 늘 전달돼요. 짧고 분명하게 적을수록 좋아요.', prefill, { rows: 5, okButton: '넣기', cancelButton: '취소' });
     if (value == null || !String(value).trim()) return false;
+    if (!stillSameChat(chatId)) {
+        toastr.warning(`그 사이 채팅이 바뀌어서 넣지 않았어요. 적은 내용: ${esc(String(value).trim())}`, APP_NAME, { timeOut: 20000 });
+        return false;
+    }
     return saveMustRemember(value, opts);
 }
 
@@ -235,8 +240,45 @@ async function restoreMemory(data, label) {
 
 // ---------------------------------------------------------------- backups
 
-function backupKey() {
-    return `lm_backups_${hashString(String(ctx().getCurrentChatId()))}`;
+function backupKey(chatId = ctx().getCurrentChatId()) {
+    return `lm_backups_${hashString(String(chatId))}`;
+}
+
+// v2.8.30: backups and undo steps are kept in the browser under the chat's name. The chat file
+// remembers the name it had, so after a rename (or in a branch) they are found and copied over.
+// What was saved further along than this chat goes (a branch made earlier) is left out.
+const HOME_KEY = 'lm_home';
+
+async function followChatName() {
+    const lf = store();
+    const c = ctx();
+    const meta = c.chatMetadata;
+    const chatId = c.getCurrentChatId?.();
+    if (!lf || !meta || !chatId || !getMemory(false) || meta[HOME_KEY] === String(chatId)) return;
+    const old = meta[HOME_KEY];
+    if (old) {
+        const length = c.chat.length;
+        const fits = (m) => !((m?.cursor ?? -1) >= length);
+        const kept = await lf.getItem(backupKey(old));
+        if (Array.isArray(kept) && !(await lf.getItem(backupKey(chatId)))?.length) {
+            const mine = kept.filter(b => fits(b?.data));
+            if (mine.length) await lf.setItem(backupKey(chatId), mine);
+        }
+        const steps = await lf.getItem(undoKey(old));
+        if (Array.isArray(steps) && !(await lf.getItem(undoKey(chatId)))?.length) {
+            const mine = steps.filter(x => { try { return fits(JSON.parse(x.snap)); } catch { return false; } });
+            const memory = getMemory(false);
+            if (mine.length && memory && stillSameChat(chatId) && ctx().chatMetadata === meta) {
+                const known = new Set(memory.history.map(x => x?.at));
+                memory.history.unshift(...mine.filter(x => !known.has(x.at)));
+                while (memory.history.length > Math.max(getSettings().maxUndo, 0)) memory.history.shift();
+                undoStepsChanged(memory);
+            }
+        }
+    }
+    if (!stillSameChat(chatId) || ctx().chatMetadata !== meta) return;
+    meta[HOME_KEY] = String(chatId);
+    c.saveMetadataDebounced?.();
 }
 
 // v2.7.9: a backup can be kept ("계속 보관"): automatic backups no longer push it out. Kept
@@ -266,6 +308,7 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
     list.push(item);
     await lf.setItem(backupKey(), trimBackups(list));
+    followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
     return item.keep ? 'kept' : true;
 }
 

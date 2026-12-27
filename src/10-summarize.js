@@ -272,7 +272,7 @@ const LEDGER_SEND_ALL = 40;
 function mentionedIn(text, key) {
     const t = String(text || '').toLowerCase();
     return String(key || '').toLowerCase().split(/\s*(?:<->|->|[,/·()])\s*/).map(x => x.trim()).filter(x => x.length >= 1)
-        .some(x => (x.length >= 2 || /[\uAC00-\uD7AF]/.test(x)) && t.includes(x));
+        .some(x => (x.length >= 2 ? t.includes(x) : /[\uAC00-\uD7A3]/.test(x) && loneSyllable(t, x)));
 }
 
 function relevantLedgerEntries(memory, transcript) {
@@ -808,6 +808,12 @@ function attachUndo(memory) {
     const chatId = ctx().getCurrentChatId?.();
     if (chatId === undefined || chatId === null || chatId === '') return;
     undoChat.set(memory, String(chatId));
+    // v2.8.30: the name these steps and the backups are kept under, for a later rename.
+    const c = ctx();
+    if (c.chatMetadata && !c.chatMetadata[HOME_KEY]) {
+        c.chatMetadata[HOME_KEY] = String(chatId);
+        c.saveMetadataDebounced?.();
+    }
     // A chat saved before v2.8.8: its steps move to the browser and leave the file on its next save.
     if (fromFile.length) { queueUndoSave(memory); return; }
     const lf = store();
@@ -868,6 +874,35 @@ async function storeUndo(lf, chatId, list) {
     await lf.setItem(UNDO_INDEX_KEY, index);
 }
 
+// v2.8.30: the reply stopped in the middle of the summary (the output limit). `kept` is what came.
+class CutOffError extends Error {
+    constructor(message, kept) {
+        super(message);
+        this.kept = kept;
+    }
+}
+
+// True when <episode> was opened, never closed, nothing follows it and its last sentence is not
+// finished. A model that only forgets the closing tag ends its sentence or goes on to <ledger>.
+function episodeCutOff(out) {
+    const text = String(out || '');
+    if (!/<episode(?:\s[^>]*)?>/i.test(text) || /<\/episode>/i.test(text)) return false;
+    const body = text.slice(text.search(/<episode/i));
+    if (new RegExp(`<(?!/?episode\\b)(${SUMMARY_TAGS.join('|')})(?:\\s[^>]*)?>`, 'i').test(body)) return false;
+    return !/[.!?。！？…~♡♥]["'”’」』)\]*]*\s*(?:```)?\s*$/.test(body);
+}
+
+const cutOffText = (n) => `모델의 답이 짧게 잘린 요약 ${n}개에 "다시 요약" 표시를 했어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 기억장 → 타임라인에서 다시 요약해 주세요.`;
+
+// What is kept of a cut-off summary: its whole sentences.
+function wholeSentences(text) {
+    const t = String(text || '').trim();
+    const m = t.match(/^[\s\S]*[.!?。！？…]["'”’」』)\]]*(?=\s|$|[^\x00-\x7F])/);
+    return m ? m[0].trim() : `${t}…`;
+}
+
+const CUT_DEPTH_MAX = 2; // at most 1 + 2 + 4 requests for one stretch
+
 // When a model blocks a batch, the trigger is usually one scene. Halving the batch
 // isolates it, so the rest of the story still gets remembered.
 async function summarizeBatch(memory, batch, depth = 0) {
@@ -875,6 +910,13 @@ async function summarizeBatch(memory, batch, depth = 0) {
         return await summarizeBatchOnce(memory, batch);
     } catch (err) {
         const s = getSettings();
+        const cut = err instanceof CutOffError;
+        if (cut && (depth >= CUT_DEPTH_MAX || batch.lines.length < 4 || abortController?.signal.aborted)) {
+            if (abortController?.signal.aborted) throw new Error('aborted');
+            if (!err.kept?.node) throw new Error('요약 답이 시작하자마자 잘렸어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘려 주세요.');
+            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 나눠도 잘려서 완성된 문장까지만 저장하고 다시 요약 표시를 했어요. 설정 → 요약 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
+            return { ...err.kept, node: { ...err.kept.node, text: wholeSentences(err.kept.node.text), stale: true, cutOff: true } };
+        }
         if (isBlockError(err) && depth > 0 && (depth >= 3 || batch.lines.length < 4)) {
             // Keep a marked gap instead of losing the whole batch; it can be re-summarized
             // later with another model from the timeline ("다시 요약").
@@ -884,7 +926,7 @@ async function summarizeBatch(memory, batch, depth = 0) {
                 ops: [], events: [], voices: [], hooks: [], changes: [],
             };
         }
-        if (!isBlockError(err) || !s.splitOnBlock || depth >= 3 || batch.lines.length < 4 || abortController?.signal.aborted) {
+        if (!cut && (!isBlockError(err) || !s.splitOnBlock || depth >= 3 || batch.lines.length < 4 || abortController?.signal.aborted)) {
             if (isBlockError(err)) {
                 const e = new BlockedError(`#${batch.from}~#${batch.to} 구간을 모델이 거부했어요. ${errorDetail(err)}`);
                 e.cause = err;
@@ -896,10 +938,11 @@ async function summarizeBatch(memory, batch, depth = 0) {
         const part = (lines, indices, from, to) => ({ ...batch, lines, indices, from, to });
         const a = part(batch.lines.slice(0, mid), batch.indices.slice(0, mid), batch.from, batch.indices[mid] - 1);
         const b = part(batch.lines.slice(mid), batch.indices.slice(mid), batch.indices[mid], batch.to);
-        logActivity('compress', `#${batch.from}~#${batch.to}가 거부돼서 둘로 나눠 다시 요약해요`, 'warn');
-        setProgress(`거부된 구간을 나눠서 다시 요약 중 (#${a.from}~#${a.to})`);
+        logActivity('compress', `#${batch.from}~#${batch.to}${cut ? ' 요약 답이 중간에 잘려서' : '가 거부돼서'} 둘로 나눠 다시 요약해요`, 'warn');
+        const splitWhy = cut ? '답이 잘린' : '거부된';
+        setProgress(`${splitWhy} 구간을 나눠서 다시 요약 중 (#${a.from}~#${a.to})`);
         const ra = await summarizeBatch(memory, a, depth + 1);
-        setProgress(`거부된 구간을 나눠서 다시 요약 중 (#${b.from}~#${b.to})`);
+        setProgress(`${splitWhy} 구간을 나눠서 다시 요약 중 (#${b.from}~#${b.to})`);
         const rb = await summarizeBatch(memory, b, depth + 1);
         if (ra.node.blocked && rb.node.blocked && depth === 0) {
             const e = new BlockedError(`#${batch.from}~#${batch.to} 구간을 모델이 전부 거부했어요. ${errorDetail(err)}`);
@@ -911,6 +954,7 @@ async function summarizeBatch(memory, batch, depth = 0) {
             node: {
                 blocked: real.length === 0,
                 stale: ra.node.blocked || rb.node.blocked || !!ra.node.stale || !!rb.node.stale,
+                ...(ra.node.cutOff || rb.node.cutOff ? { cutOff: true } : {}),
                 title: (real[0] || ra).node.title,
                 when: joinWhen(ra.node.when, rb.node.when),
                 importance: Math.max(ra.node.importance, rb.node.importance),
@@ -970,6 +1014,8 @@ async function summaryAttempts(system, user, batch) {
         const reminder = attempt > 0 ? '\n\nIMPORTANT: your previous reply could not be read because the <episode> block was missing or broken. Start your reply with <episode>, write the lines title:, when:, importance:, keywords: and summary: exactly as in the format, close it with </episode>, then write <ledger>[...]</ledger>. No other text.' : '';
         const out = await callModel(system, user + reminder, { task: 'compress', writesMemory: true, expectTag: 'episode' });
         node = parseNodeBlock(extractTag(out, 'episode'));
+        const cutOff = episodeCutOff(out);
+        if (cutOff && !node) throw new CutOffError('summary cut off', null);
         if (!node && attempt > 0) {
             // Fall back to treating the whole reply as the summary text, unless it is a refusal.
             const fallback = out.replace(/<(ledger|events|changes|voices|hooks)>[\s\S]*?(<\/\1>|$)/gi, '').trim();
@@ -981,10 +1027,11 @@ async function summaryAttempts(system, user, batch) {
         voices = parseJsonLenient(extractTag(out, 'voices') || '');
         hooks = getSettings().hooksEnabled ? parseJsonLenient(extractTag(out, 'hooks') || '') : null;
         changes = parseChanges(extractTag(out, 'changes'));
+        if (cutOff) throw new CutOffError('summary cut off', { node, ops: [], events: [], voices: [], hooks: [], changes: [] });
         const blocks = summaryBlocks();
         const last = blocks.filter(b => new RegExp(`<${b}>`, 'i').test(out)).pop();
         if (node && last && !new RegExp(`</${last}>`, 'i').test(out)) {
-            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 중간에 잘렸어요. 완성된 부분만 저장했어요. 자주 그러면 설정 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
+            logActivity('compress', `#${batch.from}~#${batch.to} 요약 답이 중간에 잘렸어요. 완성된 부분만 저장했어요. 자주 그러면 설정 → 요약 → 고급 설정의 '응답 최대 토큰'을 늘려 주세요.`, 'warn');
         }
     }
     return { node, ops, events, voices, hooks, changes };
@@ -1000,7 +1047,7 @@ async function summarizeBatchOnce(memory, batch) {
         // A failed retry keeps the first summary, but 중지 still stops (v2.8.7).
         const again = await summaryAttempts(system, user + SUMMARY_LANG_RETRY.replace('{{lang}}', target), batch).catch((err) => {
             if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
-            return null;
+            return null; // refused or cut off: the first one is whole
         });
         if (again?.node && !summaryOffLanguage(again.node.text, target)) ({ node, ops, events, voices, hooks, changes } = again);
         else logActivity('compress', `#${batch.from}~#${batch.to} 요약이 다시 해도 다른 말로 나왔어요. 설정 → 요약 → "요약 언어"를 정한 뒤 기억장 → 더보기 → "기억을 요약 언어로 맞추기"로 옮길 수 있어요.`, 'warn');
@@ -1111,7 +1158,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     };
     if (picked) {
         const est = estimateCompress(batches);
-        const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 고급의 '한 번에 보내는 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
+        const split = batches.length > 1 ? `<br><br>한 번에 보낼 수 있는 양(설정 → 요약 → 고급 설정의 '한 구간 최대 토큰')을 넘어서 ${batches.length}개 에피소드로 나눠요: ${batches.map(b => `#${b.from}~#${b.to}`).join(', ')}` : '';
         // v2.8.15: summarizing up to the newest reply leaves the AI almost no real lines to
         // continue from (only the summary and the next message), and the replies lose their voice.
         const last = ctx().chat.length - 1;
@@ -1154,6 +1201,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     setBusyUI(true);
     let done = 0;
     let gaps = 0;
+    let cuts = 0;
     let reviews = 0;
     let hints = 0;
     let dirty = false;
@@ -1252,7 +1300,8 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     shiftScan: !!s.changesEnabled,
                     ...(s.keepFun ? { fun: 1 } : {}),
                 });
-                if (node.stale) gaps++;
+                if (node.cutOff) cuts++;
+                else if (node.stale) gaps++;
                 // A quick check (no API) only finds names and numbers it could not spot word for
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
@@ -1299,6 +1348,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             else if (reviews) toastr.warning(`검수에서 원본과 다른 곳이 나온 요약 ${reviews}개에 "확인할 곳"을 표시했어요. 기억장 → 타임라인에서 확인할 수 있어요.`, APP_NAME, { timeOut: 10000 });
             if (hints && !auto) toastr.info(`빠른 점검: 원문에서 그대로 못 찾은 이름·숫자가 있는 요약이 ${hints}개 있어요. 번역된 이름이면 괜찮아요. 기억장 → 타임라인에서 볼 수 있어요.`, APP_NAME, { timeOut: 7000 });
             if (gaps) toastr.warning(`모델이 거부한 장면 ${gaps}곳은 빈칸으로 남겼어요. 기억장 → 타임라인의 "다시 요약"으로 다른 모델에 다시 맡길 수 있어요.`, APP_NAME, { timeOut: 12000 });
+            if (cuts) toastr.warning(cutOffText(cuts), APP_NAME, { timeOut: 12000 });
             const last = batches[done - 1];
             logActivity(auto ? 'auto' : 'compress', `#${batches[0].from}~#${last.to} · ${done}개 구간 기억함`);
             notifyWorkDone(`압축이 끝났어요 · #${batches[0].from}~#${last.to} · ${done}개 구간`);

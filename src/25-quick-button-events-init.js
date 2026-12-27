@@ -182,6 +182,7 @@ function onChatChanged() {
             if (stillSameChat(openedId)) checkBranchMemory().catch(err => console.warn(LOG_PREFIX, 'branch check', err));
         }, 1500);
     }
+    followChatName().catch(err => console.warn(LOG_PREFIX, 'backups of a renamed chat', err));
     setTimeout(offerHandoff, 600);
     setTimeout(checkOtherMemoryExtensions, 1500);
 }
