@@ -154,6 +154,7 @@ const defaultSettings = Object.freeze({
     recallDepth: 2,
     eventsEnabled: true,
     eventMeaning: true,
+    keepFun: true,
     changesEnabled: true,
     relLabelKorean: true,
     eventMax: 5000,

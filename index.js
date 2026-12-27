@@ -154,6 +154,7 @@ const defaultSettings = Object.freeze({
     recallDepth: 2,
     eventsEnabled: true,
     eventMeaning: true,
+    keepFun: true,
     changesEnabled: true,
     relLabelKorean: true,
     eventMax: 5000,
@@ -3782,6 +3783,7 @@ function buildMemoryTextRaw(memory) {
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
         CARD_FIRST_NOTE,
+        ...(getSettings().keepFun ? [KEEP_FUN_NOTE] : []),
         '',
         sections.join('\n\n'),
         '</story_memory>',
@@ -4606,6 +4608,7 @@ function buildStableMemoryTextRaw(memory) {
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
         CARD_FIRST_NOTE,
+        ...(getSettings().keepFun ? [KEEP_FUN_NOTE] : []),
         'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
         '',
         sections.join('\n\n'),
@@ -9774,7 +9777,7 @@ function summarySystemPrompt() {
     const s = getSettings();
     const blocks = summaryBlocks();
     return `${baseArchivistRules()}
-- Length: ${DETAIL[s.detail] ?? DETAIL.standard}
+- Length: ${DETAIL[s.detail] ?? DETAIL.standard}${funRule(KEEP_FUN_RULE)}
 
 === OUTPUT FORMAT ===
 Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b => `<${b}>`).join(' ')}. Nothing before the first block, nothing after the last.
@@ -10898,6 +10901,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     verified: node.verified || false,
                     ...(node.fixedCount ? { fixedCount: node.fixedCount } : {}),
                     shiftScan: !!s.changesEnabled,
+                    ...(s.keepFun ? { fun: 1 } : {}),
                 });
                 if (node.stale) gaps++;
                 // A quick check (no API) only finds names and numbers it could not spot word for
@@ -11151,6 +11155,7 @@ async function runFillGaps({ asked = false } = {}) {
                 stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: node.verified || false,
                 msgCount: batch.to - batch.from + 1,
                 shiftScan: !!s.changesEnabled,
+                ...(s.keepFun ? { fun: 1 } : {}),
             };
             const at = memory.timeline.findIndex(n => n.from > batch.from);
             if (at < 0) memory.timeline.push(fresh); else memory.timeline.splice(at, 0, fresh);
@@ -11252,6 +11257,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             verified: fresh.verified || false,
             fixedCount: fresh.fixedCount || 0,
             waved: [],
+            fun: s.keepFun ? 1 : 0,
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
@@ -12523,7 +12529,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.28';
+const EXT_VERSION = '2.8.29';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -13384,7 +13390,7 @@ async function stepCondense(memory, { allowImportant = false, allowAll = false, 
         .sort((a, b) => (a.importance - b.importance) || (a.from - b.from))
         .slice(0, 8);
     if (!candidates.length) return false;
-    const task = `${getPrompt('condense')}
+    const task = `${getPrompt('condense')}${funRule(KEEP_FUN_SHORTEN)}
 
 Reply with one block per note, using the same id (N1, N2, ...), and nothing else:
 <note id="N1">condensed text</note>`;
@@ -13430,7 +13436,7 @@ async function stepChapter(memory, force) {
         }
     }
     if (run.length < 2) return false;
-    const task = `${getPrompt('chapter')}
+    const task = `${getPrompt('chapter')}${funRule(KEEP_FUN_SHORTEN)}
 
 Reply with exactly this block and nothing else:
 <chapter>
@@ -13468,6 +13474,7 @@ summary:
         condensed: 0,
         // Already looked through for relation/emotion changes when every part was.
         ...(run.every(n => n.shiftScan) ? { shiftScan: true } : {}),
+        ...(run.every(n => n.fun) ? { fun: 1 } : {}),
     };
     const firstIdx = memory.timeline.indexOf(run[0]);
     memory.timeline.splice(firstIdx, run.length, chapter);
@@ -13498,7 +13505,7 @@ async function stepSaga(memory, force) {
     // themselves are frozen in the archive, where recall finds them in full.
     const words = sagaPartWords();
     const earlier = sagaPartsText(memory, { labels: true });
-    const task = `${getPrompt('saga', { sagaWords: words })}
+    const task = `${getPrompt('saga', { sagaWords: words })}${funRule('If a running joke or an unanswered challenge still lives on between the characters, name it in a few words.')}
 
 Write ONLY the new part, about the chapters in <new_chapters>. The earlier parts in <story_so_far> stay exactly as they are: do not repeat, retell or rewrite them; read them only to keep names and threads consistent, and name an earlier event briefly when a chapter pays it off. Stay under ${words} words.
 
@@ -15441,6 +15448,7 @@ function settingsHtml() {
           ${checkRow('softenSensitive', '민감한 장면 순화 (기본 꺼짐)', '꺼져 있으면 모든 장면을 있는 그대로 요약해요. 켜면 야하거나 잔인한 장면을 짧고 덤덤하게 줄여 적어서 검열에 덜 걸리지만, 그만큼 덜 자세히 기억해요')}
           ${selectRow('language', '요약 언어', selectOptions(LANGUAGES, s.language), s.language, '보통은 그대로 두면 돼요. English로 하면 비용이 가장 적고, 기억장에서 한국어로 볼 수 있어요')}
           ${selectRow('detail', '요약을 얼마나 자세히', selectOptions({ concise: '간결', standard: '보통', detailed: '상세 (추천)' }, s.detail), s.detail, '자세할수록 작은 일도 오래 기억하지만 요약 비용이 늘어요')}
+          ${checkRow('keepFun', '재미도 챙기기', '농담·티키타카, 계속되는 장난, 놀란 순간, 남은 긴장을 요약에서 빼지 않게 하고, 어울리는 장면이면 답변에서 이어 쓰라고 알려줘요. 없는 재미를 지어내지는 않아요. 요약이 한두 문장 길어질 수 있어요')}
           ${checkRow('summaryThoughts', '추론 태그 안 내용도 요약에 넣기 (기본 꺼짐)', '보통은 꺼 두세요. 프리셋이 &lt;thinking&gt; 같은 추론 안에 날짜·옷차림·장소·속마음을 적는다면 켜세요. 아래 태그 안 내용을 본문과 따로 표시해서 요약에만 참고시켜요. 회상·주입에는 넣지 않고, 요약 토큰이 조금 늘어요')}
           <div class="lm-inline-action lm-taskmodels lm-thought-tags" id="lm_thought_tags">
             ${textRow('thoughtOpen', '시작 태그', '프리셋에 적힌 그대로 (대소문자는 상관없어요)', '<thinking>')}
@@ -15696,7 +15704,7 @@ function settingsHtml() {
 // 프롬프트 tabs) appears with "모든 설정 보기", and the settings search always finds everything.
 // Kept short on purpose: people who find the settings a burden should see one screen of plain
 // choices. The rest is one click away and the search box finds everything.
-const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
+const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepFun', 'keepRecent', 'softenSensitive',
     'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress',
     'verifySummaries', 'lockerEnabled']);
 const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall', 'lm_btn_status_detect']);
@@ -17782,6 +17790,7 @@ function managerHtml(memory, lazy = null) {
   <div class="lm-fixbar">
     <button type="button" class="lm-fixbtn lm-fixbtn-main" id="lm_audit" title="기억을 나눠서 캐릭터 카드·지난 요약·최근 대화와 하나씩 맞춰 보고, 찾은 것은 원래 대화로 한 번 더 확인해요. 고칠 곳을 먼저 보여줘요">${icon('shield')}<span><b>기억 점검해서 고치기</b><small>AI가 틀리거나 낡은 곳을 찾아줘요</small></span></button>
     <button type="button" class="lm-fixbtn" id="lm_fix_words" title="&quot;지금은 3월이야&quot;처럼 말로 적으면 고칠 곳을 먼저 보여주고, 확인하면 고쳐요">${icon('userpen')}<span><b>말로 기억 고치기</b><small>고칠 내용을 말로 적으면 바꿔줘요</small></span></button>
+    <button type="button" class="lm-fixbtn" id="lm_fun" title="요약을 원래 대화와 나란히 읽고, 빠진 농담·놀란 순간·긴장을 찾아 한 문장씩 넣어요. 먼저 보여주고, 고른 것만 넣어요">${icon('sparkle')}<span><b>요약에 재미 살리기</b><small>빠진 농담·긴장을 다시 넣어요</small></span></button>
   </div>
 
   <div class="lm-tabs lm-tabs-line lm-tabs-sticky" role="tablist">
@@ -18662,7 +18671,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_storydoc, #lm_fix_words, #lm_audit, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_statusdetect, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_storydoc, #lm_fix_words, #lm_audit, #lm_fun, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_statusdetect, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -18738,6 +18747,11 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_fix_words':
                 await saveThen(async () => {
                     if (await fixMemoryByWords()) openManager();
+                });
+                break;
+            case 'lm_fun':
+                await saveThen(async () => {
+                    if (await addFunToSummaries()) openManager({ tab: 'timeline' });
                 });
                 break;
             case 'lm_audit':
@@ -23556,6 +23570,7 @@ function registerCommands() {
         helpString: `<div>코끼리를 생각하지마: ${help}</div>`,
     }));
     simple('lm-audit', '기억을 캐릭터 카드·최근 대화와 맞춰 보고 틀리거나 낡은 곳을 찾아 고칩니다. 고칠 곳을 먼저 보여줘요.', async () => { await auditMemory(); return ''; });
+    simple('lm-fun', '이미 만든 요약을 원래 대화와 나란히 읽고, 빠진 농담·놀란 순간·긴장을 찾아 넣습니다. 먼저 보여주고 고른 것만 넣어요.', async () => { await addFunToSummaries(); return ''; });
     simple('lm-fix', '말로 기억을 고칩니다. 예: <code>/lm-fix 지금은 3월이야</code>. 고칠 곳을 먼저 보여주고 확인하면 고쳐요.', async (v) => { await fixMemoryByWords(v); return ''; });
     simple('lm-storydoc', '인물·설정·줄거리·타임라인·기록부를 이야기 정리본(.md)으로 내려받습니다.', () => { downloadStoryDoc(); return ''; });
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });
@@ -23927,6 +23942,9 @@ function downloadStoryDoc(memory = getMemory(false)) {
 //   2605.27710): the judge gets the passage itself, the summaries and entries a find rests on,
 //   and when it still cannot tell, one wider search with its own search words. After that the
 //   note stays as it is;
+// - v2.8.29: summaries were only compared with each other, so a summary that was wrong from the
+//   start was never found. They are now read next to the messages they were made from
+//   (sourceParts), once, and again only after they changed (memory.audit.src).
 // - what was built on a wrong memory stays behind when only the source is fixed (2608.10502):
 //   confirmed fixes are followed into the other parts in the same run.
 const FIX_KINDS = ['scene', 'set', 'close', 'delete', 'episode', 'saga', 'cast', 'hook', 'event'];
@@ -23935,8 +23953,9 @@ const AUDIT_ENTRIES_CHARS = 9000;
 const AUDIT_MAX_OPS = 25;
 const AUDIT_MAX_LOOKS = 3;
 const AUDIT_VERIFY_EACH = 12;
+const AUDIT_SOURCE_AUTO = 6;
 const FIX_TIMELINE_CHARS = 40000;
-const AUDIT_TYPES = { done: '이미 끝난 일', changed: '그 뒤에 바뀜', card: '카드와 다름', clash: '서로 안 맞음', dup: '같은 내용 두 번', who: '다른 사람 이야기', name: '이름이 다름', when: '기준 없는 날짜', broken: '잘린 글·상태창' };
+const AUDIT_TYPES = { done: '이미 끝난 일', changed: '그 뒤에 바뀜', card: '카드와 다름', clash: '서로 안 맞음', dup: '같은 내용 두 번', who: '다른 사람 이야기', name: '이름이 다름', when: '기준 없는 날짜', broken: '잘린 글·상태창', source: '원래 대화와 다름', missing: '중요한 장면 빠짐', fun: '재미' };
 const SCENE_NAMES = { time: '시간', place: '장소', present: '함께 있는 인물', mood: '분위기' };
 
 // Every piece of the memory gets a short id the model can point at.
@@ -24038,6 +24057,7 @@ function auditBook(memory) {
     if (!a || typeof a !== 'object' || Array.isArray(a)) memory.audit = { ok: {}, no: [] };
     if (!memory.audit.ok || typeof memory.audit.ok !== 'object') memory.audit.ok = {};
     if (!Array.isArray(memory.audit.no)) memory.audit.no = [];
+    if (!memory.audit.src || typeof memory.audit.src !== 'object') memory.audit.src = {};
     return memory.audit;
 }
 
@@ -24066,9 +24086,26 @@ function markChecked(memory, things, deep) {
 // Forgets things that are gone, so the record stays small.
 function tidyAuditBook(memory) {
     const book = auditBook(memory);
-    const alive = new Set([...memory.timeline, ...memory.ledger.entries, ...openHooks(memory), ...(memory.cast || [])].map(auditThingId).concat('scene', 'saga'));
+    const alive = new Set([...memory.timeline, ...memory.ledger.entries, ...openHooks(memory), ...(memory.cast || []), ...(memory.events || [])].map(auditThingId).concat('scene', 'saga'));
+    for (const id of Object.keys(book.src)) if (!alive.has(id)) delete book.src[id];
     for (const id of Object.keys(book.ok)) if (!alive.has(id)) delete book.ok[id];
     book.no = book.no.filter(n => n && alive.has(n.t)).slice(-300);
+}
+
+// The summary and its events, as they were when they were compared with the messages.
+function sourceMark(memory, node) {
+    return hashString([auditThingText(node), ...(memory.events || []).filter(e => e.episodeId === node.id).map(e => e.text)].join('|'));
+}
+
+// Sentences checked against the messages were added: what was checked before stays checked.
+function holdAuditMarks(memory, nodes) {
+    const book = auditBook(memory);
+    const ok = nodes.filter(n => book.ok[auditThingId(n)]?.[0] === hashString(auditThingText(n)));
+    const src = nodes.filter(n => book.src[auditThingId(n)] === sourceMark(memory, n));
+    return () => {
+        for (const n of ok) book.ok[auditThingId(n)][0] = hashString(auditThingText(n));
+        for (const n of src) book.src[auditThingId(n)] = sourceMark(memory, n);
+    };
 }
 
 // After a deletion the numbers move with the messages and never point past the end.
@@ -24195,7 +24232,40 @@ function auditParts(memory, { withTimeline = false, deep = true, all = false } =
     return parts;
 }
 
+// Each summary next to what it was made from: the original messages, or for a chapter the
+// episode summaries that were merged into it. Long ones are read in pieces.
+function sourceParts(memory, { all = false } = {}) {
+    const book = auditBook(memory);
+    const names = refIds(fixRefs(memory));
+    const parts = [];
+    for (const node of memory.timeline) {
+        if (!all && book.src[auditThingId(node)] === sourceMark(memory, node)) continue;
+        const source = verifySource(memory, node) || nodeBatch(node);
+        if (!source?.lines.length) continue;
+        const id = names.get(node);
+        // Events hold more than the episode summaries do, so they are only held against messages.
+        const events = source.kind === 'episodes' ? [] : (memory.events || []).filter(e => e.episodeId === node.id && e.text);
+        const pieces = sourcePieces(source.lines);
+        pieces.forEach((lines, i) => {
+            const part = pieces.length > 1 ? ` part="${i + 1} of ${pieces.length}"` : '';
+            const hidden = lines.some(l => l.includes(THOUGHT_MARK)) ? `Text in "${THOUGHT_MARK} ...)" is the writer's planning. It counts as proof for feelings, date, time, place and clothing only.` : '';
+            parts.push({
+                kind: 'source', label: `원래 대화와 맞추기 ${id}${pieces.length > 1 ? ` (${i + 1}/${pieces.length})` : ''}`, things: [node], ids: [id],
+                text: [`<source${source.kind === 'episodes' ? ' kind="the episode summaries this chapter was merged from"' : ''}${part}>\n${lines.join('\n\n')}\n</source>`, hidden,
+                    `<to_check>\n${[fixEpisodeText(node, id), ...events.map(e => `[${names.get(e)}] event: ${e.when ? `(${e.when}) ` : ''}${e.text}`)].join('\n\n')}\n</to_check>`].filter(Boolean).join('\n\n'),
+            });
+        });
+    }
+    return parts;
+}
+
 const AUDIT_LOOK = {
+    source: `<to_check> holds the summary of one scene and the events taken from it. <source> is what they were made from. Take the notes apart into single statements (who, did or said what, to whom, where, when, how many, why, how it ended) and hold each one against <source>. Look for:
+- a statement <source> shows differently: the wrong person acting or speaking, a wrong name, number, time or place, cause and effect turned round;
+- something the notes tell that did not happen, or a plan, lie, joke or guess written down as a fact;
+- a feeling, promise or agreement that goes further than what was said;
+- a story-defining moment that is left out: a confession, vow, betrayal, death, injury, big decision or secret coming out. Small things may be left out. Add it as "missing": "find" is the sentence it comes after, "replace" is that sentence followed by one new sentence.
+When <source> is one part of several, say nothing about statements this part does not touch, and report as missing only what belongs to this part and is nowhere in the notes.`,
     state: `The entries in <to_check> are the story's fact sheet. Compare each one with <later_summaries> and <latest_messages>, which are newer. "as of #N" says when it was written. Look for:
 - a thread, promise, plan or foreshadowing that has since been kept, answered, dropped or made impossible, even when no one says so outright (a promised meeting that took place, a wound that has healed, a deadline that has passed): close it;
 - an entry a later event silently made untrue: the owner or place of a thing, someone's job, home, health, feelings, nickname or relation, who knows a secret. Ask of every entry: given what happened later, is this still so?
@@ -24237,16 +24307,17 @@ const FIX_OPS = {
     episode: '{"op":"episode","id":"E3","find":"<exact words from the note>","replace":"<corrected words>"}',
     event: '{"op":"event","id":"V7","find":"<exact words>","replace":"<corrected words>"}',
 };
-const AUDIT_OPS = { state: ['scene', 'set', 'close', 'delete', 'hook'], cast: ['cast', 'set', 'delete'], saga: ['saga'], timeline: ['episode'] };
+const AUDIT_OPS = { source: ['episode', 'event'], state: ['scene', 'set', 'close', 'delete', 'hook'], cast: ['cast', 'set', 'delete'], saga: ['saga'], timeline: ['episode'] };
 const FIND_RULES = `- "find" is copied letter for letter from the memory and long enough to occur only once. Change as few words as possible; "replace" may be empty to remove the words. For a cut-off sentence, end it with what is there; do not invent the rest.`;
 
 function auditSystemPrompt(kind) {
-    const numbered = kind === 'state' || kind === 'timeline';
+    const numbered = kind === 'state' || kind === 'timeline' || kind === 'source';
+    const ofSource = kind === 'source' ? `- "source": the messages in <source> show it differently, or do not show it at all. You can point at the message.\n- "missing": a story-defining moment in <source> that the notes leave out.\n` : '';
     return `You check one part of a story's memory notes for mistakes and suggest small fixes. Go through ${kind === 'saga' ? 'every sentence' : 'every entry'} from first to last, not only the ones that stand out; most checks like this miss problems in the middle of the list.
 ${AUDIT_LOOK[kind]}
 
 A mistake is one of these and nothing else. Give its name as "type":
-- "done": a promise, plan, thread or foreshadowing that the story has finished, answered or made impossible. You can point at where.
+${ofSource}- "done": a promise, plan, thread or foreshadowing that the story has finished, answered or made impossible. You can point at where.
 - "changed": it was true once, and something later made it untrue. You can point at the later place.
 - "card": it says the opposite of the character card, and the story never changed that.
 - "clash": two places in the memory cannot both be true, and you can point at what shows which one is wrong.
@@ -24763,15 +24834,19 @@ async function fixMemoryByWords(request) {
 
 // ---------------------------------------------------------------- 기억 점검해서 고치기
 
+// How often a part is read at most. The original messages are long, so those are read twice.
+const looksAt = (part, deep) => (!deep ? 1 : part.kind === 'source' ? 2 : AUDIT_MAX_LOOKS);
+
 // Reads one part until a look finds nothing new. Returns what could not be read.
 // Finds that need no judging are marked with drop: the user said no before, or the thing was
 // checked and nothing newer speaks against it.
 async function auditPart(memory, part, ids, items, { deep, all, finder, onLook }) {
+    const ofSource = part.kind === 'source';
     const own = [];
     let answered = false;
     let failed = [];
     let unread = part.ids;
-    for (let look = 0; look < (deep ? AUDIT_MAX_LOOKS : 1); look++) {
+    for (let look = 0; look < looksAt(part, deep); look++) {
         onLook(look);
         const extra = look ? `\n\n<already_found>\n${own.map(x => `- ${fixAsText(x.fix)}`).join('\n') || '(none)'}\n</already_found>${unread.length ? `\n\n<not_checked_yet>${unread.join(', ')}</not_checked_yet>` : ''}${failed.length ? `\n\n<could_not_be_applied>\n${failed.join('\n')}\n</could_not_be_applied>` : ''}\n\nThis part was read before. The fixes in <already_found> are taken care of; do not repeat them. Read it again with fresh eyes, starting with the ids not checked yet, and return only what was missed and corrected versions of what could not be applied. If nothing was missed, return [].` : '';
         const out = await callModel(auditSystemPrompt(part.kind), (look % 2 && part.turned ? part.turned() : part.text) + extra, { task: 'tidy', retries: 1 });
@@ -24783,12 +24858,14 @@ async function auditPart(memory, part, ids, items, { deep, all, finder, onLook }
             own.push(x);
             x.proof = finder.prove(x);
             const upTo = all ? -1 : checkedUpTo(memory, fixThing(memory, x.fix) || {}, deep);
-            if (wasDeclined(memory, x.fix, finder.newestOf(x)) || (upTo >= 0 && finder.newestOf(x) <= upTo)) x.drop = true;
+            if (ofSource) x.node = part.things[0];
+            // A summary is held against its own old messages, whatever was checked since.
+            if (wasDeclined(memory, x.fix, finder.newestOf(x)) || (!ofSource && upTo >= 0 && finder.newestOf(x) <= upTo)) x.drop = true;
         }
         failed = got.failed;
         // A list cut off by the output limit, or ids without a verdict, are worth another look
         // even when this one found nothing.
-        const verdicts = new Set((extractTag(out, 'checked') || '').toUpperCase().match(/\b[LHE]\d+\b/g) || []);
+        const verdicts = new Set((extractTag(out, 'checked') || '').toUpperCase().match(/\b[LHEV]\d+\b/g) || []);
         for (const o of ops) if (o.id) verdicts.add(String(o.id).toUpperCase());
         if (verdicts.size) answered = true;
         unread = unread.filter(id => !verdicts.has(id));
@@ -24866,7 +24943,7 @@ function evidenceFinder(memory, ids) {
                 (hits.length ? hits : own.slice(0, 1)).forEach(take);
             };
             for (const i of new Set([x.proof?.at ?? -1, ...citedMessages(x)])) if (byMessage.has(i)) best(i, 3);
-            const inside = f.kind === 'episode' ? passages.filter(p => p.ref >= f.target.from && p.ref <= f.target.to) : [];
+            const inside = f.kind === 'episode' || (f.kind === 'event' && f.target.from >= 0) ? passages.filter(p => p.ref >= f.target.from && p.ref <= (f.target.to ?? f.target.from)) : [];
             if (wide && x.look?.length) for (const w of [x.look.join(' '), ...x.look]) search(passages, w, 4).forEach(take);
             if (inside.length) search(inside, q, wide ? 10 : 5).forEach(take);
             // What came after the note was written says whether it still holds.
@@ -24898,6 +24975,7 @@ Answer these questions one by one, each from the evidence and not from the reaso
 1. "wrong": is the note, as it stands, a mistake?
    "yes": the evidence shows that it is finished, no longer so, the opposite of the card, told about the wrong person, or written twice; or it is visibly cut off, status-bar text, or a "tomorrow" without a date (those need no evidence).
    "no": the evidence shows that it is still right, or the note and the evidence can both be true. Something that is only not mentioned any more is still right. A note that is merely short, vague or old is not a mistake.
+   A summary or event of a past scene is judged by the messages of that scene, not by what happened later. Kind of mistake "source": "yes" when those messages show it differently. Kind of mistake "missing": "yes" when they show the moment, it matters for the story, and the note leaves it out.
    "unknown": only when the evidence does not talk about this matter at all. Do not use it to be careful: when the evidence talks about the matter, decide.
 2. "fix": is what the change would write true according to the evidence? "yes" or "no". For closing or deleting: is that the right thing to do?
 3. "loses": would the change remove something that is still true and written nowhere else? "yes" or "no".
@@ -24993,8 +25071,8 @@ async function followFixes(memory, items, ids) {
 
 function auditCostText(parts, deep) {
     if (!parts.length) return '지난 점검 뒤로 새로 생기거나 바뀐 기억이 없어요. <b>지금은 볼 것이 없어요.</b>';
-    const tokens = parts.reduce((n, x) => n + estTokens(x.text) + 1500, 0);
-    const calls = deep ? `${parts.length * 2 + 1}~${parts.length * AUDIT_MAX_LOOKS + 5}번` : `${parts.length + 1}~${parts.length + 3}번`;
+    const tokens = parts.reduce((n, x) => n + (estTokens(x.text) + 1500) * (x.kind === 'source' ? 0.8 : 1), 0);
+    const calls = deep ? `${parts.length * 2 + 1}~${parts.reduce((n, x) => n + looksAt(x, true), 0) + 5}번` : `${parts.length + 1}~${parts.length + 3}번`;
     const about = Math.round(tokens * (deep ? 2.6 : 1.5) / 1000) * 1000;
     return `모델 호출 약 <b>${calls}</b> · 약 ${Math.max(1000, about).toLocaleString()} 토큰`;
 }
@@ -25003,14 +25081,18 @@ async function auditMemory() {
     const memory = fixTarget();
     if (!memory) return false;
     const made = new Map();
-    const partsFor = (opt) => {
-        const key = JSON.stringify(opt);
-        if (!made.has(key)) made.set(key, auditParts(memory, opt));
-        return made.get(key);
-    };
-    const opt = { withTimeline: false, deep: true, all: false };
+    const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key); };
+    const srcParts = (o) => once(`source|${o.all}`, () => sourceParts(memory, o));
+    const partsFor = ({ withSource, ...o }) => [...once(JSON.stringify(o), () => auditParts(memory, o)), ...(withSource ? srcParts(o) : [])];
+    const opt = { withTimeline: false, withSource: false, deep: true, all: false };
     const tlParts = () => partsFor({ ...opt, withTimeline: true }).filter(p => p.kind === 'timeline');
     opt.withTimeline = tlParts().length <= 3;
+    opt.withSource = srcParts(opt).length <= AUDIT_SOURCE_AUTO;
+    const srcText = () => {
+        const p = srcParts(opt);
+        const n = new Set(p.map(x => x.things[0])).size;
+        return n ? `요약 ${n}개를 원래 대화와 한 줄씩 맞춰 보기 (${p.length}묶음)` : '요약을 원래 대화와 맞춰 보기 (새로 볼 요약 없음)';
+    };
     const known = Object.keys(auditBook(memory).ok).length;
     const tlText = () => {
         const p = tlParts();
@@ -25018,13 +25100,15 @@ async function auditMemory() {
         return n ? `타임라인 요약 ${n}개도 점검 (${p.length}묶음)` : '타임라인 요약도 점검 (새로 볼 요약 없음)';
     };
     const onChange = (event) => {
-        const key = { lm_audit_tl: 'withTimeline', lm_audit_deep: 'deep', lm_audit_all: 'all' }[event.target?.id];
+        const key = { lm_audit_tl: 'withTimeline', lm_audit_src: 'withSource', lm_audit_deep: 'deep', lm_audit_all: 'all' }[event.target?.id];
         if (!key) return;
         opt[key] = event.target.checked;
         const cost = document.getElementById('lm_audit_cost');
         if (cost) cost.innerHTML = auditCostText(partsFor({ ...opt }), opt.deep);
         const tl = document.getElementById('lm_audit_tl_text');
         if (tl) tl.textContent = tlText();
+        const src = document.getElementById('lm_audit_src_text');
+        if (src) src.textContent = srcText();
     };
     document.addEventListener('change', onChange, true);
     let go;
@@ -25032,9 +25116,10 @@ async function auditMemory() {
         go = await lmConfirm('기억 점검해서 고치기',
             `<div class="lm-fix-box"><p>기억을 나눠서 캐릭터 카드·지난 요약·최근 대화와 맞춰 봐요. 찾은 것은 원래 대화에서 근거를 찾아 확인해요. <b>바로 고치지 않고</b> 먼저 보여줘요.</p>
 ${known ? '<p>한 번 확인한 기억은 건너뛰고, <b>그 뒤로 새로 생기거나 바뀐 것</b>만 봐요.</p>' : ''}
-<details class="lm-fix-more"><summary>이런 것만 틀린 것으로 봐요</summary><ul>${Object.entries({ done: '지킨 약속·풀린 떡밥이 아직 열려 있음', changed: '장소·관계·호칭·물건 주인이 나중에 달라짐', card: '카드에 적힌 설정과 반대', clash: '기억 두 곳이 함께 맞을 수 없음', dup: '똑같은 내용이 두 칸에 있음', who: '다른 사람 일로 적혀 있음', name: '같은 사람을 다른 이름으로 적음', when: '언제부터인지 모르는 "내일"', broken: '중간에 끊긴 문장, 상태창 글자' }).map(([k, v]) => `<li><b>${AUDIT_TYPES[k]}</b> ${v}</li>`).join('')}</ul><p class="lm-hint">덜 자세하거나 요즘 안 나온 이야기라는 이유로는 고치지 않아요.</p></details>
+<details class="lm-fix-more"><summary>이런 것만 틀린 것으로 봐요</summary><ul>${Object.entries({ done: '지킨 약속·풀린 떡밥이 아직 열려 있음', changed: '장소·관계·호칭·물건 주인이 나중에 달라짐', card: '카드에 적힌 설정과 반대', clash: '기억 두 곳이 함께 맞을 수 없음', dup: '똑같은 내용이 두 칸에 있음', who: '다른 사람 일로 적혀 있음', name: '같은 사람을 다른 이름으로 적음', when: '언제부터인지 모르는 "내일"', broken: '중간에 끊긴 문장, 상태창 글자', source: '요약이 원래 대화와 다르게 적음', missing: '고백·약속·배신 같은 큰 장면이 요약에 없음' }).map(([k, v]) => `<li><b>${AUDIT_TYPES[k]}</b> ${v}</li>`).join('')}</ul><p class="lm-hint">덜 자세하거나 요즘 안 나온 이야기라는 이유로는 고치지 않아요.</p></details>
 <label class="checkbox_label"><input type="checkbox" id="lm_audit_deep" checked><span>꼼꼼히: 더 안 나올 때까지 다시 보기 (최대 ${AUDIT_MAX_LOOKS}번)</span></label>
-${memory.timeline.length ? `<label class="checkbox_label"><input type="checkbox" id="lm_audit_tl"${opt.withTimeline ? ' checked' : ''}><span><span id="lm_audit_tl_text">${tlText()}</span>${opt.withTimeline ? '' : '<small class="lm-hint">양이 많아서 꺼 뒀어요. 한 번 켜서 봐 두면 다음부터는 새 요약만 봐요.</small>'}</span></label>` : ''}
+${memory.timeline.length ? `<label class="checkbox_label"><input type="checkbox" id="lm_audit_tl"${opt.withTimeline ? ' checked' : ''}><span><span id="lm_audit_tl_text">${tlText()}</span>${opt.withTimeline ? '' : '<small class="lm-hint">양이 많아서 꺼 뒀어요. 한 번 켜서 봐 두면 다음부터는 새 요약만 봐요.</small>'}</span></label>
+<label class="checkbox_label"><input type="checkbox" id="lm_audit_src"${opt.withSource ? ' checked' : ''}><span><span id="lm_audit_src_text">${srcText()}</span><small class="lm-hint">요약할 때부터 틀린 곳과 빠진 중요한 장면을 찾아요.${opt.withSource ? '' : ' 원래 대화를 다시 읽어서 토큰을 많이 써요. 양이 많아서 꺼 뒀어요.'}</small></span></label>` : ''}
 ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all"><span>확인한 것도 처음부터 모두 다시 보기</span></label>' : ''}
 <p id="lm_audit_cost">${auditCostText(partsFor({ ...opt }), opt.deep)}</p></div>`,
             { okButton: '점검 시작', cancelButton: '그만두기' });
@@ -25053,6 +25138,8 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
     const items = [];
     const notes = [];
     const read = new Set();
+    const compared = new Set();
+    const notCompared = new Set();
     const done = await runFixJob('기억 점검', async () => {
         const finder = evidenceFinder(memory, ids);
         const skipped = [];
@@ -25064,7 +25151,11 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
                 const i = next++;
                 try {
                     const r = await auditPart(memory, parts[i], ids, items, { deep, all, finder, onLook: (k) => setProgress(`기억 점검 ${i + 1}/${parts.length} · ${parts[i].label}${k ? ` · ${k + 1}번째 보는 중` : ''} (${count()}곳 찾음)`) });
-                    if (r.unread) skipped.push(parts[i].label);
+                    if (parts[i].kind === 'source') {
+                        const bad = r.unread || r.skipped.length;
+                        (bad ? notCompared : compared).add(parts[i].things[0]);
+                        if (r.unread) skipped.push(parts[i].label);
+                    } else if (r.unread) skipped.push(parts[i].label);
                     else {
                         const left = new Set(r.skipped.map(id => ids.get(id)));
                         for (const x of parts[i].things) if (!left.has(x)) read.add(x);
@@ -25072,6 +25163,7 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
                 } catch (err) {
                     if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
                     lastError = err;
+                    if (parts[i].kind === 'source') notCompared.add(parts[i].things[0]);
                     skipped.push(parts[i].label);
                 }
             }
@@ -25112,6 +25204,8 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
         const open = new Set(except.map(x => auditThingId(fixThing(memory, x.fix) || {})));
         const extras = auditExtras(memory);
         markChecked(memory, [...read].map(x => (x.id === 'scene' ? extras.scene : x.id === 'saga' ? extras.saga : x)).filter(x => !open.has(auditThingId(x))), deep);
+        const waiting = new Set(except.map(x => x.node));
+        for (const n of compared) if (!notCompared.has(n) && !waiting.has(n) && memory.timeline.includes(n)) auditBook(memory).src[auditThingId(n)] = sourceMark(memory, n);
         tidyAuditBook(memory);
     };
     const left = items.filter(x => !x.drop);
@@ -25145,6 +25239,225 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
     }
     const n = await saveFixes(memory, chosen, '기억 점검해서 고치기', null, finish);
     if (n) logActivity('edit', `기억 점검: ${asked.length}곳 찾음 · ${n}곳 고침 (${parts.length}묶음)`);
+    return n > 0;
+}
+// ---------------------------------------------------------------- keep the fun of the story (v2.8.29)
+// The summary rules ask for neutral, plain facts, so jokes, banter and hanging tension were what
+// a summary lost first, and every later reply then read a flat record. Two halves:
+// - keepFun: new summaries, and the steps that shorten them, are told to keep such moments;
+// - 요약에 재미 살리기: summaries made before are read again next to their original messages, and
+//   sentences are offered to put in. Only adding is possible, so no recorded fact can be lost.
+const KEEP_FUN_RULE = `- Keep what made the scene fun to read. Neutral means that you do not judge or invent; it does not mean flat. When the transcript has them, spend one to three sentences on: a joke, banter or comic misunderstanding and what set it off; a running joke or pet phrase and how it changed this time; a surprise and how people reacted; something almost said, a challenge not yet answered, tension left hanging; one odd, concrete detail that belongs to this scene only. Write what was done and said, with a short exact quote when the wording is the point, never a label ("they joked around", "the mood was tense"). Add no humour or drama that is not there: a quiet scene stays quiet. When space is short, facts come first.`;
+const KEEP_FUN_SHORTEN = 'Among the details to keep are the moments that make this story fun: running jokes and how they began, a punchline or comic misunderstanding, tension left hanging, an unanswered challenge. Keep the concrete act or the short quote; do not replace it with a label such as "they bantered". Drop plain routine first.';
+const KEEP_FUN_NOTE = 'Running jokes, teasing, grudges, unanswered challenges and unfinished business in this record are still alive between the characters. When the current scene gives a natural opening, let them shape how the characters talk and what they do next, in a new way each time. Never recite them, and never force a joke into a serious moment.';
+
+const funRule = (text) => (getSettings().keepFun ? `\n${text}` : '');
+
+const FUN_KINDS = { joke: '농담·티키타카', running: '계속되는 장난', surprise: '놀란 순간', tension: '남은 긴장', detail: '이 장면만의 디테일' };
+const FUN_PER_PIECE = 3;
+const FUN_MAX_ADD = 320;
+const SOURCE_PIECE_TOKENS = 16000;
+
+// The original messages of a summary in pieces a model can read closely.
+function sourcePieces(lines) {
+    return splitByChars(lines, (l) => ({ length: estTokens(l) }), SOURCE_PIECE_TOKENS);
+}
+
+const FUN_PROMPT = `You bring back what made the scenes of an interactive story fun to read. <note> is the summary of a scene and <messages> are the original messages it was made from. The facts in the note are right, but it reads flat. Find the moments in the messages that the note lost and write one sentence for each, to be put into the note.
+Worth bringing back:
+- "joke": a joke, banter or comic misunderstanding, with what set it off and how the other one took it;
+- "running": a joke, pet phrase or habit the characters keep coming back to, and how it changed this time;
+- "surprise": something nobody expected, and how people reacted;
+- "tension": something almost said, a challenge not yet answered, a feeling hidden badly;
+- "detail": one odd, concrete thing that belongs to this scene only.
+Choose what a reader would remember a month later and what the characters could pick up again. At most ${FUN_PER_PIECE} moments; none is a normal answer for a quiet scene.
+Rules:
+- Only what the messages show. Invent nothing, exaggerate nothing, and never explain that it was funny or tense: write what was said or done.
+- One sentence per moment, under 160 characters where possible, in the language, tense and style of the note. Name the people. Words in quotation marks are copied exactly from the messages.
+- Skip what the note already tells.
+- "after" is copied exactly from the note: the last words of the sentence the new one should follow, so that the order of events stays right.
+Reply with:
+<changes>
+[{"kind":"joke","after":"<exact words from the note>","add":"<the new sentence>","src":"#12","quote":"<words from that message that show it, copied exactly>","why":"<a few Korean words: which moment this is>"}]
+</changes>`;
+
+const FUN_JUDGE = `Each candidate is a sentence to be added to the summary of a scene, with the note it goes into and the original messages around it. Answer two questions for each, from the messages only:
+1. "true": is everything in the sentence shown there: who did or said it, to whom, and how it was taken? "yes" or "no". A joke or lie written down as a fact, a feeling nobody showed, or the wrong person is "no".
+2. "known": does the note already say this? "yes" or "no".
+Reply with one item per candidate:
+<verdicts>
+[{"n":1,"true":"yes","known":"no"}]
+</verdicts>`;
+
+// Puts a sentence behind the one the model pointed at, never into the middle of it.
+function funInsert(text, after, add) {
+    const hit = locateWords(text, after);
+    if (hit.error) return null;
+    let end = hit.at + hit.len;
+    if (!/[.!?。！？…]["”'’」』)]*$/.test(text.slice(hit.at, end))) {
+        const rest = text.slice(end).match(/^[^\n]*?[.!?。！？…]+["”'’」』)]*(?=\s|$|[^\x00-\x7F])/);
+        const line = text.indexOf('\n', end);
+        end = rest ? end + rest[0].length : line < 0 ? text.length : line;
+    }
+    const find = text.slice(hit.at, end);
+    return { find, replace: `${find} ${add}` };
+}
+
+// One answer item as an edit of the note, or null when the original messages do not carry it.
+function funItem(memory, node, id, ids, lines, raw) {
+    const add = String(raw?.add || '').replace(/\s+/g, ' ').trim();
+    const quote = plainText(raw?.quote);
+    if (add.length < 8 || add.length > FUN_MAX_ADD || quote.length < 4 || plainText(node.text).includes(plainText(add))) return null;
+    const said = lines.map(l => plainText(l));
+    const told = Number(String(raw.src || '').match(/#(\d+)/)?.[1] ?? -1);
+    const hits = said.map((t, i) => (t.includes(quote) ? i : -1)).filter(i => i >= 0);
+    if (!hits.length) return null;
+    // Words the sentence puts in someone's mouth have to be in the messages too.
+    for (const [, words] of add.matchAll(/["“「『]([^"”」』]{2,})["”」』]/g)) {
+        const w = plainText(words);
+        if (w && !said.some(t => t.includes(w))) return null;
+    }
+    const numberOf = (i) => Number(lines[i].match(/^\[#(\d+)/)?.[1] ?? -1);
+    const at = hits.find(i => numberOf(i) === told) ?? hits[0];
+    const place = funInsert(node.text, raw.after, add);
+    if (!place) return null;
+    const why = [FUN_KINDS[raw.kind], String(raw.why || '').trim()].filter(Boolean).join(' · ');
+    const items = [];
+    collectFixes(memory, [{ op: 'episode', id, ...place, type: 'fun', why, src: `#${numberOf(at)}`, quote: raw.quote }], ids, items, { allowNew: false });
+    const item = items[0];
+    if (!item) return null;
+    return Object.assign(item, { add, node, proof: { at: numberOf(at), where: `#${numberOf(at)}`, text: String(raw.quote).trim() }, around: lines.slice(Math.max(0, at - 2), at + 2).map(l => clipAtBreak(l, 1500)).join('\n') });
+}
+
+async function judgeFun(items) {
+    const say = (v) => /^(yes|true|y|예|네)$/i.test(String(v ?? '').trim());
+    for (let i = 0; i < items.length; i += AUDIT_VERIFY_EACH) {
+        const group = items.slice(i, i + AUDIT_VERIFY_EACH);
+        setProgress(`찾은 문장이 원래 대화와 맞는지 확인하는 중 (${Math.min(i + group.length, items.length)}/${items.length})`);
+        let verdicts = [];
+        try {
+            const out = await callModel(FUN_JUDGE, group.map((x, k) => `<candidate n="${k + 1}">\nsentence: ${x.add}\nnote: ${x.node.text}\nmessages:\n${x.around}\n</candidate>`).join('\n\n'), { task: 'tidy', retries: 1 });
+            verdicts = [parseJsonLenient(extractTag(out, 'verdicts') || '') || []].flat();
+        } catch (err) {
+            if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
+        }
+        group.forEach((x, k) => {
+            const v = verdicts.find(o => Number(o?.n) === k + 1);
+            if (!v) Object.assign(x, { on: false, warn: '원래 대화와 맞는지 확인하지 못했어요. 읽어 보고 골라 주세요.' });
+            else if (!say(v.true) || say(v.known)) x.drop = true;
+        });
+    }
+}
+
+// Summaries whose original messages are still in the chat, newest first.
+function funTargets(memory, { all = false } = {}) {
+    return memory.timeline.filter(n => (all || !n.fun) && String(n.text || '').trim()).reverse()
+        .map(node => ({ node, lines: (nodeBatch(node)?.lines || []).map(l => l.split(THOUGHT_MARK)[0].trim()) }))
+        .filter(x => x.lines.length)
+        .map(x => ({ ...x, pieces: sourcePieces(x.lines) }));
+}
+
+async function addFunToSummaries() {
+    const memory = fixTarget();
+    if (!memory) return false;
+    const lists = new Map();
+    const opt = { count: 10, all: false };
+    const picked = () => {
+        if (!lists.has(opt.all)) lists.set(opt.all, funTargets(memory, opt));
+        const list = lists.get(opt.all);
+        return opt.count ? list.slice(0, opt.count) : list;
+    };
+    const cost = () => {
+        const list = picked();
+        if (!list.length) return '새로 볼 요약이 없어요. 이미 재미를 챙긴 요약이거나 원래 메시지가 채팅에 없어요.';
+        const calls = list.reduce((n, x) => n + x.pieces.length, 0);
+        const tokens = list.reduce((n, x) => n + x.lines.reduce((k, l) => k + estTokens(l), 0) + x.pieces.length * (estTokens(x.node.text) + 1200), 0);
+        return `요약 ${list.length}개 · 모델 호출 약 <b>${calls + Math.max(1, Math.ceil(calls / 6))}번</b> · 약 ${(Math.ceil(tokens * 1.2 / 1000) * 1000).toLocaleString()} 토큰`;
+    };
+    const onChange = (event) => {
+        if (event.target?.id === 'lm_fun_count') opt.count = Number(event.target.value) || 0;
+        else if (event.target?.id === 'lm_fun_all') opt.all = event.target.checked;
+        else return;
+        const box = document.getElementById('lm_fun_cost');
+        if (box) box.innerHTML = cost();
+    };
+    document.addEventListener('change', onChange, true);
+    let go;
+    try {
+        go = await lmConfirm('요약에 재미 살리기', `<div class="lm-fix-box"><p>요약을 원래 대화와 나란히 읽고, 빠진 <b>농담·티키타카·놀란 순간·남은 긴장</b>을 찾아 한 문장씩 넣어요. 바로 넣지 않고 먼저 보여줘요.</p>
+<p>있던 내용은 지우거나 바꾸지 않고 <b>문장을 더하기만</b> 해요. 원래 대화에 없는 말은 빼요.</p>
+<label class="lm-fun-count" for="lm_fun_count"><span>어디까지 볼까요?</span><select id="lm_fun_count" class="text_pole"><option value="10" selected>최근 요약 10개</option><option value="30">최근 요약 30개</option><option value="0">모든 요약</option></select></label>
+${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type="checkbox" id="lm_fun_all"><span>이미 재미를 챙긴 요약도 다시 보기</span></label>' : ''}
+<p id="lm_fun_cost">${cost()}</p></div>`, { okButton: '찾아보기', cancelButton: '그만두기' });
+    } finally {
+        document.removeEventListener('change', onChange, true);
+    }
+    if (!go || !fixTarget() || getMemory(false) !== memory) return false;
+    const list = picked();
+    if (!list.length) { toastr.info('새로 볼 요약이 없어요.', '재미 살리기'); return false; }
+    const ids = fixRefs(memory);
+    const names = refIds(ids);
+    const items = [];
+    const failed = new Set();
+    const jobs = list.flatMap(x => x.pieces.map((lines, i) => ({ ...x, lines, part: x.pieces.length > 1 ? ` part="${i + 1} of ${x.pieces.length}"` : '' })));
+    const done = await runFixJob('재미 살리기', async () => {
+        let next = 0;
+        let finished = 0;
+        let lastError = null;
+        const worker = async () => {
+            while (next < jobs.length) {
+                const { node, lines, part } = jobs[next++];
+                setProgress(`재미있던 순간 찾는 중 ${finished + 1}/${jobs.length} (${items.length}개 찾음)`);
+                try {
+                    const out = await callModel(FUN_PROMPT, `<messages${part}>\n${lines.join('\n\n')}\n</messages>\n\n<note title="${esc(node.title || '')}">\n${node.text}\n</note>`, { task: 'tidy', retries: 1 });
+                    const body = extractTag(out, 'changes');
+                    const found = body === null ? null : body.trim() ? parseJsonLenient(body) : [];
+                    if (!found) failed.add(node);
+                    for (const raw of [found || []].flat().slice(0, FUN_PER_PIECE)) {
+                        const item = funItem(memory, node, names.get(node), ids, lines, raw);
+                        if (item) items.push(item);
+                    }
+                } catch (err) {
+                    if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
+                    lastError = err;
+                    failed.add(node);
+                }
+                finished++;
+            }
+        };
+        const lanes = taskProfile('tidy') ? clampInt(getSettings().compressParallel, 1, 4, 2) : 1;
+        await Promise.all(Array.from({ length: Math.min(lanes, jobs.length) }, worker));
+        if (lastError && failed.size === list.length) throw lastError;
+        await judgeFun(items);
+        return true;
+    });
+    if (!done) return false;
+    if (getMemory(false) !== memory) { toastr.warning('그 사이 채팅이 바뀌어서 고치지 않았어요.'); return false; }
+    const settle = () => { for (const x of list) if (!failed.has(x.node)) x.node.fun = 1; };
+    const left = items.filter(x => !x.drop).sort((a, b) => memory.timeline.indexOf(a.node) - memory.timeline.indexOf(b.node) || a.proof.at - b.proof.at);
+    const notes = failed.size ? [`요약 ${failed.size}개는 읽지 못했어요. 나중에 다시 해 주세요.`] : [];
+    if (!left.length) {
+        settle();
+        await persistChat();
+        toastr.info(esc(`더 넣을 만한 순간을 찾지 못했어요. ${notes.join(' ')}`), '재미 살리기', { timeOut: 9000 });
+        return false;
+    }
+    const per = new Map();
+    for (const x of left) {
+        per.set(x.node, (per.get(x.node) || 0) + 1);
+        // A chapter covers many messages; more than this would bury its plot.
+        if (per.get(x.node) > 6) Object.assign(x, { on: false, warn: x.warn || '이 요약에 넣을 문장이 많아서 빼 뒀어요.' });
+    }
+    const chosen = await pickFixes(left, notes, `재미를 살릴 문장 ${left.length}개를 찾았어요`);
+    if (!chosen || getMemory(false) !== memory) return false;
+    if (!chosen.length) {
+        settle();
+        await persistChat();
+        return false;
+    }
+    const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
+    const n = await saveFixes(memory, chosen, '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
+    if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
     return n > 0;
 }
 // ---------------------------------------------------------------- away recap (v2.6.0)

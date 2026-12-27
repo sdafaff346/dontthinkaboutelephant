@@ -475,6 +475,7 @@ function managerHtml(memory, lazy = null) {
   <div class="lm-fixbar">
     <button type="button" class="lm-fixbtn lm-fixbtn-main" id="lm_audit" title="기억을 나눠서 캐릭터 카드·지난 요약·최근 대화와 하나씩 맞춰 보고, 찾은 것은 원래 대화로 한 번 더 확인해요. 고칠 곳을 먼저 보여줘요">${icon('shield')}<span><b>기억 점검해서 고치기</b><small>AI가 틀리거나 낡은 곳을 찾아줘요</small></span></button>
     <button type="button" class="lm-fixbtn" id="lm_fix_words" title="&quot;지금은 3월이야&quot;처럼 말로 적으면 고칠 곳을 먼저 보여주고, 확인하면 고쳐요">${icon('userpen')}<span><b>말로 기억 고치기</b><small>고칠 내용을 말로 적으면 바꿔줘요</small></span></button>
+    <button type="button" class="lm-fixbtn" id="lm_fun" title="요약을 원래 대화와 나란히 읽고, 빠진 농담·놀란 순간·긴장을 찾아 한 문장씩 넣어요. 먼저 보여주고, 고른 것만 넣어요">${icon('sparkle')}<span><b>요약에 재미 살리기</b><small>빠진 농담·긴장을 다시 넣어요</small></span></button>
   </div>
 
   <div class="lm-tabs lm-tabs-line lm-tabs-sticky" role="tablist">
@@ -1355,7 +1356,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             await openKoreanView(collectManager(root, memory), koPick.dataset.koScope);
             return;
         }
-        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_storydoc, #lm_fix_words, #lm_audit, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_statusdetect, #lm_verify, #lm_canon_pick, .lm-canon-del');
+        const tool = event.target.closest('#lm_export, #lm_backups, #lm_handoff_save, #lm_handoff_load, #lm_merge, #lm_reset, #lm_unhide_all, #lm_diag, #lm_align_lang, #lm_cut, #lm_wiki_reset, #lm_wiki_build, #lm_wiki_md, #lm_wiki_html, #lm_chron, #lm_ttable, #lm_tgraph, #lm_memtest, #lm_import_old, #lm_storydoc, #lm_fix_words, #lm_audit, #lm_fun, #lm_relmap, #lm_relmap_big, #lm_find_shifts, #lm_open_locker, #lm_statuslog, #lm_statusdetect, #lm_verify, #lm_canon_pick, .lm-canon-del');
         if (!tool) return;
         if (tool.classList.contains('lm-canon-del')) {
             const i = Number(tool.dataset.i);
@@ -1431,6 +1432,11 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             case 'lm_fix_words':
                 await saveThen(async () => {
                     if (await fixMemoryByWords()) openManager();
+                });
+                break;
+            case 'lm_fun':
+                await saveThen(async () => {
+                    if (await addFunToSummaries()) openManager({ tab: 'timeline' });
                 });
                 break;
             case 'lm_audit':

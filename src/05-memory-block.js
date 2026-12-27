@@ -297,6 +297,7 @@ function buildStableMemoryTextRaw(memory) {
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
         CARD_FIRST_NOTE,
+        ...(getSettings().keepFun ? [KEEP_FUN_NOTE] : []),
         'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
         '',
         sections.join('\n\n'),

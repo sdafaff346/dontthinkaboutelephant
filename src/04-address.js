@@ -677,6 +677,7 @@ function buildMemoryTextRaw(memory) {
             ? getPrompt('header', { covered })
             : getPrompt('header', { covered }).replace(' and the [Characters] notes', ''),
         CARD_FIRST_NOTE,
+        ...(getSettings().keepFun ? [KEEP_FUN_NOTE] : []),
         '',
         sections.join('\n\n'),
         '</story_memory>',

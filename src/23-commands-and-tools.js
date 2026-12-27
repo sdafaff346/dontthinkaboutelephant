@@ -33,6 +33,7 @@ function registerCommands() {
         helpString: `<div>코끼리를 생각하지마: ${help}</div>`,
     }));
     simple('lm-audit', '기억을 캐릭터 카드·최근 대화와 맞춰 보고 틀리거나 낡은 곳을 찾아 고칩니다. 고칠 곳을 먼저 보여줘요.', async () => { await auditMemory(); return ''; });
+    simple('lm-fun', '이미 만든 요약을 원래 대화와 나란히 읽고, 빠진 농담·놀란 순간·긴장을 찾아 넣습니다. 먼저 보여주고 고른 것만 넣어요.', async () => { await addFunToSummaries(); return ''; });
     simple('lm-fix', '말로 기억을 고칩니다. 예: <code>/lm-fix 지금은 3월이야</code>. 고칠 곳을 먼저 보여주고 확인하면 고쳐요.', async (v) => { await fixMemoryByWords(v); return ''; });
     simple('lm-storydoc', '인물·설정·줄거리·타임라인·기록부를 이야기 정리본(.md)으로 내려받습니다.', () => { downloadStoryDoc(); return ''; });
     simple('lm-import-summary', '다른 확장이나 손으로 적은 예전 요약을 "지금까지의 이야기"로 가져옵니다.', async () => { await importOldSummary(); return ''; });

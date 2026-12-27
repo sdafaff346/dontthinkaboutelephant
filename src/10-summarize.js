@@ -126,7 +126,7 @@ function summarySystemPrompt() {
     const s = getSettings();
     const blocks = summaryBlocks();
     return `${baseArchivistRules()}
-- Length: ${DETAIL[s.detail] ?? DETAIL.standard}
+- Length: ${DETAIL[s.detail] ?? DETAIL.standard}${funRule(KEEP_FUN_RULE)}
 
 === OUTPUT FORMAT ===
 Your whole reply is these ${blocks.length} blocks, in this order: ${blocks.map(b => `<${b}>`).join(' ')}. Nothing before the first block, nothing after the last.
@@ -1250,6 +1250,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     verified: node.verified || false,
                     ...(node.fixedCount ? { fixedCount: node.fixedCount } : {}),
                     shiftScan: !!s.changesEnabled,
+                    ...(s.keepFun ? { fun: 1 } : {}),
                 });
                 if (node.stale) gaps++;
                 // A quick check (no API) only finds names and numbers it could not spot word for

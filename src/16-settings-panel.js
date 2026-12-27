@@ -320,6 +320,7 @@ function settingsHtml() {
           ${checkRow('softenSensitive', '민감한 장면 순화 (기본 꺼짐)', '꺼져 있으면 모든 장면을 있는 그대로 요약해요. 켜면 야하거나 잔인한 장면을 짧고 덤덤하게 줄여 적어서 검열에 덜 걸리지만, 그만큼 덜 자세히 기억해요')}
           ${selectRow('language', '요약 언어', selectOptions(LANGUAGES, s.language), s.language, '보통은 그대로 두면 돼요. English로 하면 비용이 가장 적고, 기억장에서 한국어로 볼 수 있어요')}
           ${selectRow('detail', '요약을 얼마나 자세히', selectOptions({ concise: '간결', standard: '보통', detailed: '상세 (추천)' }, s.detail), s.detail, '자세할수록 작은 일도 오래 기억하지만 요약 비용이 늘어요')}
+          ${checkRow('keepFun', '재미도 챙기기', '농담·티키타카, 계속되는 장난, 놀란 순간, 남은 긴장을 요약에서 빼지 않게 하고, 어울리는 장면이면 답변에서 이어 쓰라고 알려줘요. 없는 재미를 지어내지는 않아요. 요약이 한두 문장 길어질 수 있어요')}
           ${checkRow('summaryThoughts', '추론 태그 안 내용도 요약에 넣기 (기본 꺼짐)', '보통은 꺼 두세요. 프리셋이 &lt;thinking&gt; 같은 추론 안에 날짜·옷차림·장소·속마음을 적는다면 켜세요. 아래 태그 안 내용을 본문과 따로 표시해서 요약에만 참고시켜요. 회상·주입에는 넣지 않고, 요약 토큰이 조금 늘어요')}
           <div class="lm-inline-action lm-taskmodels lm-thought-tags" id="lm_thought_tags">
             ${textRow('thoughtOpen', '시작 태그', '프리셋에 적힌 그대로 (대소문자는 상관없어요)', '<thinking>')}
@@ -575,7 +576,7 @@ function settingsHtml() {
 // 프롬프트 tabs) appears with "모든 설정 보기", and the settings search always finds everything.
 // Kept short on purpose: people who find the settings a burden should see one screen of plain
 // choices. The rest is one click away and the search box finds everything.
-const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepRecent', 'softenSensitive',
+const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepFun', 'keepRecent', 'softenSensitive',
     'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress',
     'verifySummaries', 'lockerEnabled']);
 const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall', 'lm_btn_status_detect']);

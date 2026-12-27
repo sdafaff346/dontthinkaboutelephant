@@ -96,6 +96,7 @@ async function runFillGaps({ asked = false } = {}) {
                 stale: !!node.stale, starred: !!node.starred, review: node.review || null, verified: node.verified || false,
                 msgCount: batch.to - batch.from + 1,
                 shiftScan: !!s.changesEnabled,
+                ...(s.keepFun ? { fun: 1 } : {}),
             };
             const at = memory.timeline.findIndex(n => n.from > batch.from);
             if (at < 0) memory.timeline.push(fresh); else memory.timeline.splice(at, 0, fresh);
@@ -197,6 +198,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             verified: fresh.verified || false,
             fixedCount: fresh.fixedCount || 0,
             waved: [],
+            fun: s.keepFun ? 1 : 0,
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);

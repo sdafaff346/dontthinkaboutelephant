@@ -3495,3 +3495,12 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
 /* The long notes of a character are readable without dragging the box open. */
 .lm-root .lm-cast textarea.lm-quiet:not(.lm-grow) { field-sizing: content; min-height: 2.8lh; max-height: 45vh; }
 .lm-root .lm-cast textarea.lm-cast-name.lm-grow { flex: 1 1 0; width: auto; }
+
+/* v2.8.29: 요약에 재미 살리기. 휴대폰에서는 점검 버튼이 한 줄을 다 쓰고 나머지 둘이 아래에 나란히 */
+.lm-fixbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 700px) {
+    .lm-fixbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .lm-fixbar .lm-fixbtn-main { grid-column: 1 / -1; }
+}
+.lm-fun-count { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 8px; }
+.lm-fun-count select { width: auto; min-width: 170px; margin: 0; }

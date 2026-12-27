@@ -82,7 +82,7 @@ async function stepCondense(memory, { allowImportant = false, allowAll = false, 
         .sort((a, b) => (a.importance - b.importance) || (a.from - b.from))
         .slice(0, 8);
     if (!candidates.length) return false;
-    const task = `${getPrompt('condense')}
+    const task = `${getPrompt('condense')}${funRule(KEEP_FUN_SHORTEN)}
 
 Reply with one block per note, using the same id (N1, N2, ...), and nothing else:
 <note id="N1">condensed text</note>`;
@@ -128,7 +128,7 @@ async function stepChapter(memory, force) {
         }
     }
     if (run.length < 2) return false;
-    const task = `${getPrompt('chapter')}
+    const task = `${getPrompt('chapter')}${funRule(KEEP_FUN_SHORTEN)}
 
 Reply with exactly this block and nothing else:
 <chapter>
@@ -166,6 +166,7 @@ summary:
         condensed: 0,
         // Already looked through for relation/emotion changes when every part was.
         ...(run.every(n => n.shiftScan) ? { shiftScan: true } : {}),
+        ...(run.every(n => n.fun) ? { fun: 1 } : {}),
     };
     const firstIdx = memory.timeline.indexOf(run[0]);
     memory.timeline.splice(firstIdx, run.length, chapter);
@@ -196,7 +197,7 @@ async function stepSaga(memory, force) {
     // themselves are frozen in the archive, where recall finds them in full.
     const words = sagaPartWords();
     const earlier = sagaPartsText(memory, { labels: true });
-    const task = `${getPrompt('saga', { sagaWords: words })}
+    const task = `${getPrompt('saga', { sagaWords: words })}${funRule('If a running joke or an unanswered challenge still lives on between the characters, name it in a few words.')}
 
 Write ONLY the new part, about the chapters in <new_chapters>. The earlier parts in <story_so_far> stay exactly as they are: do not repeat, retell or rewrite them; read them only to keep names and threads consistent, and name an earlier event briefly when a chapter pays it off. Stay under ${words} words.
 
