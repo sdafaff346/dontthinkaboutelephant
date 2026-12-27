@@ -204,7 +204,7 @@ function ledgerDiff(memory) {
         const old = base.get(e.id);
         if (old && ledgerLine(old) === ledgerLine(e)) continue;
         if (e.status === 'closed' && (!old || old.status !== 'closed')) out.push(`${e.key}: resolved`);
-        else out.push(`${e.key}: ${changedSentences(old?.value, e.value)}${e.knownBy?.length && !/known only by/i.test(e.value) ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
+        else out.push(`${e.key}: ${changedSentences(old && cleanLedgerValue(e.cat, e.key, old.value), cleanLedgerValue(e.cat, e.key, e.value))}${e.knownBy?.length && !/known only by/i.test(e.value) ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
     }
     for (const [id, e] of base) if (!seen.has(id)) out.push(`${e.key}: no longer applies`);
     return out;
@@ -398,7 +398,7 @@ function freshnessLine(memory) {
 // and name who is in the scene without knowing.
 function secretsText(memory) {
     // Names stay as written for the prompt; "Miru (wearing a straw hat)" still matches "Miru".
-    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => x.trim()).filter(Boolean);
+    const present = String(memory.ledger.scene?.present || '').split(/[,，、;；/]+/).map(x => x.trim()).filter(Boolean);
     const bare = (x) => normName(x.replace(/[(（][^)）]*[)）]/g, ''));
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))

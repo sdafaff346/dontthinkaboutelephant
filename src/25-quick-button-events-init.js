@@ -152,6 +152,16 @@ function onChatChanged() {
         }
     }
     placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, 0);
+    // v2.8.31: a branch carries the memo of the chat it came from, with what happened after the
+    // branch point. New messages would soon reach those numbers, so this is done right away.
+    try {
+        const ahead = getMemory(false);
+        if (ahead && (c.chat || []).length && ahead.liveTurns?.some(t => !t.reverted && !t.node && t.at >= c.chat.length)) {
+            const undone = undoRemovedLiveTurns({ beyondOnly: true });
+            marksWithinChat();
+            if (undone) logActivity('forget', `분기한 채팅이라, 여기에 없는 뒷이야기로 적은 기록 ${undone}건을 되돌렸어요`, 'ok');
+        }
+    } catch (err) { console.warn(LOG_PREFIX, 'branch memo', err); }
     const existing = getMemory(false);
     if (existing && existing.tagVersion !== 1) {
         retagFromRanges(existing);
@@ -242,6 +252,10 @@ async function onMessageDeleted() {
         console.error(LOG_PREFIX, 'deletion reconcile failed', err);
     }
     try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
+    marksWithinChat();
+}
+
+function marksWithinChat() {
     // v2.8.21: marks past the new end would hold back the scene and the memo until the chat grew
     // past them again. After the undo above, which compares the scene with its mark.
     const memory = getMemory(false);

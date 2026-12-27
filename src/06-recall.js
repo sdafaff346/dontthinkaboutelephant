@@ -1581,7 +1581,7 @@ function nameVariantIndex(cast) {
 // whose narration says "그때" all the time), and the topic gate still applies.
 const REMINISCE_RES = [
     /기억\s*(?:나|해|하니|하냐|하지|하죠|하세요|하시|안\s*나|못\s*해|못\s*하|할\s*거)|생각\s*(?:나|안\s*나)|그때|그\s*날|그날\s*밤|예전에|옛날에|처음\s*(?:만났|만난|봤|본)|지난번|저번에|몇\s*번이나|몇\s*번째|전부\s*말해|다\s*말해/,
-    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)|last time (?:we|you|i)/i,
+    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)\b|last time (?:we|you|i)\b/i,
     /覚えて|思い出|あの(?:日|時|とき|夜|頃)|初めて会った|この前/,
     /记得|想起|那天|那时|那次|那晚|第一次见|上次/,
 ];

@@ -845,6 +845,9 @@ function cutMemoryAt(memory, cut) {
     memory.memoAt = -1;
     const removedIds = new Set(plan.removedNodes.map(n => n.id));
     if (plan.sagaGoes) removedIds.add(SAGA_OWNER);
+    // v2.8.31: first take back what those messages and summaries changed, one by one.
+    forgetSummaryTurns(memory, removedIds);
+    undoRemovedLiveTurns({ from: cut });
 
     memory.timeline = [...plan.looseNodes, ...plan.chosen.map(it => it.node)];
     if (plan.sagaGoes) memory.saga = { text: '', coversTo: -1 };
@@ -886,7 +889,8 @@ function cutMemoryAt(memory, cut) {
         ledgerDropped++;
         return [];
     });
-    memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(older?.ledger?.scene || {}) };
+    const at = memory.ledger.scene.at;
+    if (!(Number.isInteger(at) && at >= 0 && at < cut)) memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(older?.ledger?.scene || {}) };
     for (const m of memory.cast || []) {
         m.growth = (m.growth || []).filter(g => (g.at ?? -1) < cut);
         m.quotes = (m.quotes || []).filter(q => (q.at ?? -1) < cut);

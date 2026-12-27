@@ -715,7 +715,10 @@ function applyFixes(memory, fixes) {
     for (const f of [...whole, ...fixes.filter(x => x.find)]) {
         const t = f.target;
         if (f.kind === 'scene') {
-            n += applyLedgerOps(memory, [{ op: 'scene', ...f.set }], at) || 0;
+            const before = ledgerSnapshot(memory, []);
+            const done = applyLedgerOps(memory, [{ op: 'scene', ...f.set }], at) || 0;
+            if (done) recordSceneFix(memory, at, before);
+            n += done;
         } else if (f.isNew) {
             if (f.cat === 'note') memory.ledger.entries.push({ id: newId(), cat: 'note', key: f.key.slice(0, 80), value: f.value, importance: 5, pinned: true, status: 'open', updatedAt: at, knownBy: f.knownBy || [], due: '' });
             else applyLedgerOps(memory, [{ ...f.op, op: 'set', cat: f.cat, key: f.key, value: f.value }], at);
@@ -731,7 +734,7 @@ function applyFixes(memory, fixes) {
             } else if (f.kind === 'close') {
                 t.status = 'closed';
             } else {
-                t.value = f.value;
+                t.value = cleanLedgerValue(t.cat, t.key, f.value);
                 t.status = 'open';
                 if (f.knownBy) t.knownBy = f.knownBy;
                 const rel = relationTag(t.cat, f.op);

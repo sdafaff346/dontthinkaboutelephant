@@ -208,6 +208,8 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
+        const ledgerBefore = ledgerSnapshot(memory, Array.isArray(ops) ? ops : []);
+        const hooksBefore = hookStates(memory);
         if (newest && getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
         addEvents(memory, events, batch, nodeId);
         addShifts(memory, changes, batch, nodeId);
@@ -216,6 +218,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             const sceneNewer = (memory.ledger.scene?.at ?? -1) > batch.to;
             const own = (Array.isArray(ops) ? ops : []).filter(op => !(sceneNewer && op && typeof op === 'object' && ledgerOpKind(op) === 'scene'));
             applyLedgerOps(memory, own, batch.to, { unseen });
+            recordSummaryTurn(memory, nodeId, batch.to, ops, ledgerBefore, hooksBefore);
         }
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
@@ -480,8 +483,11 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             // old park bench stayed the "current" place through a later phone call at night.
             const memoFrom = memoAt(memory);
             memory.memoAt = Math.max(memory.memoAt ?? -1, messageId);
-            if (applyLedgerOps(memory, ops, messageId, { unseen })) {
-                recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
+            const applied = applyLedgerOps(memory, ops, messageId, { unseen });
+            // v2.8.31: a scene that was only confirmed is noted too. Its mark moved, and without
+            // the note the reply before it could not be rolled back any more.
+            if (applied || memory.ledger.scene.at !== before.scene.at) recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
+            if (applied) {
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();

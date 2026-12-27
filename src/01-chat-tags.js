@@ -389,6 +389,7 @@ async function reconcileAfterDeletion() {
         }
     }
     if (removedIds.size) {
+        forgetSummaryTurns(memory, removedIds);
         memory.events = memory.events.filter(e => !removedIds.has(e.episodeId));
         memory.shifts = (memory.shifts || []).filter(x => !removedIds.has(x.episodeId));
         memory.archive = memory.archive.filter(a => !removedIds.has(a.ownerId));
@@ -456,6 +457,7 @@ function rewindLastSummary(memory, lastHidden, visibleBefore) {
     if (node && node.tier === 'episode') {
         pushHistory(memory, `되감기: ${node.title}`);
         archiveNode(memory, node, 'timeline');
+        forgetSummaryTurns(memory, [node.id]);
         // Kept for the user to look at, but not recalled: part of it describes deleted messages,
         // and the rest is summarized again from the messages shown below.
         const kept = memory.archive.find(a => a.id === node.id);
@@ -485,7 +487,7 @@ function rewindLastSummary(memory, lastHidden, visibleBefore) {
     memory.rev = (memory.rev || 0) + 1;
     const why = lastHidden === last ? '대화 끝이 이미 요약한 부분 안으로 들어갔어요' : `요약 뒤에 남은 원본이 ${visibleBefore}개뿐이에요`;
     logActivity('forget', `지운 메시지 때문에 ${why}. ${note} 원본 ${shown.length}개를 다시 보이게 했어요`, 'warn');
-    toastr.info(`지운 메시지 때문에 ${why}. ${note} 숨겼던 원본 ${shown.length}개를 다시 보이게 했어요. 여기서 이어 채팅하면 돼요. 기록부·복선에는 지운 장면 내용이 남아 있을 수 있으니 기억장에서 확인하세요.`, APP_NAME, { timeOut: 12000 });
+    toastr.info(`지운 메시지 때문에 ${why}. ${note} 숨겼던 원본 ${shown.length}개를 다시 보이게 했어요. 여기서 이어 채팅하면 돼요. 그 요약이 적은 기록부와 복선도 되돌려요. v2.8.31 전에 요약한 내용은 남아 있을 수 있으니 기억장에서 확인하세요.`, APP_NAME, { timeOut: 12000 });
     return true;
 }
 

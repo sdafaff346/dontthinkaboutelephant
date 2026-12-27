@@ -1116,6 +1116,7 @@ async function reconcileAfterDeletion() {
         }
     }
     if (removedIds.size) {
+        forgetSummaryTurns(memory, removedIds);
         memory.events = memory.events.filter(e => !removedIds.has(e.episodeId));
         memory.shifts = (memory.shifts || []).filter(x => !removedIds.has(x.episodeId));
         memory.archive = memory.archive.filter(a => !removedIds.has(a.ownerId));
@@ -1183,6 +1184,7 @@ function rewindLastSummary(memory, lastHidden, visibleBefore) {
     if (node && node.tier === 'episode') {
         pushHistory(memory, `되감기: ${node.title}`);
         archiveNode(memory, node, 'timeline');
+        forgetSummaryTurns(memory, [node.id]);
         // Kept for the user to look at, but not recalled: part of it describes deleted messages,
         // and the rest is summarized again from the messages shown below.
         const kept = memory.archive.find(a => a.id === node.id);
@@ -1212,7 +1214,7 @@ function rewindLastSummary(memory, lastHidden, visibleBefore) {
     memory.rev = (memory.rev || 0) + 1;
     const why = lastHidden === last ? '대화 끝이 이미 요약한 부분 안으로 들어갔어요' : `요약 뒤에 남은 원본이 ${visibleBefore}개뿐이에요`;
     logActivity('forget', `지운 메시지 때문에 ${why}. ${note} 원본 ${shown.length}개를 다시 보이게 했어요`, 'warn');
-    toastr.info(`지운 메시지 때문에 ${why}. ${note} 숨겼던 원본 ${shown.length}개를 다시 보이게 했어요. 여기서 이어 채팅하면 돼요. 기록부·복선에는 지운 장면 내용이 남아 있을 수 있으니 기억장에서 확인하세요.`, APP_NAME, { timeOut: 12000 });
+    toastr.info(`지운 메시지 때문에 ${why}. ${note} 숨겼던 원본 ${shown.length}개를 다시 보이게 했어요. 여기서 이어 채팅하면 돼요. 그 요약이 적은 기록부와 복선도 되돌려요. v2.8.31 전에 요약한 내용은 남아 있을 수 있으니 기억장에서 확인하세요.`, APP_NAME, { timeOut: 12000 });
     return true;
 }
 
@@ -3021,7 +3023,7 @@ function unlinkedNames(memory) {
     const here = new Set(sceneNames(memory));
     const me = normName(ctx().name1 || '');
     const known = memory.cast.filter(m => m.core || m.speech);
-    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、/&]/).map(x => x.trim())
+    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/&]/).map(x => x.trim())
         .filter(x => x && x.length <= 30 && nameScript(x) && normName(x) !== me && !known.some(m => memberNames(m).some(n => normName(n) === normName(x) || sameCharacterName(n, x))));
     if (!names.length) return none;
     const cast = known.filter(m => !memberNames(m).some(n => here.has(normName(n)) || normName(n) === me)
@@ -3572,7 +3574,7 @@ function presentNames(memory) {
     const inner = [];
     const names = String(memory.ledger.scene?.present || '').replace(/[(（]([^()（）]*)[)）]/g, (_, x) => { inner.push(normName(x)); return ' '; });
     const cast = new Set((memory.cast || []).flatMap(memberNames).map(normName));
-    return [...new Set([...names.split(/[,，、/&]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
+    return [...new Set([...names.split(/[,，、;；/&]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
 }
 
 // Whose voice and feelings the next reply needs. The card's one character writes it, also when
@@ -3672,7 +3674,7 @@ function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situ
             // Labels kept in Korean for the chart (relLabelKorean) stay out of a memory in another language.
             const tag = e.cat === 'relation' && e.label && (hangulLabels || !hasHangul(e.label)) ? ` [${e.label}]` : '';
             // v2.8.17: in the reply prompt, nicknames go most used first with their counts.
-            const value = nicknames && e.cat === 'relation' ? nicknameOrderedValue(e, nicknames) : e.value;
+            const value = nicknames && e.cat === 'relation' ? nicknameOrderedValue({ ...e, value: cleanLedgerValue(e.cat, relationKey(e.key), e.value) }, nicknames) : cleanLedgerValue(e.cat, e.cat === 'relation' ? relationKey(e.key) : e.key, e.value);
             return `- ${e.cat === 'relation' ? relationKey(e.key) : e.key}${tag}: ${value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
         }).join('\n')}`);
     }
@@ -4526,7 +4528,7 @@ function ledgerDiff(memory) {
         const old = base.get(e.id);
         if (old && ledgerLine(old) === ledgerLine(e)) continue;
         if (e.status === 'closed' && (!old || old.status !== 'closed')) out.push(`${e.key}: resolved`);
-        else out.push(`${e.key}: ${changedSentences(old?.value, e.value)}${e.knownBy?.length && !/known only by/i.test(e.value) ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
+        else out.push(`${e.key}: ${changedSentences(old && cleanLedgerValue(e.cat, e.key, old.value), cleanLedgerValue(e.cat, e.key, e.value))}${e.knownBy?.length && !/known only by/i.test(e.value) ? ` (known only by: ${e.knownBy.join(', ')})` : ''}`);
     }
     for (const [id, e] of base) if (!seen.has(id)) out.push(`${e.key}: no longer applies`);
     return out;
@@ -4720,7 +4722,7 @@ function freshnessLine(memory) {
 // and name who is in the scene without knowing.
 function secretsText(memory) {
     // Names stay as written for the prompt; "Miru (wearing a straw hat)" still matches "Miru".
-    const present = String(memory.ledger.scene?.present || '').split(/[,，、/]+/).map(x => x.trim()).filter(Boolean);
+    const present = String(memory.ledger.scene?.present || '').split(/[,，、;；/]+/).map(x => x.trim()).filter(Boolean);
     const bare = (x) => normName(x.replace(/[(（][^)）]*[)）]/g, ''));
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
@@ -6415,7 +6417,7 @@ function nameVariantIndex(cast) {
 // whose narration says "그때" all the time), and the topic gate still applies.
 const REMINISCE_RES = [
     /기억\s*(?:나|해|하니|하냐|하지|하죠|하세요|하시|안\s*나|못\s*해|못\s*하|할\s*거)|생각\s*(?:나|안\s*나)|그때|그\s*날|그날\s*밤|예전에|옛날에|처음\s*(?:만났|만난|봤|본)|지난번|저번에|몇\s*번이나|몇\s*번째|전부\s*말해|다\s*말해/,
-    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)|last time (?:we|you|i)/i,
+    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)\b|last time (?:we|you|i)\b/i,
     /覚えて|思い出|あの(?:日|時|とき|夜|頃)|初めて会った|この前/,
     /记得|想起|那天|那时|那次|那晚|第一次见|上次/,
 ];
@@ -10044,6 +10046,21 @@ function relationTag(cat, op) {
     return { label, tone: REL_TONES[tone] ? tone : '' };
 }
 
+// v2.8.31: the model sees "key [label]: value" and sometimes copies the front part into the value,
+// so the key was said twice and a Korean chart label ended up in an English memory.
+function cleanLedgerValue(cat, key, value) {
+    const whole = String(value ?? '').trim();
+    const head = `${String(key || '').trim()}:`.toLowerCase();
+    let v = whole;
+    for (let k = 0; k < 4; k++) {
+        const was = v;
+        if (head.length > 1 && v.toLowerCase().startsWith(head)) v = v.slice(head.length).trim();
+        if (cat === 'relation') v = v.replace(/^\[[^\[\]\n]{1,60}\]\s*:?\s*/, '');
+        if (v === was) break;
+    }
+    return v || whole;
+}
+
 // Joins two versions of one fact sheet value: the old one first, then the sentences of the new
 // one it does not already say. Used when the model could not see the old value (v2.8.2).
 function mergeLedgerValue(oldValue, newValue) {
@@ -10111,7 +10128,7 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         const due = typeof op.due === 'string' ? op.due.trim().slice(0, 80) : null;
         const rel = relationTag(cat, op);
         if (kind === 'set') {
-            const value = String(op.value ?? '').trim();
+            const value = cleanLedgerValue(cat, key, op.value);
             if (!value) continue;
             if (existing) {
                 if (existing.pinned) continue;
@@ -10200,13 +10217,65 @@ function recordLiveTurn(memory, msg, messageId, ops, before, unseen = null, memo
     msg.extra.lm_turn = id;
     // Only the unseen keys this memo touched, so a swipe back merges them again instead of replacing.
     const blind = Object.keys(after.entries).filter(k => unseen?.has(k));
-    memory.liveTurns = [...(memory.liveTurns || []), { id, at: messageId, ops, before, after, ...(Number.isInteger(memoFrom) ? { memoFrom } : {}), ...(blind.length ? { unseen: blind } : {}) }].slice(-40);
+    addTurn(memory, { id, at: messageId, ops, before, after, ...(Number.isInteger(memoFrom) ? { memoFrom } : {}), ...(blind.length ? { unseen: blind } : {}) });
 }
 
-function undoRemovedLiveTurns() {
+// In the order they were made, so they can be taken back newest first. Summaries touch far more
+// entries than a memo does, and only the last few can still be rewound: they get their own limit.
+const TURNS_LIVE = 40;
+const TURNS_SUMMARY = 12;
+function addTurn(memory, turn) {
+    const all = [...(memory.liveTurns || []), turn];
+    const keep = new Set([...all.filter(t => !t.node).slice(-TURNS_LIVE), ...all.filter(t => t.node).slice(-TURNS_SUMMARY)]);
+    memory.liveTurns = all.filter(t => keep.has(t));
+}
+
+// v2.8.31: a summary's changes to the fact sheet and the hooks are noted the same way. Deleting
+// messages took the summary away and left its people, relations, threads and scene behind, so
+// the prompt described events the chat no longer had.
+function hookStates(memory) {
+    return new Map((memory.hooks || []).map(h => [h.id, h.status]));
+}
+
+function recordSummaryTurn(memory, nodeId, at, ops, before, hooksBefore) {
+    const added = [];
+    const closed = [];
+    for (const h of memory.hooks || []) {
+        if (!hooksBefore.has(h.id)) added.push(h.id);
+        else if (h.status === 'resolved' && hooksBefore.get(h.id) !== 'resolved') closed.push(h.id);
+    }
+    addTurn(memory, { id: newId(), node: nodeId, at, before, after: ledgerSnapshot(memory, Array.isArray(ops) ? ops : []), hooks: { added, closed } });
+}
+
+// Marks the changes of summaries that are going away, also of the ones merged into them. The
+// next undoRemovedLiveTurns() takes them back. Call it while the archive still holds the parts.
+function forgetSummaryTurns(memory, ids) {
+    const all = new Set(ids);
+    for (let size = -1; size !== all.size;) {
+        size = all.size;
+        for (const a of memory.archive || []) if (a.ownerId && all.has(a.ownerId)) all.add(a.id);
+    }
+    for (const t of memory.liveTurns || []) if (t.node && all.has(t.node)) t.gone = true;
+}
+
+// A scene the user corrected is about "now". It is tied to the message before the newest one, so
+// it survives a reroll and goes when the chat is taken further back. Other corrections stay.
+function recordSceneFix(memory, at, before) {
+    const msg = ctx().chat[Math.max(0, at - 1)];
+    if (!msg) return;
+    const id = newId();
+    msg.extra = msg.extra || {};
+    msg.extra.lm_fix = [...(Array.isArray(msg.extra.lm_fix) ? msg.extra.lm_fix : []), id].slice(-10);
+    addTurn(memory, { id, at, before, after: ledgerSnapshot(memory, []) });
+}
+
+// from: also take back every change made at this message or later (the memory is cut there).
+// beyondOnly: only changes made past the end of this chat (a branch that was just opened).
+function undoRemovedLiveTurns({ from = null, beyondOnly = false } = {}) {
     const memory = getMemory(false);
     if (!memory?.liveTurns?.length) return 0;
-    const shown = new Set(ctx().chat.map(m => m?.extra?.lm_turn).filter(Boolean));
+    const shown = new Set(ctx().chat.flatMap(m => [m?.extra?.lm_turn, ...(Array.isArray(m?.extra?.lm_fix) ? m.extra.lm_fix : [])]).filter(Boolean));
+    const end = ctx().chat.length;
     // Swiping back to a reply whose changes were rolled back applies them again.
     let redone = 0;
     for (const t of memory.liveTurns) {
@@ -10218,7 +10287,14 @@ function undoRemovedLiveTurns() {
         if (Number.isInteger(t.memoFrom)) memory.memoAt = Math.max(memory.memoAt ?? -1, t.at);
         redone++;
     }
-    const gone = memory.liveTurns.filter(t => !t.reverted && !shown.has(t.id));
+    const isGone = (t) => {
+        if (t.reverted) return false;
+        if (from !== null && !t.node && t.at >= from) return true;
+        if (t.node) return !!t.gone;
+        return !shown.has(t.id) && (!beyondOnly || t.at >= end);
+    };
+    const gone = memory.liveTurns.filter(isGone);
+    const staying = memory.liveTurns.filter(t => !t.reverted && !gone.includes(t));
     if (!gone.length && !redone) return 0;
     const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     let restored = 0;
@@ -10227,11 +10303,24 @@ function undoRemovedLiveTurns() {
             const entries = memory.ledger.entries;
             const idx = entries.findIndex(x => ledgerKey(x.cat, x.key) === k);
             const now = idx >= 0 ? entries[idx] : null;
-            if (!same(now, turn.after.entries[k])) continue; // changed again later: keep the newer state
+            if (!same(now, turn.after.entries[k])) {
+                // Changed again later: keep the newer state. But an entry this reply brought in,
+                // reworded since by hand or by a check, still tells what the removed reply told.
+                const born = prev === null && now && now.id === turn.after.entries[k]?.id && !now.pinned && !now.manual;
+                if (born && !staying.some(t => k in t.after.entries)) {
+                    entries.splice(idx, 1);
+                    memory.checkpoint = null;
+                    restored++;
+                }
+                continue;
+            }
             if (same(prev, turn.after.entries[k])) continue; // this reply did not really change it
             if (prev === null) { if (idx >= 0) entries.splice(idx, 1); }
             else if (idx >= 0) entries[idx] = structuredClone(prev);
-            else entries.push(structuredClone(prev));
+            else {
+                entries.push(structuredClone(prev));
+                memory.archive = (memory.archive || []).filter(a => a.id !== prev.id);
+            }
             // v2.8.15: the record near the top (the checkpoint) may have been taken after this
             // reply's change. Roll it back too, or the record keeps the removed reply's version
             // and the note near the newest message calls the older value "changed since".
@@ -10250,6 +10339,18 @@ function undoRemovedLiveTurns() {
             memory.ledger.scene = structuredClone(turn.before.scene);
             restored++;
         }
+        if (turn.hooks) {
+            const added = new Set(turn.hooks.added);
+            const closed = new Set(turn.hooks.closed);
+            const n = memory.hooks?.length || 0;
+            memory.hooks = (memory.hooks || []).filter(h => !added.has(h.id));
+            restored += n - memory.hooks.length;
+            for (const h of memory.hooks) {
+                if (!closed.has(h.id) || h.status !== 'resolved') continue;
+                Object.assign(h, { status: 'open', resolvedAt: null, how: '' });
+                restored++;
+            }
+        }
     }
     // v2.8.27: one memo covers several replies. When its notes go, the replies before the removed
     // one have to be read again, or what happened in them was never noted.
@@ -10257,6 +10358,8 @@ function undoRemovedLiveTurns() {
         t.reverted = true;
         if (Number.isInteger(t.memoFrom) && (memory.memoAt ?? -1) <= t.at) memory.memoAt = Math.min(memory.memoAt ?? -1, t.memoFrom);
     }
+    // Only a memo can come back (by swiping back to its reply).
+    memory.liveTurns = memory.liveTurns.filter(t => !t.reverted || (from === null && !t.node && Array.isArray(t.ops)));
     if (redone) logActivity('check', `다시 보이는 답변의 자동 메모 ${redone}건을 다시 적용했어요`);
     if (restored || redone) {
         ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : persistChat();
@@ -10993,6 +11096,8 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 // word; that is a hint to look, not a finding that the summary is wrong.
                 if (node.review?.some(x => !x.local)) reviews++;
                 else if (node.review) hints++;
+                const ledgerBefore = ledgerSnapshot(memory, Array.isArray(ops) ? ops : []);
+                const hooksBefore = hookStates(memory);
                 applyLedgerOps(memory, ops, batch.to, { unseen: k > 0 ? new Set([...unshown[k], ...waveKeys]) : unshown[k] });
                 for (const op of Array.isArray(ops) ? ops : []) if (op && typeof op === 'object' && (op.cat ?? op.category) && op.key) waveKeys.add(ledgerKey(op.cat ?? op.category, op.key));
                 if (s.hooksEnabled) {
@@ -11000,6 +11105,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     applyHookOps(memory, hooks, batch, hooksShown, { sameWave: k > 0 ? waveHooks : null });
                     for (const h of memory.hooks || []) if (!before.has(h.id)) waveHooks.push(h);
                 }
+                recordSummaryTurn(memory, episodeId, batch.to, ops, ledgerBefore, hooksBefore);
                 dropLostQuotes(memory, batch.to);
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
                 memory.cursor = batch.to;
@@ -11353,6 +11459,8 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         });
         memory.events = memory.events.filter(e => e.episodeId !== nodeId);
         memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
+        const ledgerBefore = ledgerSnapshot(memory, Array.isArray(ops) ? ops : []);
+        const hooksBefore = hookStates(memory);
         if (newest && getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
         addEvents(memory, events, batch, nodeId);
         addShifts(memory, changes, batch, nodeId);
@@ -11361,6 +11469,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             const sceneNewer = (memory.ledger.scene?.at ?? -1) > batch.to;
             const own = (Array.isArray(ops) ? ops : []).filter(op => !(sceneNewer && op && typeof op === 'object' && ledgerOpKind(op) === 'scene'));
             applyLedgerOps(memory, own, batch.to, { unseen });
+            recordSummaryTurn(memory, nodeId, batch.to, ops, ledgerBefore, hooksBefore);
         }
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
@@ -11625,8 +11734,11 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             // old park bench stayed the "current" place through a later phone call at night.
             const memoFrom = memoAt(memory);
             memory.memoAt = Math.max(memory.memoAt ?? -1, messageId);
-            if (applyLedgerOps(memory, ops, messageId, { unseen })) {
-                recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
+            const applied = applyLedgerOps(memory, ops, messageId, { unseen });
+            // v2.8.31: a scene that was only confirmed is noted too. Its mark moved, and without
+            // the note the reply before it could not be rolled back any more.
+            if (applied || memory.ledger.scene.at !== before.scene.at) recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
+            if (applied) {
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
                 ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
                 refreshInjection();
@@ -12664,7 +12776,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.30';
+const EXT_VERSION = '2.8.31';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -18295,6 +18407,9 @@ function cutMemoryAt(memory, cut) {
     memory.memoAt = -1;
     const removedIds = new Set(plan.removedNodes.map(n => n.id));
     if (plan.sagaGoes) removedIds.add(SAGA_OWNER);
+    // v2.8.31: first take back what those messages and summaries changed, one by one.
+    forgetSummaryTurns(memory, removedIds);
+    undoRemovedLiveTurns({ from: cut });
 
     memory.timeline = [...plan.looseNodes, ...plan.chosen.map(it => it.node)];
     if (plan.sagaGoes) memory.saga = { text: '', coversTo: -1 };
@@ -18336,7 +18451,8 @@ function cutMemoryAt(memory, cut) {
         ledgerDropped++;
         return [];
     });
-    memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(older?.ledger?.scene || {}) };
+    const at = memory.ledger.scene.at;
+    if (!(Number.isInteger(at) && at >= 0 && at < cut)) memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(older?.ledger?.scene || {}) };
     for (const m of memory.cast || []) {
         m.growth = (m.growth || []).filter(g => (g.at ?? -1) < cut);
         m.quotes = (m.quotes || []).filter(q => (q.at ?? -1) < cut);
@@ -24778,7 +24894,10 @@ function applyFixes(memory, fixes) {
     for (const f of [...whole, ...fixes.filter(x => x.find)]) {
         const t = f.target;
         if (f.kind === 'scene') {
-            n += applyLedgerOps(memory, [{ op: 'scene', ...f.set }], at) || 0;
+            const before = ledgerSnapshot(memory, []);
+            const done = applyLedgerOps(memory, [{ op: 'scene', ...f.set }], at) || 0;
+            if (done) recordSceneFix(memory, at, before);
+            n += done;
         } else if (f.isNew) {
             if (f.cat === 'note') memory.ledger.entries.push({ id: newId(), cat: 'note', key: f.key.slice(0, 80), value: f.value, importance: 5, pinned: true, status: 'open', updatedAt: at, knownBy: f.knownBy || [], due: '' });
             else applyLedgerOps(memory, [{ ...f.op, op: 'set', cat: f.cat, key: f.key, value: f.value }], at);
@@ -24794,7 +24913,7 @@ function applyFixes(memory, fixes) {
             } else if (f.kind === 'close') {
                 t.status = 'closed';
             } else {
-                t.value = f.value;
+                t.value = cleanLedgerValue(t.cat, t.key, f.value);
                 t.status = 'open';
                 if (f.knownBy) t.knownBy = f.knownBy;
                 const rel = relationTag(t.cat, f.op);
@@ -26565,6 +26684,16 @@ function onChatChanged() {
         }
     }
     placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, 0);
+    // v2.8.31: a branch carries the memo of the chat it came from, with what happened after the
+    // branch point. New messages would soon reach those numbers, so this is done right away.
+    try {
+        const ahead = getMemory(false);
+        if (ahead && (c.chat || []).length && ahead.liveTurns?.some(t => !t.reverted && !t.node && t.at >= c.chat.length)) {
+            const undone = undoRemovedLiveTurns({ beyondOnly: true });
+            marksWithinChat();
+            if (undone) logActivity('forget', `분기한 채팅이라, 여기에 없는 뒷이야기로 적은 기록 ${undone}건을 되돌렸어요`, 'ok');
+        }
+    } catch (err) { console.warn(LOG_PREFIX, 'branch memo', err); }
     const existing = getMemory(false);
     if (existing && existing.tagVersion !== 1) {
         retagFromRanges(existing);
@@ -26655,6 +26784,10 @@ async function onMessageDeleted() {
         console.error(LOG_PREFIX, 'deletion reconcile failed', err);
     }
     try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
+    marksWithinChat();
+}
+
+function marksWithinChat() {
     // v2.8.21: marks past the new end would hold back the scene and the memo until the chat grew
     // past them again. After the undo above, which compares the scene with its mark.
     const memory = getMemory(false);

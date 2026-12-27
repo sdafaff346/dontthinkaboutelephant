@@ -455,7 +455,7 @@ function presentNames(memory) {
     const inner = [];
     const names = String(memory.ledger.scene?.present || '').replace(/[(（]([^()（）]*)[)）]/g, (_, x) => { inner.push(normName(x)); return ' '; });
     const cast = new Set((memory.cast || []).flatMap(memberNames).map(normName));
-    return [...new Set([...names.split(/[,，、/&]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
+    return [...new Set([...names.split(/[,，、;；/&]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
 }
 
 // Whose voice and feelings the next reply needs. The card's one character writes it, also when
@@ -555,7 +555,7 @@ function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situ
             // Labels kept in Korean for the chart (relLabelKorean) stay out of a memory in another language.
             const tag = e.cat === 'relation' && e.label && (hangulLabels || !hasHangul(e.label)) ? ` [${e.label}]` : '';
             // v2.8.17: in the reply prompt, nicknames go most used first with their counts.
-            const value = nicknames && e.cat === 'relation' ? nicknameOrderedValue(e, nicknames) : e.value;
+            const value = nicknames && e.cat === 'relation' ? nicknameOrderedValue({ ...e, value: cleanLedgerValue(e.cat, relationKey(e.key), e.value) }, nicknames) : cleanLedgerValue(e.cat, e.cat === 'relation' ? relationKey(e.key) : e.key, e.value);
             return `- ${e.cat === 'relation' ? relationKey(e.key) : e.key}${tag}: ${value}${extra.length ? ` (${extra.join('; ')})` : ''}`;
         }).join('\n')}`);
     }
