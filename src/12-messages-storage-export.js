@@ -55,7 +55,9 @@ function decorateMessage(id) {
     const sameSwipe = (check?.swipe ?? 0) === (msg.swipe_id ?? 0) && (!check?.hash || check.hash === hashString(msg.mes));
     const held = heldChecks.get(msg);
     const warn = !held && sameSwipe && !!check?.issues?.length;
-    const quiet = !held && sameSwipe && !warn && !!check?.filtered?.length;
+    // Only the ones that could be either way; a warning that was clearly wrong leaves no mark.
+    const maybe = check?.filtered?.filter(x => x?.verdict === 'unsure').length || 0;
+    const quiet = !held && sameSwipe && !warn && maybe > 0;
     let heldBadge = el.querySelector('.lm-check-held');
     if (held) {
         if (!heldBadge) {
@@ -75,7 +77,7 @@ function decorateMessage(id) {
     if ((warn || quiet) && !badge) {
         badge = document.createElement('span');
         badge.className = warn ? 'lm-check-badge fa-solid fa-triangle-exclamation' : 'lm-check-badge lm-check-muted fa-solid fa-circle-info';
-        badge.title = warn ? `코끼리: 기억과 다른 부분 ${check.issues.length}개` : `코끼리: 경고 ${check.filtered.length}개를 찾았다가 재확인에서 걸렀어요 (눌러서 보기)`;
+        badge.title = warn ? `코끼리: 기억과 다른 부분 ${check.issues.length}개` : `코끼리: 기억과 다른지 애매한 부분 ${maybe}개 (눌러서 보기)`;
         badge.tabIndex = 0;
         el.querySelector('.name_text')?.after(badge);
     } else if (!warn && !quiet && badge) {

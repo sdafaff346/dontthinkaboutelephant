@@ -1580,18 +1580,45 @@ function nameVariantIndex(cast) {
 // may bring a little more than usual. Only the user's own latest message counts (never the AI's,
 // whose narration says "그때" all the time), and the topic gate still applies.
 const REMINISCE_RES = [
-    /기억\s*(?:나|해|하니|하냐|하지|하죠|하세요|하시|안\s*나|못\s*해|못\s*하|할\s*거)|생각\s*(?:나|안\s*나)|그때|그\s*날|그날\s*밤|예전에|옛날에|처음\s*(?:만났|만난|봤|본)|지난번|저번에|몇\s*번이나|몇\s*번째|전부\s*말해|다\s*말해/,
-    /\b(?:remember|recall)\b|back then|that (?:day|night|time)|the first time (?:we|you|i)\b|last time (?:we|you|i)\b/i,
-    /覚えて|思い出|あの(?:日|時|とき|夜|頃)|初めて会った|この前/,
-    /记得|想起|那天|那时|那次|那晚|第一次见|上次/,
+    /기억\s*(?:나|해(?!\s*(?:둘|둬|두|놓|놔|줘|내))|하니|하냐|하지|하죠|하세요|하시|안\s*나|못\s*해|못\s*하|할\s*거)|생각\s*(?:나|안\s*나)|몇\s*번이나|몇\s*번째|전부\s*말해|다\s*말해/,
+    /(?<!\b(?:will|must|always)\s)(?<!['’]ll\s)\b(?:remember|recall)\b(?!\s+to\b)|the first time (?:we|you|i)\b|last time (?:we|you|i)\b/i,
+    /覚えて|思い出|初めて会った/,
+    /记得|想起|第一次见/,
+];
+// v2.8.34: words that also just tell a story ("at that time the shop had two ovens",
+// "그때 종이 울렸다"). They count when the line is about the past the two share: said aloud,
+// asked, or about "us".
+const REMINISCE_SOFT_RES = [
+    /그때|그\s*날|그날\s*밤|예전에|옛날에|처음\s*(?:만났|만난|봤|본)|지난번|저번에/,
+    /back then|that (?:day|night|time)/i,
+    /あの(?:日|時|とき|夜|頃)|この前/,
+    /那天|那时|那次|那晚|上次/,
 ];
 const REMINISCE_EXTRA = 0.5; // share of extra recall items and budget on such a turn
+
+const QUOTED_RE = /"[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』/g;
+
+function sharedPast(line, quotesInMessage) {
+    if (/[?？]/.test(line) || /\b(?:we|us|our)\b/i.test(line) || /우리|私たち|俺たち|僕たち|二人で|我们|咱们|你/.test(line)) return true;
+    // Chinese has no ending that tells a narrator's line from a spoken one.
+    if (!/[가-힣ぁ-ヿ]/.test(line)) return false;
+    // Outside the quotation marks of a message that has them, or in the plain past of a narrator.
+    return !quotesInMessage && !/다[.!…~\s]*$/.test(line) && !/(?:바로|마침|就在)\s*(?:그때|그\s*날|那时)/.test(line);
+}
 
 function reminisceCue(text) {
     const t = String(text || '').normalize('NFKC').slice(-1500);
     for (const re of REMINISCE_RES) {
         const m = t.match(re);
         if (m) return m[0].trim();
+    }
+    const said = t.match(QUOTED_RE) || [];
+    const told = t.replace(QUOTED_RE, ' ').split(/\n+|(?<=[.!?。！？…])\s*/).filter(x => sharedPast(x, said.length > 0));
+    for (const line of [...said, ...told]) {
+        for (const re of REMINISCE_SOFT_RES) {
+            const m = line.match(re);
+            if (m) return m[0].trim();
+        }
     }
     return '';
 }
@@ -1684,7 +1711,7 @@ function mentionsMember(item, keys) {
     return textNames(item.text, keys);
 }
 
-async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null, explain = false } = {}) {
+async function hybridRecall(memory, query, { useDense = true, topK = null, budget = null, noRaw = false, forTurn = false, focus = null, recentChat = null, explain = false, allNodes = false, before = Infinity } = {}) {
     const s = getSettings();
     // A turn where the user asks about the past gets a little more room (v2.6.0).
     const userText = forTurn ? latestUserText(recentChat) : '';
@@ -1708,7 +1735,9 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     // Timeline summaries: only the ones not already in the always-on block, and only when the
     // memory is layered (otherwise every summary is in the block).
     const core = coreNodeIds(memory);
-    const nodeOut = (x) => x.kind === 'node' && (!core || core.has(x.nodeId));
+    // v2.8.34: the reply check is shown the newest summaries only, so it searches all of them
+    // (allNodes), and nothing from the checked reply on (before).
+    const nodeOut = (x) => !allNodes && x.kind === 'node' && (!core || core.has(x.nodeId));
     // Events and lines from an episode whose summary is in the block in full (the newest four are
     // never shortened) only said the same thing again, as if it were a separate memory. A turn
     // that asks about the past still gets them.
@@ -1725,7 +1754,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     const within = (x) => (n) => x.from >= n.from && (x.to ?? x.from) <= n.to;
     const inFullNode = (x) => (x.kind === 'event' || x.kind === 'raw') && Number.isInteger(x.from)
         && (fullNodes.some(within(x)) || (x.kind === 'event' && shownNodes.some(within(x))));
-    const searchable = corpus.filter(x => !nodeOut(x) && !visibleRaw(x) && !inFullNode(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
+    const searchable = corpus.filter(x => !((x.to ?? x.from ?? -1) >= before) && !nodeOut(x) && !visibleRaw(x) && !inFullNode(x) && !(noRaw && x.kind === 'raw') && !isMutedRecall(x, muted));
     // v2.8.1 recall tester: why things were left out. Only counted when asked for.
     const why = explain ? {
         left: {
@@ -1857,6 +1886,7 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         }
         if (count >= maxItems) { why?.skip.set(r.item.hash, `개수 한도(${maxItems}개) 넘음`); continue; }
         if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) { why?.skip.set(r.item.hash, '바로 옆 원본 대사가 이미 뽑힘'); continue; }
+        if (forTurn && r.item.kind === 'archive' && saidInBlock(r.item)) { why?.skip.set(r.item.hash, '기억 블록에 이미 같은 내용이 있음'); continue; }
         if (nearDuplicate(r.item, picked)) { why?.skip.set(r.item.hash, '이미 뽑힌 회상과 거의 같은 내용'); continue; }
         const cost = estTokens(r.item.display);
         if (count && tokens + cost > maxTokens) { why?.skip.set(r.item.hash, `토큰 예산(${maxTokens}) 넘음`); continue; }
@@ -1901,6 +1931,21 @@ function nearDuplicate(item, picked) {
         if (both / (a.size + b.size - both) >= NEAR_DUP_SHARE) return true;
     }
     return false;
+}
+
+// v2.8.34: an old note whose content still stands in the memory block (as a summary, a fact or a
+// setup) was sent a second time as "a moment from earlier".
+const SAID_SHARE = 0.6;
+function saidInBlock(item) {
+    const own = docTokens(item).tf;
+    if (own.size < 6) return false;
+    return (macroTexts.main || '').split('\n').some(line => {
+        if (line.length < 20) return false;
+        const there = new Set(tokenize(line));
+        let both = 0;
+        for (const t of own.keys()) if (there.has(t)) both++;
+        return both / own.size >= SAID_SHARE;
+    });
 }
 
 function recallText(results, { noInput = false } = {}) {

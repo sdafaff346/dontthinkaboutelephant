@@ -487,6 +487,19 @@ function trimCast(memory, limit = null) {
     return true;
 }
 
+// v2.8.34: speech notes quote a few phrases as examples, and models then used exactly those in
+// every reply. And "Rin speaks: Rin speaks in a low voice" says the name twice.
+function speechWithHint(text) {
+    return /["“「『‘][^"”」』’\n]{3,}["”」』’]|(?:^|[\s(])'[^'\n]{3,}'(?=[\s,.;:)!?]|$)/.test(text) ? `${text} (Quoted phrases only show the manner: vary them. Names and forms of address stay as they are.)` : text;
+}
+
+function speaksLine(m) {
+    let speech = String(m.speech || '').trim();
+    const name = memberNames(m).find(n => n && speech.toLowerCase().startsWith(`${n.toLowerCase()} `));
+    if (name) speech = speech.slice(name.length).trim().replace(/^(?:speaks|talks)\s+(?:in\s+(?:an?\s+)?|with\s+(?:an?\s+)?)?/i, '');
+    return `${m.name} speaks: ${speechWithHint(clipAtBreak(speech, 240))}`;
+}
+
 function castText(memory, { quotes = true, stable = false } = {}) {
     const s = getSettings();
     const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || m.growth.length || m.self || m.calls?.length));
@@ -504,7 +517,7 @@ function castText(memory, { quotes = true, stable = false } = {}) {
         const tight = level >= 2;
         const cut = (t, n) => (brief && t.length > n ? `${t.slice(0, n).trim()}…` : t);
         if (m.core) lines.push(`- Core personality (constant; the story does not change it): ${cut(m.core.replace(/\n+/g, ' / '), 220)}`);
-        if (m.speech) lines.push(`- Speech: ${cut(m.speech.replace(/\n+/g, ' / '), 140)}`);
+        if (m.speech) lines.push(`- Speech: ${speechWithHint(cut(m.speech.replace(/\n+/g, ' / '), 140))}`);
         if (s.addressEnabled && (m.self || m.calls?.length)) {
             const addr = addressLine(m);
             if (addr) lines.push(`- Forms of address (exact words, keep the script): ${addr}`);

@@ -304,7 +304,7 @@ function afterTurnSystemPrompt(doCheck, doState, doVoice = false, medium = 'inpe
 <issues>
 [JSON array; [] if none]
 </issues>
-Each issue: {"quote":"<short exact quote from the new reply>","evidence":"<short exact quote from the context that states the conflicting latest fact>","source":"<message number like #123, or memory, or cast>","problem":"<what it contradicts and what the established fact is>"}
+Each issue: {"quote":"<short exact quote from the new reply>","evidence":"<short exact quote from before the new reply that states the conflicting latest fact>","source":"<message number like #123, or memory, or cast>","problem":"<what it contradicts and what the established fact is>"}
 How to judge (these rules always apply):
 - The new reply continues directly from the last of the recent messages. Facts change as the story goes on, and the newest information wins: recent messages > established memory > related earlier moments. The memory only covers the story up to the message number it states and may be out of date.
 - Before reporting anything, look through ALL recent messages for something that changes, explains or sets up what the new reply says (a move, a new item, a healed wound, a changed relationship, a time skip). If you find it, it is not a contradiction.
@@ -320,7 +320,7 @@ ${getPrompt('voiceCheck')}` : ''}`);
 [JSON array of updates; [] if nothing changed]
 </ledger>
 Update the established memory for everything that happened ${since >= 0 ? `after message #${since} (the recent messages after it and the new reply)` : 'in the new reply'}: where people are now, who is present, items that changed hands, promises made or kept, secrets someone learned. Finished events go into closed threads so they are not started again. Always include one scene op for the situation at the end of the new reply (time, place, who is present, mood), even when nothing about it changed; a phone call or messages count as their own place and time.
-Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"learn","cat":"...","key":"<key of a secret in the memory>","who":["<everyone who found it out>"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Go through every entry marked "known only by" and send a learn op when someone else was told it or saw it. ${unlinkedNote(getMemory(false), 'send {"op":"same","name":"<name in the notes>","also":"<scene name>"}.')} Keep it minimal. ${languageRule()}`);
+Allowed operations: {"op":"scene","time":"...","place":"...","present":"...","mood":"..."}, {"op":"set","cat":"character|relation|thread|item|fact","key":"...","value":"<complete updated fact>","importance":1-5,"knownBy":["names, for secrets"]}, {"op":"learn","cat":"...","key":"<key of a secret in the memory>","who":["<everyone who found it out>"]}, {"op":"close","cat":"thread","key":"..."}.${getSettings().lockerEnabled ? ' An item that changed hands or was used up also gets "holder":"<who has it now>","prev":"<who had it>","how":"<gift|bought|found|stolen|lent|returned|took|lost|used|broken>" and "gone":true when it no longer exists.' : ''} Reuse existing keys exactly. Go through every entry marked "known only by" and send a learn op when someone else was told it or saw it. ${unlinkedNote(getMemory(false), 'send {"op":"same","name":"<name in the notes>","also":"<scene name>"}.')} Keep it minimal: write one event down in one entry only, and let character and relation entries say how things stand now instead of retelling what just happened. ${languageRule()}`);
     }
     return parts.join('\n');
 }
@@ -406,7 +406,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         let past = '';
         if (memory.cursor >= 0 && !memoOnly) {
             try {
-                const { results } = await withTimeout(hybridRecall(memory, [replyLine.slice(0, 1200), recent.slice(-1)[0] || ''], { topK: 6, budget: 1500 }), s.queryTimeoutMs);
+                const { results } = await withTimeout(hybridRecall(memory, [...checkQueries(replyLine), recent.slice(-1)[0] || ''], { topK: 8, budget: 2200, allNodes: true, before: messageId }), s.queryTimeoutMs);
                 past = results.map(({ item }) => `- [${rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2)}] ${item.display.replace(/\n+/g, ' / ')}`).join('\n');
             } catch (err) {
                 console.warn(LOG_PREFIX, 'check recall skipped', err);
@@ -417,7 +417,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         const card = doState ? cardReferenceText(`${recent.slice(-2).join('\n')}\n${replyLine}`) : '';
         // v2.8.7: a memo sees only part of a big fact sheet; what it did not see is merged, not replaced.
         const unseen = memoOnly ? unshownLedgerKeys(memory, `${recent.join('\n')}\n${replyLine}`) : null;
-        const user = [
+        const before = [
             frameText(memory.frame) && `<story_frame>\n${frameText(memory.frame)}\n</story_frame>`,
             lore && `<lorebook_reference>\n${lore}\n</lorebook_reference>`,
             // v2.8.4: the scene notes write to the ledger too, so they also get the card and the twist rule.
@@ -426,8 +426,8 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             past && `<related_earlier_moments>\nOlder excerpts found by search, for background only. Anything later overrides them.\n${past}\n</related_earlier_moments>`,
             doVoice && `<cast>\n${castText(memory, { quotes: true })}\n</cast>`,
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
-            `<new_reply>\n${replyLine}\n</new_reply>`,
         ].filter(Boolean).join('\n\n');
+        const user = `${before}\n\n<new_reply>\n${replyLine}\n</new_reply>`;
         const out = await withTimeout(callModel(afterTurnSystemPrompt(doCheck, doState, doVoice, storyMedium(memory.frame), doState ? memoAt(memory) : -1), user, { task: 'check', writesMemory: doState ? 'ledger' : false, retries: 0, signal: turnSignal }), TURN_TIMEOUT_MS);
         if (!stillSameChat(chatId) || ctx().chat[messageId] !== msg) return;
         if (doCheck) {
@@ -436,13 +436,15 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 .slice(0, 6)
                 .map(i => ({ quote: String(i.quote || '').slice(0, 200), evidence: String(i.evidence || '').slice(0, 300), source: String(i.source || '').slice(0, 40), problem: String(i.problem).slice(0, 400) }));
             const found = issues.length;
-            const { sure, unsure } = filterIssues(issues, user, replyLine);
-            let filtered = [];
+            // v2.8.34: only what stood before the reply can back up a warning, not the reply itself.
+            const { sure, unsure } = filterIssues(issues, before, replyLine);
+            // Without a second look, a warning that could not be backed up is only a maybe.
+            let filtered = unsure.map(x => ({ ...x, verdict: 'unsure' }));
             let rechecked = false;
-            issues = [...sure, ...unsure];
-            if (issues.length && s.checkDoubleCheck) {
+            issues = sure;
+            if (sure.length + unsure.length && s.checkDoubleCheck) {
                 try {
-                    const res = await doubleCheckIssues(issues, user, turnSignal);
+                    const res = await doubleCheckIssues([...sure, ...unsure], user, turnSignal, { memory, messageId, gapStart, firstShown });
                     if (!stillSameChat(chatId) || ctx().chat[messageId] !== msg) return;
                     issues = res.kept;
                     filtered = res.dropped;
@@ -452,7 +454,8 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                     console.warn(LOG_PREFIX, 'double check skipped', err);
                 }
             }
-            const stats = { found, unverified: unsure.length, dropped: filtered.length, rechecked };
+            const maybe = filtered.filter(x => x.verdict === 'unsure').length;
+            const stats = { found, unverified: unsure.length, dropped: filtered.length - maybe, maybe, rechecked };
             const result = { issues, filtered, stats, at: Date.now(), swipe: startSwipe, hash: hashString(startMes), ...(recheck ? { edited: true } : {}) };
             if (moved()) {
                 // The user swiped (or edited) while this ran: file the result under the swipe it
@@ -487,7 +490,10 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                     stats.unverified ? `근거 확인 안 됨 ${stats.unverified}개` : '',
                     rechecked ? `재확인에서 ${stats.dropped}개 걸러짐` : (s.checkDoubleCheck ? '재확인 실패(걸러내지 않음)' : '재확인 꺼짐'),
                 ].filter(Boolean).join(' · ');
-                turnNotes.push(`찾은 경고 ${found}개 → ${steps} → 최종 ${issues.length}개`);
+                turnNotes.push(`찾은 경고 ${found}개 → ${steps} → 최종 ${issues.length}개${maybe ? ` · 애매한 것 ${maybe}개` : ''}`);
+                // Nothing marks these on the reply any more, so the log says what they were.
+                const gone = filtered.filter(x => x.verdict !== 'unsure');
+                if (gone.length) turnNotes.push(`거른 경고: ${gone.map(x => `${(x.ko?.problem || x.problem).slice(0, 60)}${x.why ? ` (${x.why.slice(0, 80)})` : ''}`).join(' / ')}`);
             }
             if (issues.length) turnLevel = 'warn';
         }
@@ -553,100 +559,6 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         pendingTurn = null;
         // The same number can be another reply by now: the user swiped while this one was checked.
         if (next !== null && (next !== messageId || moved()) && stillSameChat(chatId)) setTimeout(() => afterTurn(next), 0);
-    }
-}
-
-// Drops issues the model could not back up: an "evidence" quote that is not in the context,
-// or a quote that is not in the reply. Model-invented facts were a common cause of false alarms.
-function filterIssues(issues, context, reply) {
-    const ctxNorm = normQuote(context);
-    const replyNorm = normQuote(reply);
-    const found = (text, hay) => {
-        const n = normQuote(text);
-        if (n.length < 4) return false;
-        if (hay.includes(n)) return true;
-        // Allow quotes shortened with an ellipsis: every longer piece must be present.
-        const pieces = String(text).split(/\.{3}|…/).map(normQuote).filter(x => x.length >= 4);
-        return pieces.length > 1 && pieces.every(x => hay.includes(x));
-    };
-    // Unverified warnings are not thrown away: models often paraphrase or skip the evidence even
-    // when the contradiction is real. They go to the second check, which must confirm them.
-    const sure = [];
-    const unsure = [];
-    for (const i of issues) {
-        let why = '';
-        if (i.quote && !found(i.quote, replyNorm)) why = 'quote';
-        else if (!i.problem.startsWith('[캐해]') && (!i.evidence || !found(i.evidence, ctxNorm))) why = 'evidence';
-        if (why) unsure.push({ ...i, unverified: why });
-        else sure.push(i);
-    }
-    return { sure, unsure };
-}
-
-// Second opinion on flagged issues only: is each one still a contradiction once the recent
-// messages are taken into account?
-async function doubleCheckIssues(issues, context, signal = null) {
-    const system = `You double-check warnings from a continuity checker for an ongoing interactive story. The checker often makes these mistakes: it trusts an older summary over newer messages, it misses that the recent messages already changed or explained something, it treats new information as a contradiction, or it misreads who did what.
-
-For each numbered warning, look again at the recent messages (newest information wins) and decide whether the new reply really contradicts the latest established state. Keep a warning only if you are sure.
-
-Reply with only:
-<verdicts>
-[{"i":<warning number>,"keep":true|false,"why":"<one short reason>"}]
-</verdicts>`;
-    const list = issues.map((x, i) => `${i}. reply says: "${x.quote}" | conflicts with: "${x.evidence || '(no evidence given)'}" (${x.source || '?'}) | ${x.problem}${x.unverified ? ` [the checker's ${x.unverified === 'quote' ? 'quote from the reply' : 'evidence'} was not found word for word; check the text yourself and keep it only if the contradiction is clearly real]` : ''}`).join('\n');
-    const out = await withTimeout(callModel(system, `${context}\n\n<warnings>\n${list}\n</warnings>`, { task: 'check', retries: 0, expectTag: 'verdicts', signal }), TURN_TIMEOUT_MS);
-    const verdicts = parseJsonLenient(extractTag(out, 'verdicts') || '');
-    if (!Array.isArray(verdicts)) throw new Error('재확인 응답을 해석하지 못했어요');
-    const byIndex = new Map(verdicts.filter(v => v && Number.isInteger(Number(v.i))).map(v => [Number(v.i), v]));
-    const kept = [];
-    const dropped = [];
-    issues.forEach((x, i) => {
-        const v = byIndex.get(i);
-        const yes = v && (v.keep === true || v.keep === 'true');
-        // A verified warning the second pass did not mention stays; an unverified one needs a clear yes.
-        if (yes || (!v && !x.unverified)) kept.push(x);
-        else dropped.push({ ...x, why: String(v?.why || (v ? '' : '재확인에서 언급 없음')).slice(0, 200) });
-    });
-    return { kept, dropped };
-}
-
-async function showCheckIssues(messageId) {
-    const c = ctx();
-    const msg = c.chat[messageId];
-    const check = msg?.extra?.lm_check || {};
-    const issues = check.issues || [];
-    const filtered = check.filtered || [];
-    if (!issues.length && !filtered.length) return;
-    const isLast = messageId === c.chat.length - 1;
-    const sourceLabel = (x) => (x === 'memory' ? '기억' : x === 'cast' ? '캐해' : x);
-    const card = (i, extra = '') => `
-<article class="lm-result lm-issue">
-  ${i.quote ? `<p class="lm-quote">“${esc(i.quote)}”</p>` : ''}
-  <p>${esc(i.problem)}</p>
-  ${i.evidence ? `<p class="lm-hint">근거: “${esc(i.evidence)}”${i.source ? ` (${esc(sourceLabel(i.source))})` : ''}</p>` : ''}
-  ${i.unverified ? `<p class="lm-hint">${i.unverified === 'quote' ? '답변에서 이 문장을 그대로 찾지 못했어요.' : '근거 문장을 원문에서 그대로 찾지 못했어요.'}</p>` : ''}
-  ${extra}
-</article>`;
-    const list = issues.map(i => card(i)).join('') || '<p class="lm-hint">남은 경고는 없어요.</p>';
-    const st = check.stats;
-    const summary = st?.found ? `<p class="lm-hint">점검 모델이 찾은 경고 ${st.found}개 중 ${st.unverified ? `근거를 그대로 찾지 못한 것 ${st.unverified}개, ` : ''}${st.rechecked ? `재확인에서 걸러진 것 ${st.dropped}개` : '재확인은 하지 않았어요'} → 남은 경고 ${issues.length}개</p>` : '';
-    const dropped = filtered.length ? `<details class="lm-more"><summary>걸러진 경고 ${filtered.length}개 보기</summary><div class="lm-results">${filtered.map(i => card(i, i.why ? `<p class="lm-hint">걸러진 이유: ${esc(i.why)}</p>` : '')).join('')}</div><p class="lm-hint">걸러진 것 중 진짜 모순이 있었다면 알려 주세요. 점검 기준을 맞추는 데 도움이 돼요.</p></details>` : '';
-    const wrap = document.createElement('div');
-    wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>기억과 다른 부분</h3></div><p class="lm-hint lm-pane-intro">코끼리가 기억과 맞지 않는다고 본 곳이에요. 맞지 않으면 직접 고치거나 새로 생성하고, 괜찮으면 경고를 지우세요.${issues.length && !msg.is_user ? ' <b>직접 수정</b>을 누르면 경고를 잠시 보류하고, 고친 답변을 다시 점검해요.' : ''}</p>${check.edited ? '<p class="lm-hint">직접 수정한 답변을 다시 점검한 결과예요.</p>' : ''}${summary}<div class="lm-results">${list}</div>${dropped}</div>`;
-    applyThemeMode(wrap.firstElementChild);
-    const buttons = [{ text: '경고 지우기', result: CHECK_CLEAR, icon: 'fa-eraser' }];
-    if (isLast) buttons.unshift({ text: '새로 생성', result: CHECK_SWIPE, icon: 'fa-rotate-right' });
-    if (issues.length && !msg.is_user) buttons.unshift({ text: '직접 수정', result: CHECK_EDIT, icon: 'fa-pen' });
-    const result = await new c.Popup(wrap, c.POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true, leftAlign: true, customButtons: buttons }).show();
-    if (result === CHECK_EDIT) {
-        editFlaggedMessage(messageId);
-    } else if (result === CHECK_SWIPE) {
-        await c.executeSlashCommandsWithOptions('/swipes-swipe');
-    } else if (result === CHECK_CLEAR) {
-        delete msg.extra.lm_check;
-        decorateMessage(messageId);
-        await c.saveChat();
     }
 }
 

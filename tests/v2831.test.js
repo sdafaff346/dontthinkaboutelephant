@@ -157,7 +157,7 @@ const tests = {
         assert.ok(!o.T.secretsText(o.m).includes('not know it'));
         assert.deepStrictEqual([...o.T.sceneNames(o.m)].sort(), ['me', 'rin']);
         o.m.ledger.entries.find(e => e.id === 'f').knownBy = ['Rin'];
-        assert.ok(o.T.secretsText(o.m).includes('; Me (on the phone) does not know it'));
+        assert.ok(o.T.secretsText(o.m).includes('; Me does not know it'));
     },
     '"for the first time in" is not a question about the past': () => {
         const { reminisceCue: cue } = load().get(NAMES);

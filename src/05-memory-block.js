@@ -219,7 +219,7 @@ function ensureCheckpoint(memory) {
     const key = stableInputsKey(memory);
     const cp = memory.checkpoint;
     if (cp && cp.key === key && cp.v === CHECKPOINT_VERSION && ledgerDiff(memory).length <= 12) return false;
-    memory.checkpoint = { key, v: CHECKPOINT_VERSION, at: Date.now(), entries: structuredClone(memory.ledger.entries) };
+    memory.checkpoint = { key, v: CHECKPOINT_VERSION, at: Date.now(), upto: stateAt(memory), entries: structuredClone(memory.ledger.entries) };
     return true;
 }
 
@@ -298,6 +298,9 @@ function buildStableMemoryTextRaw(memory) {
         CARD_FIRST_NOTE,
         ...(getSettings().keepFun ? [KEEP_FUN_NOTE] : []),
         'The current scene and anything that changed since this record was written are in the [Continuity] note near the latest messages, and the latest messages themselves are newer still; where they differ, the newer one is right.',
+        // v2.8.34: the fact sheet is updated while the story goes on, so it can be ahead of the
+        // summaries. Under "messages #0-#20" its newest entries read like old events.
+        ...(memory.cursor >= 0 && memory.checkpoint?.upto > memory.cursor && memory.ledger.entries.length ? [`The timeline ends at message #${memory.cursor}, but the notes on people, relationships, threads, facts and items are kept up to message #${memory.checkpoint.upto}. What they mention from after #${memory.cursor} is the same thing the messages themselves show: it happened once, so do not play it again.`] : []),
         '',
         sections.join('\n\n'),
         '</story_memory>',
@@ -396,9 +399,9 @@ function freshnessLine(memory) {
 // that is writing a scene easily lets everyone act on it. Say it plainly next to the scene,
 // and name who is in the scene without knowing.
 function secretsText(memory) {
-    // Names stay as written for the prompt; "Miru (wearing a straw hat)" still matches "Miru".
-    const present = String(memory.ledger.scene?.present || '').split(/[,，、;；/]+/).map(x => x.trim()).filter(Boolean);
-    const bare = (x) => normName(x.replace(/[(（][^)）]*[)）]/g, ''));
+    // Names stay as written for the prompt. Notes in brackets go first: "Miru (tired, by the
+    // door)" is one person, and where she stands has nothing to do with what she knows.
+    const present = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/]+/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
         .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
@@ -410,7 +413,7 @@ function secretsText(memory) {
             const own = memberNames(m).map(normName);
             if (own.some(n => knows.includes(n))) knows.push(...own);
         }
-        const unaware = present.filter(p => !knows.includes(bare(p)));
+        const unaware = present.filter(p => !knows.includes(normName(p)));
         return `- ${e.key}: known only by ${e.knownBy.join(', ')}${unaware.length ? `; ${unaware.join(', ')} ${unaware.length > 1 ? 'do' : 'does'} not know it` : ''}`;
     });
     return `Secrets (people who do not know a secret act and speak without that knowledge; those who know keep it unsaid unless the story reveals it; someone who hears it in the newest messages knows it from then on):\n${lines.join('\n')}`;
@@ -437,7 +440,7 @@ function buildNowText(memory) {
         const present = new Set(sceneNames(memory));
         const here = (memory.cast || []).filter(m => memberNames(m).some(n => present.has(normName(n))) || memory.cast.length <= 2);
         const voiced = here.filter(m => m.speech).slice(0, 3);
-        if (voiced.length) lines.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
+        if (voiced.length) lines.push(`Stay in character. ${voiced.map(speaksLine).join(' | ')}`);
         if (s.voiceQuotes > 0) {
             const samples = here.slice(0, 3).map(m => {
                 const usable = usableQuotes(memory, m);
@@ -501,7 +504,7 @@ function buildAnchorText(memory) {
     if (getSettings().voiceEnabled) {
         const present = new Set(sceneNames(memory));
         const voiced = (memory.cast || []).filter(m => m.speech && (memberNames(m).some(n => present.has(normName(n))) || memory.cast.length <= 2)).slice(0, 3);
-        if (voiced.length) bits.push(`Stay in character. ${voiced.map(m => `${m.name} speaks: ${clipAtBreak(m.speech, 240)}`).join(' | ')}`);
+        if (voiced.length) bits.push(`Stay in character. ${voiced.map(speaksLine).join(' | ')}`);
     }
     const belongings = belongingsNowText(memory);
     if (belongings) bits.push(belongings);

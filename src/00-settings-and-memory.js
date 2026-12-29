@@ -458,7 +458,7 @@ function worldText(f) {
     const culture = f.culture === 'custom' ? f.cultureCustom.trim() : CULTURE_EN[f.culture];
     const lang = STORY_LANGUAGE_EN[f.storyLanguage];
     if (culture) {
-        parts.push(`The story world follows ${culture} culture and daily life: names and name order, honorifics and forms of address, schools, workplaces, money, food, holidays, customs and place names all fit that culture.`);
+        parts.push(`The story world follows ${culture} culture and daily life: names and name order, honorifics and forms of address, schools, workplaces, money, food, holidays, customs and place names all fit that culture. Someone who comes from elsewhere keeps their own name, name order and background.`);
     }
     if (lang) {
         parts.push(`All narration and dialogue are written in ${lang}. This is only the writing language, not the characters' nationality or culture${culture ? `: characters speak the language of their ${culture} world in-story, and their speech is rendered naturally in ${lang}, keeping culture-specific address terms and honorifics where they sound natural` : ''}.`);

@@ -22,10 +22,10 @@ const secret = (over = {}) => ({ id: 's', cat: 'item', key: 'Spare key', value: 
 const tests = {
     'a person noted under another spelling keeps their voice'() {
         const { T, m } = setup();
-        assert.ok(!T.buildNowText(m).includes('Su Qing talks'));
+        assert.ok(!T.buildNowText(m).includes('Su Qing speaks: politely'));
         m.cast[0].aliases = ['소청'];
-        assert.ok(T.buildNowText(m).includes('Su Qing talks'), T.buildNowText(m));
-        assert.ok(T.buildAnchorText(m).includes('Su Qing talks'), 'the other layout too');
+        assert.ok(T.buildNowText(m).includes('Su Qing speaks: politely'), T.buildNowText(m));
+        assert.ok(T.buildAnchorText(m).includes('Su Qing speaks: politely'), 'the other layout too');
         assert.ok(!T.buildNowText(m).includes('Mina talks'), 'people who are away stay out');
     },
     'names in two scripts are offered for linking, and only a safe link is made'() {
@@ -37,7 +37,7 @@ const tests = {
         assert.ok(!T.linkSpelling(m, 'Su Qing', 'Mina'), 'same script');
         assert.ok(!T.linkSpelling(m, 'Su Qing', me), 'never the user');
         assert.ok(T.linkSpelling(m, 'Su Qing', '소청'));
-        assert.ok(T.buildNowText(m).includes('talks politely'));
+        assert.ok(T.buildNowText(m).includes('speaks: politely'));
         assert.strictEqual(T.unlinkedNames(m).names.length, 0);
     },
     'linking joins an entry already made under the other spelling'() {
@@ -118,12 +118,12 @@ const tests = {
         await T.afterTurn(29);
         assert.ok(JSON.stringify(h.state.calls).includes('Su Qing'), 'the memo is asked about the name');
         assert.deepStrictEqual([...m.ledger.entries[0].knownBy], ['Haru', 'Sora']);
-        assert.ok(T.buildNowText(m).includes('Su Qing talks'), T.buildNowText(m));
+        assert.ok(T.buildNowText(m).includes('Su Qing speaks: politely'), T.buildNowText(m));
     },
     'a summary can link the name too'() {
         const { T, m } = setup();
         T.applyVoices(m, [{ name: '소청', also: 'Su Qing', quotes: [] }], { from: 1, to: 9, lines: [], indices: [] });
-        assert.ok(T.buildNowText(m).includes('Su Qing talks'));
+        assert.ok(T.buildNowText(m).includes('Su Qing speaks: politely'));
         assert.strictEqual(m.cast.length, 4);
     },
 };
