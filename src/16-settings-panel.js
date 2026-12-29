@@ -240,6 +240,10 @@ function settingsHtml() {
         </label>
       </div>
 
+      <div class="lm-chat-row" id="lm_chat_row" hidden>
+        <div class="lm-chat-row-text"><b>이 채팅에서 쓰기</b><span>끄면 이 채팅에서만 기억을 안 보내고 자동 작업도 쉬어요</span></div>
+        <label class="lm-switch" title="이 채팅에서만 켜고 끄기"><input type="checkbox" id="lm_chat_on" checked aria-label="이 채팅에서 코끼리 쓰기"><span class="lm-switch-track" aria-hidden="true"></span></label>
+      </div>
       <div id="lm_status" class="lm-status" aria-live="polite"></div>
       <div id="lm_progress" class="lm-progress" aria-live="polite"></div>
 
@@ -309,7 +313,7 @@ function settingsHtml() {
         <section class="lm-pane active" data-lm-pane="summary" role="tabpanel" data-lm-pane-title="요약">
           ${group('요약 모델', '어떤 모델로 요약할지')}
           ${selectRow('', '요약 모델', profileOptions(s.profileId), s.profileId, 'Connection Manager에 저장한 프로필. 비우면 지금 쓰는 API를 써요', 'lm_profile')}
-          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_test">${icon('plug')}<span>연결 테스트</span></button><span class="lm-hint">요약 모델이 응답하는지 바로 확인해요</span></div>
+          <div class="lm-inline-action"><button type="button" class="lm-chipbtn" id="lm_btn_test">${icon('plug')}<span>연결 테스트</span></button><button type="button" class="lm-chipbtn" id="lm_btn_formtest">${icon('check')}<span>요약 시험</span></button><span class="lm-hint">연결 테스트는 응답이 오는지만, 요약 시험은 짧은 글을 요약시켜 형식을 지키는지까지 봐요 (모델 호출 1번)</span></div>
           ${selectRow('', '검열되면 대신 쓸 모델', profileOptions(s.fallbackProfileId, '사용 안 함'), s.fallbackProfileId, '요약 모델이 거부하거나 막힐 때만 이 프로필로 다시 보내요. Gemini를 쓴다면 DeepSeek·GLM 같은 다른 회사 모델을 추천해요', 'lm_fallback')}
           ${checkRow('perTaskModels', '작업마다 다른 모델 쓰기', '꺼 두면 모든 작업을 위의 요약 모델 하나로 해요. 켜면 압축·정리처럼 중요한 일은 좋은 모델로, 점검·회상처럼 자주 하는 일은 싼 모델로 따로 고를 수 있어요')}
           <div class="lm-inline-action lm-taskmodels" id="lm_taskmodels" hidden>${taskModelRows()}
@@ -579,7 +583,7 @@ function settingsHtml() {
 const ESSENTIAL_SETTINGS = new Set(['language', 'detail', 'keepFun', 'keepRecent', 'softenSensitive',
     'autoCompress', 'autoCompressAt', 'liveStateUpdate', 'liveEvery', 'recallEnabled', 'vectorEnabled', 'bannedWords', 'quickButton', 'bgCompress',
     'verifySummaries', 'lockerEnabled']);
-const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_google_recall', 'lm_btn_status_detect']);
+const ESSENTIAL_IDS = new Set(['lm_profile', 'lm_btn_test', 'lm_btn_formtest', 'lm_btn_google_recall', 'lm_btn_status_detect']);
 const ADVANCED_PANES = new Set(['lore', 'inject', 'prompt']);
 
 function applySimpleView(root) {
@@ -1132,7 +1136,7 @@ function bindSettings(root) {
         if (fallback.value && fallback.value === s.profileId) toastr.info('요약 모델과 같은 프로필이에요. 다른 회사 모델을 고르면 효과가 있어요.');
     });
     root.querySelector('#lm_btn_compress').addEventListener('click', () => runCompress({ all: false }));
-    root.querySelector('#lm_status')?.addEventListener('click', (e) => { if (e.target.closest('.lm-fill-gap-status')) runFillGaps(); });
+    root.querySelector('#lm_status')?.addEventListener('click', (e) => { if (e.target.closest('.lm-fill-gap-status')) runFillGaps(); else if (e.target.closest('.lm-stale-all')) resummarizeAllStale(); });
     root.querySelector('#lm_btn_all').addEventListener('click', () => runCompress({ all: true }));
     root.querySelector('#lm_btn_compact').addEventListener('click', () => runCompact());
     root.querySelector('#lm_btn_manager').addEventListener('click', () => openManager());
@@ -1191,6 +1195,11 @@ function bindSettings(root) {
     root.querySelector('#lm_apply_preset').addEventListener('click', () => applyPreset(presetSelect.value));
     root.querySelector('#lm_btn_search').addEventListener('click', () => openSearchTest());
     root.querySelector('#lm_btn_test').addEventListener('click', () => testConnection());
+    root.querySelector('#lm_btn_formtest')?.addEventListener('click', () => runFormTest());
+    root.querySelector('#lm_chat_on')?.addEventListener('change', async (e) => {
+        try { await setChatOff(!e.target.checked); } catch (err) { reportError('이 채팅의 설정을 저장하지 못했어요', err); }
+        syncChatSwitch();
+    });
     root.querySelector('#lm_setup_open')?.addEventListener('click', () => openSetupWizard());
     root.querySelector('#lm_setup_recommended')?.addEventListener('click', () => applyRecommended({ ask: false }));
     root.querySelector('#lm_setup_reco_again')?.addEventListener('click', () => applyRecommended({ ask: true }));

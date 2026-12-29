@@ -3504,3 +3504,26 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
 }
 .lm-fun-count { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 8px; }
 .lm-fun-count select { width: auto; min-width: 170px; margin: 0; }
+
+/* v2.8.33: the switch for this chat only, marked summaries, more events, summary model test */
+.lm-chat-row { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; padding: 9px 12px; border: 1px solid var(--lm-line); border-radius: 12px; }
+.lm-chat-row[hidden] { display: none; }
+.lm-chat-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lm-chat-row-text b { font-size: 13.5px; }
+.lm-chat-row-text span { font-size: 12px; line-height: 1.45; color: var(--lm-muted); }
+.lm-chat-row-off { background: var(--lm-warn-soft); border-color: var(--lm-warn-color); }
+.lm-root .lm-facts .lm-stale-all { color: var(--lm-warn-color); border-color: var(--lm-warn-color); }
+.lm-root .lm-stale-card .lm-stale-all { flex: 0 0 auto; }
+.lm-root .lm-events-more { display: flex; width: 100%; margin: 10px 0 0; justify-content: center; }
+.lm-root .lm-events-more[hidden] { display: none; }
+.lm-formtest h3 { margin: 0 0 6px; font-size: 17px; }
+.lm-form-rows { list-style: none; margin: 12px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.lm-form-rows li { display: flex; align-items: flex-start; gap: 9px; }
+.lm-form-rows li > svg { flex: 0 0 auto; width: 18px; height: 18px; margin-top: 2px; }
+.lm-form-rows li span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lm-form-rows li b { font-size: 14px; }
+.lm-form-rows li small { font-size: 12.5px; line-height: 1.5; color: var(--lm-muted); }
+.lm-form-ok > svg { color: var(--lm-accent-ink); }
+.lm-form-warn > svg, .lm-form-bad > svg, .lm-form-bad b { color: var(--lm-warn-color); }
+/* Cards are display:flex, which beats the hidden attribute: the event search hid nothing. */
+.lm-root .lm-item[hidden] { display: none; }

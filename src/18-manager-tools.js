@@ -575,6 +575,7 @@ function managerHtml(memory, lazy = null) {
       ${tool('lm_memtest', 'target', '기억력 시험', '', '옛 대화에서 문제를 내고 기억만으로 맞혀 봐요. 설정이나 모델을 바꾼 뒤 점수를 비교할 수 있어요')}
     </div>
     ${verifyStatusLine(memory)}
+    ${staleCardHtml(memory)}
     ${sagaEditorHtml(memory)}
     ${memory.timeline.length ? bulkBar('timeline', `<label class="lm-restore" title="기억을 지울 때 그 기억에 들어 있던 원본 메시지를 어떻게 할지 골라요. 어느 쪽이든 그 구간은 다시 요약할 수 있어요. 가장 최근 기억이면 압축으로, 중간 기억이면 타임라인의 '요약 없음' 칸에서요"><span>지운 기억의 원본</span><select id="lm_restore_mode" class="text_pole lm-quiet"><option value="hidden">숨긴 채로 두기</option><option value="show">다시 보이기</option></select></label>`) : ''}
     <div id="lm_timeline" class="lm-timeline lm-list">${later('lm_timeline', timelineCards(memory) || '<div class="lm-empty">아직 기억한 이야기가 없어요. 패널에서 압축을 누르면 여기에 차곡차곡 쌓여요.</div>')}</div>
@@ -615,9 +616,10 @@ function managerHtml(memory, lazy = null) {
 
   <section class="lm-pane" data-lm-pane="events" role="tabpanel">
     <div class="lm-search">${icon('search')}<input class="text_pole lm-filter" id="lm_event_filter" placeholder="사건 찾기: 이름, 장소, 물건" aria-label="사건 찾기"></div>
-    <p class="lm-hint lm-pane-intro">회상 검색에 쓰이는 개별 사건이에요. 최근 ${Math.min(memory.events.length, 300)}개를 보여줘요.</p>
+    <p class="lm-hint lm-pane-intro">회상 검색에 쓰이는 개별 사건이에요. <span id="lm_events_note" aria-live="polite">전체 ${memory.events.length.toLocaleString()}개 중 최근 ${Math.min(memory.events.length, EVENTS_PAGE).toLocaleString()}개를 보여줘요. 찾기는 전체에서 해요.</span></p>
     ${memory.events.length ? bulkBar('events') : ''}
-    <div id="lm_events" class="lm-list">${later('lm_events', memory.events.slice(-300).reverse().map(eventRow).join('') || '<div class="lm-empty">아직 사건이 없어요. 회상 탭에서 사건 추출을 켜고 압축하면 생겨요.</div>')}</div>
+    <div id="lm_events" class="lm-list">${later('lm_events', memory.events.slice(-EVENTS_PAGE).reverse().map(eventRow).join('') || '<div class="lm-empty">아직 사건이 없어요. 회상 탭에서 사건 추출을 켜고 압축하면 생겨요.</div>')}</div>
+    <button type="button" class="menu_button lm-btn lm-events-more" id="lm_events_more"${memory.events.length > EVENTS_PAGE ? '' : ' hidden'}>${icon('plus')}<span>지난 사건 ${EVENTS_PAGE}개 더 보기</span></button>
   </section>
 
   <section class="lm-pane" data-lm-pane="wiki" role="tabpanel">
@@ -1342,6 +1344,13 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             });
             return;
         }
+        if (event.target.closest('.lm-stale-all')) {
+            await saveThen(async () => {
+                await resummarizeAllStale();
+                openManager({ tab: 'timeline' });
+            });
+            return;
+        }
         const resum = event.target.closest('[data-resum]');
         if (resum) {
             const id = resum.dataset.resum;
@@ -1503,14 +1512,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
                 break;
         }
     });
-    const filter = root.querySelector('#lm_event_filter');
-    filter.addEventListener('input', () => {
-        const q = filter.value.trim().toLowerCase();
-        root.querySelectorAll('#lm_events .lm-event').forEach(row => {
-            const text = (row.querySelector('.lm-text').value + ' ' + row.querySelector('.lm-entry-top').textContent).toLowerCase();
-            row.hidden = !!q && !text.includes(q);
-        });
-    });
+    bindEventsPane(root, memory, () => updateBulk(root.querySelector('.lm-pane[data-lm-pane="events"]')));
     const hookOpenOnly = root.querySelector('#lm_hook_open_only');
     hookOpenOnly?.addEventListener('change', () => {
         root.querySelectorAll('#lm_hooks .lm-hook').forEach(row => {

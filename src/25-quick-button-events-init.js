@@ -115,6 +115,7 @@ function addWandMenu() {
 // ---------------------------------------------------------------- chat events
 
 function onChatChanged() {
+    checkMemoryLoss().catch(err => console.warn(LOG_PREFIX, 'memory size', err));
     if (busy) runStop({ quiet: true });
     setTimeout(refreshMemTestOnChatChange, 300);
     setTimeout(renderStatusPinNote, 300);
@@ -187,7 +188,7 @@ function onChatChanged() {
     deferredSyncChat = getMemory(false) ? c.getCurrentChatId() : null;
     // A branch brings the memory of the chat it came from; offer to cut it at the branch point.
     const openedId = c.getCurrentChatId();
-    if (getSettings().enabled && getMemory(false)) {
+    if (memoryOn() && getMemory(false)) {
         setTimeout(() => {
             if (stillSameChat(openedId)) checkBranchMemory().catch(err => console.warn(LOG_PREFIX, 'branch check', err));
         }, 1500);
@@ -207,7 +208,7 @@ function runDeferredSync() {
 // Two memory extensions both summarising and injecting would put the story in the prompt twice.
 let otherMemoryWarned = false;
 function checkOtherMemoryExtensions() {
-    if (otherMemoryWarned || !getSettings().enabled || !getMemory(false)) return;
+    if (otherMemoryWarned || !memoryOn() || !getMemory(false)) return;
     const c = ctx();
     const disabled = c.extensionSettings?.disabledExtensions || [];
     // Settings outlive an extension, so "running" means its manifest is loaded and it is not disabled.

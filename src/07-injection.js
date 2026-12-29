@@ -285,7 +285,7 @@ let macroNoticeShown = false;
 
 function macroValue(which) {
     const s = getSettings();
-    if (!s.enabled || SAFE_MODE) return '';
+    if (!memoryOn() || SAFE_MODE) return '';
     if (s.injectMode !== 'macro') {
         // Placed automatically as well: returning the text here would send it twice.
         if (!macroNoticeShown) {
@@ -322,7 +322,7 @@ function placeLayer(key, which, text, position, depth, role = ROLES.system) {
 
 function refreshInjection() {
     const s = getSettings();
-    const memory = s.enabled && !SAFE_MODE ? getMemory(false) : null;
+    const memory = memoryOn() && !SAFE_MODE ? getMemory(false) : null;
     if (!memory) {
         placeLayer(PROMPT_KEY_MAIN, 'main', '', POSITIONS.in_prompt, 0);
         placeLayer(PROMPT_KEY_ANCHOR, 'anchor', '', POSITIONS.in_chat, 0);
@@ -373,7 +373,7 @@ function memorySections(text) {
 
 function recordInjection(type, recalled) {
     const s = getSettings();
-    const memory = s.enabled ? getMemory(false) : null;
+    const memory = memoryOn() ? getMemory(false) : null;
     if (!memory) { lastInjection = null; return; }
     const view = layeredView(memory);
     lastInjection = {
@@ -493,10 +493,10 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
     lastRecallInfo = { reminisce: '', named: [] };
     // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
     let picks = [];
-    if (s.enabled) {
+    if (memoryOn()) {
         try { picks = picksForTurn(type); } catch (err) { console.warn(LOG_PREFIX, 'recall picks skipped', err); }
     }
-    const memory = s.enabled && s.recallEnabled ? getMemory(false) : null;
+    const memory = memoryOn() && s.recallEnabled ? getMemory(false) : null;
     let text = '';
     if (memory) {
         const started = Date.now();
@@ -563,7 +563,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
 // does not keep picking them up from its own recent replies.
 function maskBannedInPrompt(chat, type) {
     const s = getSettings();
-    if (!s.enabled || !s.bannedInChat || !bannedList().re || !Array.isArray(chat)) return;
+    if (!memoryOn() || !s.bannedInChat || !bannedList().re || !Array.isArray(chat)) return;
     const last = chat.length - 1;
     let n = 0;
     chat.forEach((m, i) => {
@@ -654,7 +654,7 @@ function comparePrompts(prev, next, { mainChanged = false, mainAt = -1, tailSize
 
 function noteCacheGeneration(type) {
     const t = type || 'normal';
-    if (!getSettings().enabled || !CACHE_TYPES.has(t)) { cacheCheck.pending = null; return; }
+    if (!memoryOn() || !CACHE_TYPES.has(t)) { cacheCheck.pending = null; return; }
     if (ctx().mainApi && ctx().mainApi !== 'openai') {
         cacheCheck.pending = null;
         cacheCheck.result = { chatId: ctx().getCurrentChatId?.() ?? null, at: Date.now(), kind: 'text' };

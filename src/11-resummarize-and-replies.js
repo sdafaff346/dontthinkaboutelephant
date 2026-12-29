@@ -141,23 +141,26 @@ async function runFillGaps({ asked = false } = {}) {
     }
 }
 
-async function resummarizeNode(nodeId, { notes = '' } = {}) {
-    if (busy) return toastr.warning('이미 작업 중입니다.');
-    const s = getSettings();
-    const memory = getMemory(false);
-    const node = memory?.timeline.find(n => n.id === nodeId);
-    if (!node || node.from < 0) return toastr.warning('원본 메시지가 없어서 다시 요약할 수 없어요.');
+// The messages a summary covers, as they are in the chat now. null when none can be read.
+function resummaryBatch(node, notes = '') {
+    if (!node || node.from < 0) return null;
     const { chat } = ctx();
     const indices = [];
-    chat.forEach((m, i) => { if (m?.extra?.lm_owner === nodeId) indices.push(i); });
+    chat.forEach((m, i) => { if (m?.extra?.lm_owner === node.id) indices.push(i); });
     const used = indices.filter(i => !isQrMessage(chat[i])).filter(i => chat[i]?.extra?.lm_hidden || isSummarizable(chat[i]) || (node.includeHidden && String(chat[i]?.mes ?? '').trim()));
     const lines = used.map(i => messageLine(chat[i], i, { thoughts: true }));
-    if (!lines.length) return toastr.warning('원본 메시지를 찾지 못했어요.');
-    if (estTokens(lines.join('\n')) > s.batchTokens) {
-        return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
-    }
+    if (!lines.length) return null;
     const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices: used, notes }; // one number per line
-    rememberMessages(batch);
+    Object.defineProperty(batch, 'owned', { value: indices.length, enumerable: false });
+    return rememberMessages(batch);
+}
+
+// Writes one summary again and puts it in place. 'ok', or why nothing was changed: 'chat' (another
+// chat is open), 'moved' (messages were deleted meanwhile), 'cut' (half an answer). The caller
+// holds the busy flag and saves.
+async function resummarizeCore(memory, node, batch, chatId) {
+    const { notes, lines } = batch;
+    const s = getSettings();
     // v2.8.7: only the newest memory may update the fact sheet, scene and foreshadowing. An older
     // stretch describes how things were back then (strangers, the first place they met), and
     // writing that over the present turned a married couple back into strangers. This is what
@@ -165,63 +168,82 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
     const newest = !memory.timeline.some(n => n !== node && n.from > node.from);
     const unseen = newest ? unshownLedgerKeys(memory, lines.join('\n')) : null;
     if (unseen) for (const e of memory.ledger.entries) if ((e.updatedAt ?? -1) > batch.to) unseen.add(ledgerKey(e.cat, e.key));
+    let summary = await summarizeBatch(memory, batch);
+    // A summary written again because of a check is checked again, so the user sees whether it helped.
+    const vmode = verifyMode();
+    if (!summary.node.blocked && (notes || VERIFY_MODEL_MODES.has(vmode))) {
+        summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: vmode === 'patch' ? 'patch' : 'flag' });
+    } else if (!summary.node.blocked && vmode === 'local') {
+        // The default quick check (no API) runs here too, so a summary written again does not
+        // fall back to "not checked" while every other one shows "quick check".
+        summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: 'local' });
+    }
+    const { node: fresh, ops, events, hooks, changes } = summary;
+    if (!stillSameChat(chatId)) return 'chat';
+    if (batchMoved(batch) || !memory.timeline.includes(node)) return 'moved';
+    // v2.8.30: half an answer does not replace the summary there is.
+    if (fresh.cutOff) return 'cut';
+    markStarredNode(fresh, batch);
+    pushHistory(memory, `다시 요약 #${batch.from}-#${batch.to}`);
+    Object.assign(node, {
+        title: fresh.title,
+        when: fresh.when || node.when || '',
+        text: fresh.text,
+        keywords: fresh.keywords,
+        importance: fresh.importance,
+        stale: !!fresh.stale,
+        condensed: 0,
+        from: batch.from,
+        to: batch.to,
+        msgCount: batch.owned,
+        starred: !!fresh.starred || !!node.starred,
+        review: fresh.review || null,
+        verified: fresh.verified || false,
+        fixedCount: fresh.fixedCount || 0,
+        waved: [],
+        fun: s.keepFun ? 1 : 0,
+    });
+    memory.events = memory.events.filter(e => e.episodeId !== node.id);
+    memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== node.id);
+    const ledgerBefore = ledgerSnapshot(memory, Array.isArray(ops) ? ops : []);
+    const hooksBefore = hookStates(memory);
+    if (newest && getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
+    addEvents(memory, events, batch, node.id);
+    addShifts(memory, changes, batch, node.id);
+    if (newest) {
+        // A scene noted after this stretch (the light memo) is newer than it: keep that one.
+        const sceneNewer = (memory.ledger.scene?.at ?? -1) > batch.to;
+        const own = (Array.isArray(ops) ? ops : []).filter(op => !(sceneNewer && op && typeof op === 'object' && ledgerOpKind(op) === 'scene'));
+        applyLedgerOps(memory, own, batch.to, { unseen });
+        recordSummaryTurn(memory, node.id, batch.to, ops, ledgerBefore, hooksBefore);
+    }
+    return 'ok';
+}
+
+async function resummarizeNode(nodeId, { notes = '' } = {}) {
+    if (busy) return toastr.warning('이미 작업 중입니다.');
+    const s = getSettings();
+    const memory = getMemory(false);
+    const node = memory?.timeline.find(n => n.id === nodeId);
+    if (!node || node.from < 0) return toastr.warning('원본 메시지가 없어서 다시 요약할 수 없어요.');
+    const batch = resummaryBatch(node, notes);
+    if (!batch) return toastr.warning('원본 메시지를 찾지 못했어요.');
+    if (estTokens(batch.lines.join('\n')) > s.batchTokens) {
+        return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
+    }
     const chatId = ctx().getCurrentChatId();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
     setProgress(`다시 요약 중 (#${batch.from}~#${batch.to})`);
     try {
-        let summary = await summarizeBatch(memory, batch);
-        // A summary written again because of a check is checked again, so the user sees whether it helped.
-        const vmode = verifyMode();
-        if (!summary.node.blocked && (notes || VERIFY_MODEL_MODES.has(vmode))) {
-            summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: vmode === 'patch' ? 'patch' : 'flag' });
-        } else if (!summary.node.blocked && vmode === 'local') {
-            // The default quick check (no API) runs here too, so a summary written again does not
-            // fall back to "not checked" while every other one shows "quick check".
-            summary = await verifyAfterSummary(memory, { ...batch, notes: '' }, summary, { mode: 'local' });
-        }
-        const { node: fresh, ops, events, hooks, changes } = summary;
-        if (!stillSameChat(chatId)) return;
-        if (batchMoved(batch) || !memory.timeline.includes(node)) return noteBatchMoved();
+        const result = await resummarizeCore(memory, node, batch, chatId);
+        if (result === 'chat') return;
+        if (result === 'moved') return noteBatchMoved();
         // v2.8.30: half an answer does not replace the summary there is.
-        if (fresh.cutOff) {
+        if (result === 'cut') {
             toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
             return;
-        }
-        markStarredNode(fresh, batch);
-        pushHistory(memory, `다시 요약 #${batch.from}-#${batch.to}`);
-        Object.assign(node, {
-            title: fresh.title,
-            when: fresh.when || node.when || '',
-            text: fresh.text,
-            keywords: fresh.keywords,
-            importance: fresh.importance,
-            stale: !!fresh.stale,
-            condensed: 0,
-            from: batch.from,
-            to: batch.to,
-            msgCount: indices.length,
-            starred: !!fresh.starred || !!node.starred,
-            review: fresh.review || null,
-            verified: fresh.verified || false,
-            fixedCount: fresh.fixedCount || 0,
-            waved: [],
-            fun: s.keepFun ? 1 : 0,
-        });
-        memory.events = memory.events.filter(e => e.episodeId !== nodeId);
-        memory.shifts = (memory.shifts || []).filter(x => x.episodeId !== nodeId);
-        const ledgerBefore = ledgerSnapshot(memory, Array.isArray(ops) ? ops : []);
-        const hooksBefore = hookStates(memory);
-        if (newest && getSettings().hooksEnabled) applyHookOps(memory, hooks, batch);
-        addEvents(memory, events, batch, nodeId);
-        addShifts(memory, changes, batch, nodeId);
-        if (newest) {
-            // A scene noted after this stretch (the light memo) is newer than it: keep that one.
-            const sceneNewer = (memory.ledger.scene?.at ?? -1) > batch.to;
-            const own = (Array.isArray(ops) ? ops : []).filter(op => !(sceneNewer && op && typeof op === 'object' && ledgerOpKind(op) === 'scene'));
-            applyLedgerOps(memory, own, batch.to, { unseen });
-            recordSummaryTurn(memory, nodeId, batch.to, ops, ledgerBefore, hooksBefore);
         }
         await ctx().saveMetadata();
         toastr.success('다시 요약했어요.');
@@ -324,7 +346,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         pendingTurn = messageId;
         return;
     }
-    if (!s.enabled || (!doCheck && !doState) || !hasChat()) return;
+    if (!memoryOn() || (!doCheck && !doState) || !hasChat()) return;
     // One model job at a time: while a summary job runs, check this reply when it is done.
     if (busy && !recheck) {
         pendingTurn = messageId;

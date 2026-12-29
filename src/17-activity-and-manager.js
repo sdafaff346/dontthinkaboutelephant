@@ -127,6 +127,7 @@ function renderLive() {
     const inj = activity.last.inject;
     if (SAFE_MODE) rows.push(liveRow('off', '기억 주입', '안전 모드라 쉬어요 · AI에게 아무것도 보내지 않아요'));
     else if (!s.enabled) rows.push(liveRow('off', '기억 주입', '꺼짐 · AI에게 아무것도 보내지 않아요'));
+    else if (chatOff()) rows.push(liveRow('off', '기억 주입', '이 채팅에서는 꺼 둠 · AI에게 아무것도 보내지 않아요'));
     else if (!tokens) rows.push(liveRow('idle', '기억 주입', '아직 보낼 기억이 없어요. 압축을 눌러 시작하세요'));
     else rows.push(liveRow('on', '기억 주입', inj ? esc(inj.text) : `답변마다 약 ${tokens.toLocaleString()}토큰을 넣어요`, inj?.t));
 
@@ -135,6 +136,8 @@ function renderLive() {
     const count = memory ? corpusCount(memory) : 0;
     if (SAFE_MODE) {
         rows.push(liveRow('off', '회상', '안전 모드라 쉬어요'));
+    } else if (chatOff()) {
+        rows.push(liveRow('off', '회상', '이 채팅에서는 쉬어요'));
     } else if (!s.recallEnabled) {
         rows.push(liveRow('off', '회상', '꺼짐'));
     } else {
@@ -160,6 +163,7 @@ function renderLive() {
 
     const pending = unsummarizedRange().count;
     if (SAFE_MODE) rows.push(liveRow('off', '자동 압축', `안전 모드라 쉬어요 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
+    else if (chatOff()) rows.push(liveRow('off', '자동 압축', `이 채팅에서는 쉬어요 · 미요약 ${pending.toLocaleString()}개`));
     else if (!s.autoCompress) rows.push(liveRow('off', '자동 압축', `꺼짐 · 미요약 ${pending.toLocaleString()}개`, null, 'autoCompress'));
     else {
         const au = activity.last.auto;
@@ -175,7 +179,8 @@ function renderLive() {
     // The scene memo only starts once something has been summarized (it updates the memory).
     const memoWaits = s.liveStateUpdate && !(liveMem && liveMem.cursor >= 0);
     const checks = [s.checkContradictions && '모순 검사', s.checkContradictions && s.voiceEnabled && s.checkCharacter && '캐해 검사', s.liveStateUpdate && !memoWaits && `자동 메모(${Math.max(1, Number(s.liveEvery) || 1)}답변마다)`].filter(Boolean);
-    if (!checks.length && memoWaits) rows.push(liveRow('idle', '답변 점검', `자동 메모는 첫 압축 뒤부터 답변 ${Math.max(1, Number(s.liveEvery) || 1)}개마다 적어요`));
+    if (chatOff()) rows.push(liveRow('off', '답변 점검', '이 채팅에서는 쉬어요'));
+    else if (!checks.length && memoWaits) rows.push(liveRow('idle', '답변 점검', `자동 메모는 첫 압축 뒤부터 답변 ${Math.max(1, Number(s.liveEvery) || 1)}개마다 적어요`));
     else if (!checks.length) rows.push(liveRow('off', '답변 점검', '꺼짐'));
     else {
         const ck = activity.last.check;
@@ -338,11 +343,11 @@ async function openPeek() {
     const c = ctx();
     const s = getSettings();
     const memory = getMemory(false);
-    const { main, anchor } = s.enabled && memory ? composeInjection(memory) : { main: '', anchor: '' };
+    const { main, anchor } = memoryOn() && memory ? composeInjection(memory) : { main: '', anchor: '' };
     let recall = '';
     let recallNote = '';
-    const picks = s.enabled ? pendingPicks() : [];
-    if (s.enabled && s.recallEnabled && memory) {
+    const picks = memoryOn() ? pendingPicks() : [];
+    if (memoryOn() && s.recallEnabled && memory) {
         try {
             const { results, dense, smallTalk, sentences, reranked } = await hybridRecall(memory, recallQuery(c.chat), { noRaw: !s.recallRawDialogue, forTurn: true, focus: turnFocus(c.chat), recentChat: c.chat });
             recall = recallText(withoutPicked(results, picks));
@@ -365,7 +370,7 @@ async function openPeek() {
     const pos = s.injectPosition === 'in_chat' ? `채팅 안 깊이 ${s.injectDepth}` : POSITION_LABELS[s.injectPosition] || s.injectPosition;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>AI에게 가는 내용</h3></div>
-      <p class="lm-hint lm-pane-intro">${s.enabled ? '다음 답변을 만들 때 프롬프트에 이렇게 들어가요. 요약된 원본 메시지는 AI에게서 숨겨져 있어요.' : '기억 사용이 꺼져 있어 아무것도 보내지 않아요.'}</p>
+      <p class="lm-hint lm-pane-intro">${chatOff() ? '이 채팅에서는 코끼리를 꺼 둬서 아무것도 보내지 않아요. 패널 위쪽의 "이 채팅에서 쓰기"를 켜면 다시 보내요.' : s.enabled ? '다음 답변을 만들 때 프롬프트에 이렇게 들어가요. 요약된 원본 메시지는 AI에게서 숨겨져 있어요.' : '기억 사용이 꺼져 있어 아무것도 보내지 않아요.'}</p>
       ${lastInjectionHtml()}
       <h4 class="lm-subhead">다음 답변 미리보기</h4>
       ${block('핵심 기억', macro ? '{{elephantMemory}} 자리' : pos, main)}
@@ -386,6 +391,7 @@ let remindedFor = null;
 
 function updateStatus() {
     try { updateQuickDot(); } catch { /* cosmetic only */ }
+    try { noteMemorySize(); syncChatSwitch(); } catch (err) { console.warn(LOG_PREFIX, 'chat switch', err); }
     const el = document.getElementById('lm_status');
     if (!el) return;
     if (!hasChat()) {
@@ -452,7 +458,7 @@ function updateStatus() {
         <span>기록 ${memory?.ledger.entries.length ?? 0}개</span>
         <span>보관 ${memory?.archive.length ?? 0}개</span>
         ${gaps.length ? `<button type="button" class="lm-chipbtn lm-fill-gap-status" title="지운 기억이 있던 ${gapLabel(gaps)}을(를) 다시 요약해서 제자리에 넣어요">${icon('sparkle')}<span>빈 구간 다시 요약</span></button>` : ''}
-        ${memory?.timeline.some(n => n.stale) ? `<span class="lm-warn">다시 요약 필요 ${memory.timeline.filter(n => n.stale).length}개</span>` : ''}
+        ${memory?.timeline.some(n => n.stale) ? `<button type="button" class="lm-chipbtn lm-stale-all" title="원본이 바뀌거나 지워진 요약을 지금 남은 원본으로 한 번에 다시 만들어요">${icon('rotate')}<span>다시 요약 필요 ${memory.timeline.filter(n => n.stale).length}개</span></button>` : ''}
         ${memory?.timeline.some(n => n.from === -1) ? '<span>이전 채팅에서 이어받음</span>' : ''}
       </div>`;
     const sub = document.getElementById('lm_head_sub');
@@ -467,7 +473,7 @@ function updateStatus() {
         badge.title = gapMsgs ? `미요약 ${count}개 + 빈 구간 ${gapMsgs}개` : `미요약 ${count}개`;
     }
     const chatId = ctx().getCurrentChatId();
-    if (s.remindAt > 0 && count >= s.remindAt && remindedFor !== chatId && !busy) {
+    if (s.remindAt > 0 && !chatOff() && count >= s.remindAt && remindedFor !== chatId && !busy) {
         remindedFor = chatId;
         toastr.info(`미요약 메시지가 ${count}개 쌓였어요. 패널에서 압축을 눌러 코끼리에게 기억시켜 주세요.`, APP_NAME);
     }

@@ -34,7 +34,7 @@ function userIsTyping() {
 
 function maybeAutoCompress() {
     const s = getSettings();
-    if (!s.enabled || !s.autoCompress || busy || !hasChat() || autoTimer) return;
+    if (!memoryOn() || !s.autoCompress || busy || !hasChat() || autoTimer) return;
     if (externalTestRunning()) return noteExternalTest();
     if (unsummarizedRange().count < s.autoCompressAt) return;
     const chatId = ctx().getCurrentChatId();

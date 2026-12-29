@@ -188,7 +188,7 @@ async function runReset({ only = null } = {}) {
 
 function syncAfter() {
     // Runs in the background once the current job has released the busy flag.
-    if (!getSettings().autoIndex) return;
+    if (!getSettings().autoIndex || chatOff()) return;
     setTimeout(() => syncVectors(), 0);
 }
 

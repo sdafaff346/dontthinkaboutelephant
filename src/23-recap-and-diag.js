@@ -73,7 +73,7 @@ function themedPopup(html) {
 
 async function maybeAwayRecap({ force = false } = {}) {
     const s = getSettings();
-    if (!hasChat() || (!force && (!s.enabled || !s.awayRecap))) return false;
+    if (!hasChat() || (!force && (!memoryOn() || !s.awayRecap))) return false;
     const id = ctx().getCurrentChatId?.();
     if (!id || (!force && awayRecapShown.has(id))) return false;
     awayRecapShown.add(id);
