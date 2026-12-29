@@ -1721,7 +1721,7 @@ async function saveManagerEditsImpl({ root, memory, chatId, opened = null }) {
             const ok = await lmConfirm('지운 구간 다시 요약',
                 `지운 기억이 있던 구간(${gapLabel(gaps)})은 이제 요약 없이 원본만 남아 있어요. 압축은 뒤쪽만 이어서 하기 때문에 이 구간은 저절로 다시 요약되지 않아요.<br><br>지금 다시 요약할까요? 나중에 하려면 기억장 → 타임라인의 '요약 없음' 칸에서 할 수 있어요.`,
                 { okButton: '지금 다시 요약', cancelButton: '나중에' });
-            if (ok) await runFillGaps({ asked: true });
+            if (ok && !blockedAfterAsk(chatId)) await runFillGaps({ asked: true });
         }, 400);
     }
     return true;

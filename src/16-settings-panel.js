@@ -1320,6 +1320,9 @@ function renderLoreList() {
 }
 
 function setBusyUI(isBusy) {
+    // v2.8.32: every job ends here. A reply that came meanwhile is looked at now; after most jobs
+    // (wiki, memory check, clean-up) it used to be left out.
+    if (!isBusy) runPendingTurn();
     const root = document.getElementById('lm_settings');
     if (!root) return;
     root.classList.toggle('lm-busy', isBusy);

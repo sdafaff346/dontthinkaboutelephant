@@ -144,7 +144,6 @@ async function runCanonPick() {
         setProgress('');
         refreshInjection();
         updateStatus();
-        runPendingTurn();
     }
 }
 

@@ -52,6 +52,9 @@ async function runUndo() {
     memory.hiddenRanges = listToRanges([...prevHidden].sort((a, b) => a - b));
     fitToChat(memory);
     retagFromRanges(memory);
+    // v2.8.32: the step can be older than a deletion: what the deleted replies told goes again.
+    undoRemovedLiveTurns();
+    marksWithinChat();
     await persistChat();
     refreshInjection();
     updateStatus();
@@ -170,8 +173,11 @@ async function runReset({ only = null } = {}) {
     const labels = parts.map(id => RESET_PARTS.find(p => p.id === id)?.label).filter(Boolean);
     if (!parts.includes('summaries')) pushHistory(memory, `초기화: ${labels.join(', ')}`);
     applyReset(memory, parts, { keepHidden });
-    if (parts.includes('summaries')) await purgeVectors();
+    // Saved first: a chat switched while the index is cleared would keep the old memory (v2.8.32).
+    const cleared = parts.includes('summaries') ? purgeVectors() : null;
     await persistChat();
+    await cleared;
+    if (!stillSameChat(chatId)) return;
     refreshInjection();
     updateStatus();
     syncAfter();

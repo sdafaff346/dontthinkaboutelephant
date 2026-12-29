@@ -141,6 +141,8 @@ summary:
         .map(n => `<episode importance="${n.importance}"${n.starred ? ' marked_important="yes"' : ''} messages="#${n.from}-#${n.to}" title="${esc(n.title)}">\n${n.text}\n</episode>`)
         .join('\n\n');
     const out = await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'chapter' });
+    // v2.8.32: their messages were deleted (or the last summary rewound) while the model wrote.
+    if (run.some(n => !memory.timeline.includes(n))) return false;
     const parsed = parseNodeBlock(extractTag(out, 'chapter'));
     if (!parsed) throw new Error('챕터 병합 응답을 해석하지 못했습니다.');
     const chapterId = newId();
@@ -211,6 +213,7 @@ Reply with exactly this block and nothing else:
     ].join('\n\n');
     const part = (extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }), 'saga') || '').trim();
     if (!part) throw new Error('지금까지의 이야기에 덧붙일 단락을 해석하지 못했습니다.');
+    if (run.some(n => !memory.timeline.includes(n))) return false;
     const runIds = run.map(n => n.id);
     for (const n of run) archiveNode(memory, n, 'timeline', SAGA_OWNER);
     retagOwners(runIds, SAGA_OWNER);
@@ -296,6 +299,7 @@ async function condenseLedger(memory, forced = null, { again = false } = {}) {
     const s = getSettings();
     const limit = forced ?? Math.floor(s.memoryBudget * 0.4);
     if (estTokens(ledgerText(memory.ledger)) <= limit) return false;
+    const sent = new Map();
     const picks = memory.ledger.entries
         // Items the user wrote or fixed by hand keep their words, as in every other clean-up step (v2.8.7).
         .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && (Number(e.shortened) || 0) < (again ? 2 : 1) && e.status !== 'closed' && estTokens(e.value) > (again ? 30 : 45))
@@ -306,13 +310,15 @@ async function condenseLedger(memory, forced = null, { again = false } = {}) {
 
 Reply with one block per entry, using the same id, and nothing else:
 <entry id="ID">shortened value</entry>`;
+    for (const e of picks) sent.set(e, e.value);
     const user = picks.map(e => `<entry id="${e.id}" key="${esc(e.key)}">\n${e.value}\n</entry>`).join('\n\n');
     const out = await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'entry' });
     let changed = 0;
     for (const { id, text } of extractAllTags(out, 'entry')) {
         // Only entries that were sent: a model echoing another id must not rewrite it.
         const e = picks.find(x => x.id === id);
-        if (!e || !text || text.length >= e.value.length) continue;
+        // v2.8.32: noted anew while the model shortened the old wording: the new one stays.
+        if (!e || !text || text.length >= e.value.length || e.value !== sent.get(e)) continue;
         e.value = text;
         changed++;
     }
@@ -415,6 +421,7 @@ Reply with exactly this block and nothing else:
 <part>
 <the merged part>
 </part>`;
+    const textBefore = memory.saga.text;
     const user = run.map(p => `<part messages="${sagaPartRange(p)}">\n${p.text}\n</part>`).join('\n\n');
     let merged = '';
     try {
@@ -423,6 +430,7 @@ Reply with exactly this block and nothing else:
         if (isAuthError?.(err) || String(err?.message) === 'aborted') throw err;
         console.warn(LOG_PREFIX, 'saga merge failed', err);
     }
+    if (memory.saga.text !== textBefore) return false; // its messages were deleted meanwhile
     if (!merged || estTokens(merged) >= size * 0.9) {
         memory.sagaMergeFailed = { len: memory.saga.text.length, n: (memory.sagaMergeFailed?.n || 0) + 1 };
         return false;
@@ -460,17 +468,18 @@ Reply with exactly this block and nothing else:
         try {
             condensed = (extractTag(await callModel(compactSystemPrompt(task), part, { task: 'tidy', writesMemory: true, expectTag: 'part' }), 'part') || '').trim();
         } catch (err) {
-            if (isAuthError?.(err)) throw err;
+            if (isAuthError?.(err) || String(err?.message) === 'aborted') throw err;
             console.warn('[elephant] saga part failed', err);
         }
         if (condensed && estTokens(condensed) > goal * 1.4) {
             // The model ignored the limit; ask once more for half the length and keep the shorter one.
             const strict = task.replace(`about ${words} words`, `about ${Math.max(40, Math.round(words / 2))} words`).replace(`at most ${goal} characters`, `at most ${Math.max(100, Math.round(goal / 2))} characters`);
-            const again = (extractTag(await callModel(compactSystemPrompt(strict), part, { task: 'tidy', writesMemory: true, expectTag: 'part' }).catch(() => ''), 'part') || '').trim();
+            const again = (extractTag(await callModel(compactSystemPrompt(strict), part, { task: 'tidy', writesMemory: true, expectTag: 'part' }).catch(err => { if (String(err?.message) === 'aborted') throw err; return ''; }), 'part') || '').trim();
             if (again && again.length < condensed.length) condensed = again;
         }
         out.push(condensed && condensed.length < part.length ? condensed : part);
     }
+    if (memory.saga.text.trim() !== text) return false; // its messages were deleted meanwhile
     const next = out.join('\n\n');
     if (estTokens(next) >= now * 0.95) {
         memory.sagaCondenseFailed = { len: text.length, n: tries + 1 };

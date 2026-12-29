@@ -144,6 +144,7 @@ function positionMap(chat) {
     return {
         size: olds.length,
         moved,
+        top: olds.length ? olds[olds.length - 1] : -1,
         // Where exactly this message is now, or -1 when it is gone (or was never summarized).
         exact(x) { return now.has(x) ? now.get(x) : -1; },
         // A range [from, to]: its first and last surviving message. null when none survived.
@@ -250,9 +251,16 @@ function remapStoredNumbers(memory, map, before, byId) {
 // v2.8.27: undo steps are copies of the memory with the numbers of their time. After a deletion
 // in the middle, undoing put the old numbers back and tied summaries to the wrong messages.
 function remapUndoSteps(memory, map) {
-    if (!map.size || !map.moved || !memory.history?.length) return;
+    if (!memory.history?.length) return;
     const forget = getSettings().autoForgetDeleted;
+    let changed = false;
     for (const step of memory.history) {
+        // v2.8.32: nothing moves when the newest summarized messages go, but a step that covers
+        // them must still let go of them: undoing it later tied its summary to the messages
+        // written since, which were then hidden without ever being read. Read from the text, so
+        // a deletion that touches no step stays cheap.
+        const covers = Math.max(-1, ...[...String(step.snap).matchAll(/"cursor":(\d+)/g)].map(x => Number(x[1])));
+        if (!(map.size && map.moved) && covers <= map.top) continue;
         let prev;
         try { prev = JSON.parse(step.snap); } catch { continue; }
         if (!prev?.ledger || !prev.saga || !Array.isArray(prev.timeline)) continue;
@@ -284,8 +292,9 @@ function remapUndoSteps(memory, map) {
         prev.hiddenRanges = listToRanges(rangesToList(prev.hiddenRanges).map(i => map.exact(i)).filter(i => i >= 0));
         remapStoredNumbers(prev, map, before, new Map(prev.timeline.map(n => [n.id, n])));
         step.snap = JSON.stringify(prev);
+        changed = true;
     }
-    undoStepsChanged(memory);
+    if (changed) undoStepsChanged(memory);
 }
 
 // Older versions stretched every event inside a merged chapter to the whole chapter's range

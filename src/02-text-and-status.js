@@ -861,6 +861,7 @@ function tagQrMessage(id, type) {
 async function openQrSorter() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const chatId = c.getCurrentChatId();
     const rows = [];
     c.chat.forEach((m, i) => {
         if (!m || m.extra?.type === 'comment') return;
@@ -882,13 +883,14 @@ async function openQrSorter() {
     </div>`).join('')}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
     const result = await new c.Popup(wrap, c.POPUP_TYPE.CONFIRM, '', { okButton: '저장', cancelButton: '취소', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
-    if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
+    if (result !== c.POPUP_RESULT.AFFIRMATIVE || blockedAfterAsk(chatId)) return;
     const memory = getMemory(false);
     let asides = 0;
     let stale = 0;
     wrap.querySelectorAll('.lm-qrsort-row').forEach(row => {
-        const m = c.chat[Number(row.dataset.i)];
-        if (!m) return;
+        // v2.8.32: by message, not by number: numbers move when something is deleted meanwhile.
+        const m = rows.find(r => r.i === Number(row.dataset.i))?.m;
+        if (!m || !ctx().chat.includes(m)) return;
         const value = row.querySelector('select').value;
         const before = m.extra?.lm_qr;
         m.extra = m.extra || {};
@@ -1011,7 +1013,6 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
         setProgress('');
         refreshInjection();
         updateStatus();
-        runPendingTurn();
     }
 }
 

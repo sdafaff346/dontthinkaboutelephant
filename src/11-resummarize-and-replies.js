@@ -82,6 +82,7 @@ async function runFillGaps({ asked = false } = {}) {
             let summary = await summarizeBatch(memory, batch);
             summary = await verifyAfterSummary(memory, batch, summary);
             if (!stillSameChat(chatId) || getMemory(false) !== memory) break;
+            if (batchMoved(batch)) { noteBatchMoved(); break; }
             const { node, events, changes } = summary;
             markStarredNode(node, batch);
             pushHistory(memory, `빈 구간 요약 #${batch.from}-#${batch.to}`);
@@ -156,6 +157,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
     const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices: used, notes }; // one number per line
+    rememberMessages(batch);
     // v2.8.7: only the newest memory may update the fact sheet, scene and foreshadowing. An older
     // stretch describes how things were back then (strangers, the first place they met), and
     // writing that over the present turned a married couple back into strangers. This is what
@@ -181,6 +183,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         }
         const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;
+        if (batchMoved(batch) || !memory.timeline.includes(node)) return noteBatchMoved();
         // v2.8.30: half an answer does not replace the summary there is.
         if (fresh.cutOff) {
             toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
@@ -309,7 +312,9 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     const memNow = getMemory(false);
     const every = Math.max(1, Number(s.liveEvery) || 1);
     const sinceState = memNow ? repliesSince(memoAt(memNow), messageId) : 0;
-    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor() && (every <= 1 || doCheck || sinceState >= every);
+    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor()
+        // v2.8.32: newer replies have been noted already; an older one must not write over them.
+        && messageId >= memoAt(memNow) && (every <= 1 || doCheck || sinceState >= every);
     // A request that never came back used to leave the check "running" forever, so no later
     // reply was ever checked. Give up on it after the timeout.
     if (turnBusy && Date.now() - turnStartedAt > TURN_TIMEOUT_MS + 10000) turnBusy = false;

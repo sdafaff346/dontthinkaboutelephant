@@ -425,13 +425,18 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         const key = cat === 'relation' ? relationKey(op.key) : String(op.key || '').trim();
         if (!CATEGORIES[cat] || cat === 'note' || !key) continue;
         const existing = find(cat, key);
+        // v2.8.32: the memo notes the newest replies, a compress reads messages from well before
+        // them. What the older stretch says about an entry noted since is how things were then:
+        // it put the old state back over the new one. (Its details are in the summary itself.)
+        const newer = Number.isInteger(atIndex) && (existing?.updatedAt ?? -1) > atIndex;
+        if (newer && kind !== 'learn') continue;
         // v2.8.26: who found out, without rewriting the secret.
         if (kind === 'learn') {
             const known = existing?.knownBy || [];
             const fresh = toList(op.who ?? op.knownBy).filter(n => !known.some(k => normName(k) === normName(n)));
             if (!known.length || !fresh.length || existing.pinned) continue;
             existing.knownBy = [...known, ...fresh];
-            existing.updatedAt = atIndex;
+            if (!newer) existing.updatedAt = atIndex;
             applied++;
             continue;
         }
@@ -610,6 +615,13 @@ function undoRemovedLiveTurns({ from = null, beyondOnly = false } = {}) {
     const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     let restored = 0;
     for (const turn of gone.slice().reverse()) {
+        // v2.8.32: a later change that stays remembers what was there before it. That was this
+        // turn's wording; without this, taking the later change back too brought it in again.
+        const later = memory.liveTurns.slice(memory.liveTurns.indexOf(turn) + 1).filter(t => staying.includes(t));
+        for (const [k, prev] of Object.entries(turn.before.entries)) {
+            for (const t of later) if (k in t.before.entries && same(t.before.entries[k], turn.after.entries[k])) t.before.entries[k] = structuredClone(prev);
+        }
+        for (const t of later) if (same(t.before.scene, turn.after.scene)) t.before.scene = structuredClone(turn.before.scene);
         for (const [k, prev] of Object.entries(turn.before.entries)) {
             const entries = memory.ledger.entries;
             const idx = entries.findIndex(x => ledgerKey(x.cat, x.key) === k);
@@ -762,8 +774,26 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
     for (let b = 0; b < batches.length; b++) {
         batches[b].from = b === 0 ? start : batches[b - 1].to + 1;
         batches[b].to = b < batches.length - 1 ? batches[b + 1].from - 1 : end;
+        rememberMessages(batches[b]);
     }
     return batches;
+}
+
+// v2.8.32: a summary takes a while, and messages can be deleted meanwhile. The numbers of the
+// stretch then point at other messages: those were marked as summarized and hidden unread.
+function rememberMessages(batch) {
+    const { chat } = ctx();
+    Object.defineProperty(batch, 'read', { value: batch.indices.map(i => ({ msg: chat[i], mes: chat[i]?.mes })), enumerable: false, configurable: true });
+    return batch;
+}
+
+function batchMoved(batch) {
+    const { chat } = ctx();
+    return !!batch.read?.some((x, k) => { const now = chat[batch.indices[k]]; return !now || (now !== x.msg && now.mes !== x.mes); });
+}
+
+function noteBatchMoved() {
+    toastr.info('요약하는 동안 메시지가 지워져서 번호가 바뀌었어요. 엉뚱한 메시지를 숨기지 않게 이번 요약은 넣지 않았어요. 한 번 더 누르면 새 번호로 다시 해요.', APP_NAME, { timeOut: 9000 });
 }
 
 function toList(value) {
@@ -1208,10 +1238,12 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     if (!auto && !skipGaps) {
         const gaps = summaryGaps(getMemory(false));
         if (gaps.length) {
+            const gapChat = ctx().getCurrentChatId();
             const fill = await lmConfirm('요약이 빠진 구간',
                 `중간에 요약이 빠진 구간이 있어요: ${gapLabel(gaps)}. 기억을 지웠을 때 생겨요.<br><br>이 구간을 먼저 다시 요약할까요?`,
                 { okButton: '빈 구간 먼저 요약', cancelButton: '뒤쪽만 압축' });
             if (fill) {
+                if (blockedAfterAsk(gapChat)) return;
                 await runFillGaps({ asked: true });
                 if (summaryGaps(getMemory(false)).length) return;
             }
@@ -1323,6 +1355,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             return left > 45000 ? ` · 약 ${Math.max(1, Math.round(left / 60000))}분 남음` : left > 0 ? ' · 곧 끝나요' : '';
         };
         let stopRun = false;
+        let moved = false;
         for (let w = 0; w < batches.length && !stopRun;) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
             const wave = batches.slice(w, w + par);
@@ -1332,6 +1365,9 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 ? `요약 중 ${done + 1}~${done + wave.length}/${batches.length} (#${wave[0].from}~#${lastOf.to})${eta()}`
                 : `요약 중 ${done + 1}/${batches.length} (#${wave[0].from}~#${wave[0].to})${eta()}`);
             const memory = getMemory(true);
+            let cursorNow = memory.cursor;
+            const changed = (batch) => memory.cursor !== cursorNow || batchMoved(batch);
+            if (wave.some(batchMoved)) { moved = true; break; }
             const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
             const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
             // Fact sheet keys and hooks the earlier answers of this wave changed: the later
@@ -1373,6 +1409,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     if (stop) { stopRun = true; break; }
                 }
                 if (!stillSameChat(chatId)) { stopRun = true; break; }
+                if (changed(batch)) { moved = true; stopRun = true; break; }
                 const { node, ops, events, voices, hooks, changes } = summary;
                 markStarredNode(node, batch);
                 pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
@@ -1419,7 +1456,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 recordSummaryTurn(memory, episodeId, batch.to, ops, ledgerBefore, hooksBefore);
                 dropLostQuotes(memory, batch.to);
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
-                memory.cursor = batch.to;
+                memory.cursor = cursorNow = batch.to;
                 tagMessages(rangeIndices(batch.from, batch.to), episodeId);
                 memory.timeline[memory.timeline.length - 1].msgCount = batch.to - batch.from + 1;
                 if (s.hideSummarized) {
@@ -1445,6 +1482,10 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             updateStatus();
             if (s.autoCompact && !stopRun) await compactInternal(chatId, { force: false });
             await sleep(0);
+        }
+        if (moved) {
+            logActivity(auto ? 'auto' : 'compress', '요약하는 동안 메시지가 지워져서 그 구간은 넣지 않았어요. 다음 압축 때 다시 요약해요', 'warn');
+            if (!auto) noteBatchMoved();
         }
         if (done) {
             if (!auto) toastr.success(`${done}개 구간을 기억에 저장했습니다.`);
@@ -1490,7 +1531,6 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         busy = false;
         abortController = null;
         compressIsAuto = false;
-        runPendingTurn();
         setBusyUI(false);
         setProgress('');
         refreshInjection();

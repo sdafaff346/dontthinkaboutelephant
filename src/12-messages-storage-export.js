@@ -89,11 +89,16 @@ function decorateAll() {
 
 // v2.2.0: one way in for "꼭 기억할 것", from a message, a summary, a recalled note or typed in.
 // The same text twice is kept once.
+function findMustRemember(memory, text) {
+    const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const value = norm(String(text ?? '').trim().slice(0, 1500));
+    return value ? memory?.ledger?.entries.find(e => e.cat === 'note' && norm(e.value) === value) : undefined;
+}
+
 function addMustRemember(memory, text, { key = '', at = null } = {}) {
     const value = String(text ?? '').trim().slice(0, 1500);
     if (!value || !memory?.ledger) return null;
-    const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
-    const dup = memory.ledger.entries.find(e => e.cat === 'note' && norm(e.value) === norm(value));
+    const dup = findMustRemember(memory, value);
     if (dup) return { entry: dup, dup: true };
     const where = Number.isInteger(at) && at >= 0 ? at : Math.max(0, (ctx().chat?.length || 1) - 1);
     const entry = { id: newId(), cat: 'note', key: String(key || `메모 #${where}`).slice(0, 80), value, importance: 5, pinned: true, status: 'open', updatedAt: where, knownBy: [], due: '' };
@@ -105,13 +110,14 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
     if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return false; }
     if (busy) { toastr.warning('코끼리가 작업 중이에요. 끝난 뒤에 다시 넣어 주세요.', APP_NAME); return false; }
     const memory = getMemory(true);
-    pushHistory(memory, label);
-    const out = addMustRemember(memory, text, { key, at });
-    if (!out || out.dup) {
-        memory.history.pop();
-        if (out?.dup) toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
+    // Looked at first: taking a new undo step can push the oldest one out for good (v2.8.32).
+    const dup = !!findMustRemember(memory, text);
+    if (dup || !String(text ?? '').trim()) {
+        if (dup) toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
         return false;
     }
+    pushHistory(memory, label);
+    const out = addMustRemember(memory, text, { key, at });
     await ctx().saveMetadata();
     refreshInjection();
     updateStatus();
@@ -143,9 +149,9 @@ async function pinMessage(id) {
     const text = String(value ?? '').trim();
     if (!text || blockedAfterAsk(chatId)) return;
     const memory = getMemory(true);
+    if (findMustRemember(memory, text)) { toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME); return; }
     pushHistory(memory, '기억에 새기기');
-    const added = addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
-    if (added?.dup) { memory.history.pop(); toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME); return; }
+    addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
     memory.events.push({ id: newId(), from: id, to: id, episodeId: null, text, characters: msg.name ? [msg.name] : [], place: '', items: [], keywords: [], when: '', importance: 5 });
     await c.saveMetadata();
     refreshInjection();
@@ -299,15 +305,19 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     const memory = getMemory(false);
     const lf = store();
     if (!memory || !lf) return false;
-    const list = (await lf.getItem(backupKey())) || [];
+    // v2.8.32: the chat can be switched while the browser store answers. The key was asked for
+    // again then, and one chat's list was written over the other's.
+    const where = backupKey();
     const { history, ...data } = memory;
+    const copy = structuredClone(data);
+    const list = (await lf.getItem(where)) || [];
     const kept = list.filter(b => b.keep).length;
     // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
     const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
-    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: structuredClone(data) };
+    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
     if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
     list.push(item);
-    await lf.setItem(backupKey(), trimBackups(list));
+    await lf.setItem(where, trimBackups(list));
     followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
     return item.keep ? 'kept' : true;
 }
@@ -315,12 +325,13 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
 async function setBackupKeep(at, keep) {
     const lf = store();
     if (!lf) return false;
-    const list = (await lf.getItem(backupKey())) || [];
+    const where = backupKey();
+    const list = (await lf.getItem(where)) || [];
     const item = list.find(b => b.at === at);
     if (!item) return false;
     if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
     if (keep) item.keep = true; else delete item.keep;
-    await lf.setItem(backupKey(), trimBackups(list));
+    await lf.setItem(where, trimBackups(list));
     return true;
 }
 

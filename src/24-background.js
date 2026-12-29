@@ -81,6 +81,35 @@ function memoryFingerprint(memory) {
     ])));
 }
 
+// v2.8.32: a compress never touches these, and of the cast only what it learned from the story.
+// Putting its result in took back what the user had written there while it ran.
+const BG_UNTOUCHED = ['frame', 'wiki', 'wikiDedupeAt', 'qna', 'evalSet', 'audit', 'merged', 'recallMute', 'cutDeclined'];
+const BG_CAST_FIELDS = ['name', 'core', 'speech', 'self', 'aliases', 'calls', 'endings', 'levels', 'lockSpeech', 'lockCore'];
+
+function castBaseline(memory) {
+    return structuredClone((memory?.cast || []).map(m => ({ id: m.id, ...Object.fromEntries(BG_CAST_FIELDS.map(k => [k, m[k]])) })));
+}
+
+function withMeanwhile(result, current) {
+    const out = structuredClone(result.memory);
+    if (!current) return out;
+    for (const k of BG_UNTOUCHED) if (current[k] !== undefined) out[k] = structuredClone(current[k]);
+    const scene = current.ledger?.scene;
+    if ((scene?.at ?? -1) > (out.ledger?.scene?.at ?? -1)) out.ledger.scene = structuredClone(scene);
+    if (!Array.isArray(result.baseCast)) return out; // stored by an older version
+    const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    const base = new Map(result.baseCast.map(m => [m.id, m]));
+    const now = new Map((current.cast || []).map(m => [m.id, m]));
+    out.cast = (out.cast || []).filter(m => now.has(m.id) || !base.has(m.id));
+    for (const [id, m] of now) {
+        const was = base.get(id);
+        const mine = out.cast.find(x => x.id === id);
+        if (!was) { if (!mine && !castFind(out, m.name)) out.cast.push(structuredClone(m)); continue; }
+        if (mine) for (const k of BG_CAST_FIELDS) if (!same(m[k], was[k])) mine[k] = structuredClone(m[k]);
+    }
+    return out;
+}
+
 function messageHashes(chat, upTo) {
     const out = [];
     for (let i = 0; i <= upTo && i < chat.length; i++) out.push(hashString(String(chat[i]?.mes ?? '')));
@@ -205,7 +234,7 @@ async function writeResultToChat(result) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
     }
-    const newMem = structuredClone(result.memory);
+    const newMem = withMeanwhile(result, oldMem);
     delete newMem.history;
     retagMessages(messages, oldMem, newMem);
     header.chat_metadata[META_KEY] = newMem;
@@ -242,6 +271,7 @@ function bgSnapshot(job) {
         baseCursor: job.baseCursor,
         baseFp: job.baseFp,
         lastFp: job.lastFp,
+        baseCast: job.baseCast,
         hashes: job.hashes.slice(0, memory.cursor + 1),
         memory: JSON.parse(JSON.stringify(data)),
     };
@@ -259,6 +289,8 @@ async function bgKeep(job, { partial }) {
             job.written = result.memory.cursor;
             job.lastFp = memoryFingerprint(result.memory);
             result.lastFp = job.lastFp;
+            // The file now holds what this job learned; only what differs from it is the user's.
+            job.baseCast = result.baseCast = castBaseline(result.memory);
             await bgSave(result);
         }
         // The last stretch was already written by the progress save a moment ago: that is done,
@@ -354,6 +386,7 @@ async function runBackgroundJob(entry) {
         ref, label: entry.label, settings: entry.settings, frame, win, errors,
         baseCursor: baseMemory.cursor ?? -1,
         baseFp: memoryFingerprint(baseMemory),
+        baseCast: castBaseline(baseMemory),
         lastFp: null,
         hashes: messageHashes(chat, end),
         target: end,
@@ -619,7 +652,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
         if (ctx().getCurrentChatId() !== chatId || busy) return false;
     }
     const before = memory.cursor;
-    await restoreMemory(result.memory, `백그라운드 압축 #${before + 1}-#${cursor}`);
+    await restoreMemory(withMeanwhile(result, memory), `백그라운드 압축 #${before + 1}-#${cursor}`);
     await drop();
     if (bgNotice?.chatId === chatId) bgNotice = null;
     decorateAll();

@@ -488,6 +488,7 @@ function recallReuseKey(memory, base, noInput) {
 
 async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
+    const chatId = ctx().getCurrentChatId?.();
     lastRecallResults = [];
     lastRecallInfo = { reminisce: '', named: [] };
     // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
@@ -551,6 +552,8 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         lastRecallResults = [...picks.map(item => ({ item, score: 0, why: '', picked: true })), ...lastRecallResults];
         logActivity('recall', `직접 고른 기억 ${picks.length}개를 먼저 넣음`);
     }
+    // v2.8.32: the chat was switched while the search ran: these memories are another story's.
+    if (ctx().getCurrentChatId?.() !== chatId) { lastRecallResults = []; return ''; }
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
     return text;

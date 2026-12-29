@@ -871,6 +871,7 @@ function positionMap(chat) {
     return {
         size: olds.length,
         moved,
+        top: olds.length ? olds[olds.length - 1] : -1,
         // Where exactly this message is now, or -1 when it is gone (or was never summarized).
         exact(x) { return now.has(x) ? now.get(x) : -1; },
         // A range [from, to]: its first and last surviving message. null when none survived.
@@ -977,9 +978,16 @@ function remapStoredNumbers(memory, map, before, byId) {
 // v2.8.27: undo steps are copies of the memory with the numbers of their time. After a deletion
 // in the middle, undoing put the old numbers back and tied summaries to the wrong messages.
 function remapUndoSteps(memory, map) {
-    if (!map.size || !map.moved || !memory.history?.length) return;
+    if (!memory.history?.length) return;
     const forget = getSettings().autoForgetDeleted;
+    let changed = false;
     for (const step of memory.history) {
+        // v2.8.32: nothing moves when the newest summarized messages go, but a step that covers
+        // them must still let go of them: undoing it later tied its summary to the messages
+        // written since, which were then hidden without ever being read. Read from the text, so
+        // a deletion that touches no step stays cheap.
+        const covers = Math.max(-1, ...[...String(step.snap).matchAll(/"cursor":(\d+)/g)].map(x => Number(x[1])));
+        if (!(map.size && map.moved) && covers <= map.top) continue;
         let prev;
         try { prev = JSON.parse(step.snap); } catch { continue; }
         if (!prev?.ledger || !prev.saga || !Array.isArray(prev.timeline)) continue;
@@ -1011,8 +1019,9 @@ function remapUndoSteps(memory, map) {
         prev.hiddenRanges = listToRanges(rangesToList(prev.hiddenRanges).map(i => map.exact(i)).filter(i => i >= 0));
         remapStoredNumbers(prev, map, before, new Map(prev.timeline.map(n => [n.id, n])));
         step.snap = JSON.stringify(prev);
+        changed = true;
     }
-    undoStepsChanged(memory);
+    if (changed) undoStepsChanged(memory);
 }
 
 // Older versions stretched every event inside a merged chapter to the whole chapter's range
@@ -2232,6 +2241,7 @@ function tagQrMessage(id, type) {
 async function openQrSorter() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
+    const chatId = c.getCurrentChatId();
     const rows = [];
     c.chat.forEach((m, i) => {
         if (!m || m.extra?.type === 'comment') return;
@@ -2253,13 +2263,14 @@ async function openQrSorter() {
     </div>`).join('')}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
     const result = await new c.Popup(wrap, c.POPUP_TYPE.CONFIRM, '', { okButton: '저장', cancelButton: '취소', wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
-    if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
+    if (result !== c.POPUP_RESULT.AFFIRMATIVE || blockedAfterAsk(chatId)) return;
     const memory = getMemory(false);
     let asides = 0;
     let stale = 0;
     wrap.querySelectorAll('.lm-qrsort-row').forEach(row => {
-        const m = c.chat[Number(row.dataset.i)];
-        if (!m) return;
+        // v2.8.32: by message, not by number: numbers move when something is deleted meanwhile.
+        const m = rows.find(r => r.i === Number(row.dataset.i))?.m;
+        if (!m || !ctx().chat.includes(m)) return;
         const value = row.querySelector('select').value;
         const before = m.extra?.lm_qr;
         m.extra = m.extra || {};
@@ -2382,7 +2393,6 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
         setProgress('');
         refreshInjection();
         updateStatus();
-        runPendingTurn();
     }
 }
 
@@ -4468,7 +4478,6 @@ async function runCanonPick() {
         setProgress('');
         refreshInjection();
         updateStatus();
-        runPendingTurn();
     }
 }
 
@@ -7365,6 +7374,7 @@ function recallReuseKey(memory, base, noInput) {
 
 async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
+    const chatId = ctx().getCurrentChatId?.();
     lastRecallResults = [];
     lastRecallInfo = { reminisce: '', named: [] };
     // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
@@ -7428,6 +7438,8 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         lastRecallResults = [...picks.map(item => ({ item, score: 0, why: '', picked: true })), ...lastRecallResults];
         logActivity('recall', `직접 고른 기억 ${picks.length}개를 먼저 넣음`);
     }
+    // v2.8.32: the chat was switched while the search ran: these memories are another story's.
+    if (ctx().getCurrentChatId?.() !== chatId) { lastRecallResults = []; return ''; }
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
     return text;
@@ -10114,13 +10126,18 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         const key = cat === 'relation' ? relationKey(op.key) : String(op.key || '').trim();
         if (!CATEGORIES[cat] || cat === 'note' || !key) continue;
         const existing = find(cat, key);
+        // v2.8.32: the memo notes the newest replies, a compress reads messages from well before
+        // them. What the older stretch says about an entry noted since is how things were then:
+        // it put the old state back over the new one. (Its details are in the summary itself.)
+        const newer = Number.isInteger(atIndex) && (existing?.updatedAt ?? -1) > atIndex;
+        if (newer && kind !== 'learn') continue;
         // v2.8.26: who found out, without rewriting the secret.
         if (kind === 'learn') {
             const known = existing?.knownBy || [];
             const fresh = toList(op.who ?? op.knownBy).filter(n => !known.some(k => normName(k) === normName(n)));
             if (!known.length || !fresh.length || existing.pinned) continue;
             existing.knownBy = [...known, ...fresh];
-            existing.updatedAt = atIndex;
+            if (!newer) existing.updatedAt = atIndex;
             applied++;
             continue;
         }
@@ -10299,6 +10316,13 @@ function undoRemovedLiveTurns({ from = null, beyondOnly = false } = {}) {
     const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     let restored = 0;
     for (const turn of gone.slice().reverse()) {
+        // v2.8.32: a later change that stays remembers what was there before it. That was this
+        // turn's wording; without this, taking the later change back too brought it in again.
+        const later = memory.liveTurns.slice(memory.liveTurns.indexOf(turn) + 1).filter(t => staying.includes(t));
+        for (const [k, prev] of Object.entries(turn.before.entries)) {
+            for (const t of later) if (k in t.before.entries && same(t.before.entries[k], turn.after.entries[k])) t.before.entries[k] = structuredClone(prev);
+        }
+        for (const t of later) if (same(t.before.scene, turn.after.scene)) t.before.scene = structuredClone(turn.before.scene);
         for (const [k, prev] of Object.entries(turn.before.entries)) {
             const entries = memory.ledger.entries;
             const idx = entries.findIndex(x => ledgerKey(x.cat, x.key) === k);
@@ -10451,8 +10475,26 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
     for (let b = 0; b < batches.length; b++) {
         batches[b].from = b === 0 ? start : batches[b - 1].to + 1;
         batches[b].to = b < batches.length - 1 ? batches[b + 1].from - 1 : end;
+        rememberMessages(batches[b]);
     }
     return batches;
+}
+
+// v2.8.32: a summary takes a while, and messages can be deleted meanwhile. The numbers of the
+// stretch then point at other messages: those were marked as summarized and hidden unread.
+function rememberMessages(batch) {
+    const { chat } = ctx();
+    Object.defineProperty(batch, 'read', { value: batch.indices.map(i => ({ msg: chat[i], mes: chat[i]?.mes })), enumerable: false, configurable: true });
+    return batch;
+}
+
+function batchMoved(batch) {
+    const { chat } = ctx();
+    return !!batch.read?.some((x, k) => { const now = chat[batch.indices[k]]; return !now || (now !== x.msg && now.mes !== x.mes); });
+}
+
+function noteBatchMoved() {
+    toastr.info('요약하는 동안 메시지가 지워져서 번호가 바뀌었어요. 엉뚱한 메시지를 숨기지 않게 이번 요약은 넣지 않았어요. 한 번 더 누르면 새 번호로 다시 해요.', APP_NAME, { timeOut: 9000 });
 }
 
 function toList(value) {
@@ -10897,10 +10939,12 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     if (!auto && !skipGaps) {
         const gaps = summaryGaps(getMemory(false));
         if (gaps.length) {
+            const gapChat = ctx().getCurrentChatId();
             const fill = await lmConfirm('요약이 빠진 구간',
                 `중간에 요약이 빠진 구간이 있어요: ${gapLabel(gaps)}. 기억을 지웠을 때 생겨요.<br><br>이 구간을 먼저 다시 요약할까요?`,
                 { okButton: '빈 구간 먼저 요약', cancelButton: '뒤쪽만 압축' });
             if (fill) {
+                if (blockedAfterAsk(gapChat)) return;
                 await runFillGaps({ asked: true });
                 if (summaryGaps(getMemory(false)).length) return;
             }
@@ -11012,6 +11056,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             return left > 45000 ? ` · 약 ${Math.max(1, Math.round(left / 60000))}분 남음` : left > 0 ? ' · 곧 끝나요' : '';
         };
         let stopRun = false;
+        let moved = false;
         for (let w = 0; w < batches.length && !stopRun;) {
             if (abortController.signal.aborted || !stillSameChat(chatId)) break;
             const wave = batches.slice(w, w + par);
@@ -11021,6 +11066,9 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 ? `요약 중 ${done + 1}~${done + wave.length}/${batches.length} (#${wave[0].from}~#${lastOf.to})${eta()}`
                 : `요약 중 ${done + 1}/${batches.length} (#${wave[0].from}~#${wave[0].to})${eta()}`);
             const memory = getMemory(true);
+            let cursorNow = memory.cursor;
+            const changed = (batch) => memory.cursor !== cursorNow || batchMoved(batch);
+            if (wave.some(batchMoved)) { moved = true; break; }
             const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
             const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
             // Fact sheet keys and hooks the earlier answers of this wave changed: the later
@@ -11062,6 +11110,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                     if (stop) { stopRun = true; break; }
                 }
                 if (!stillSameChat(chatId)) { stopRun = true; break; }
+                if (changed(batch)) { moved = true; stopRun = true; break; }
                 const { node, ops, events, voices, hooks, changes } = summary;
                 markStarredNode(node, batch);
                 pushHistory(memory, `압축 #${batch.from}-#${batch.to}`);
@@ -11108,7 +11157,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
                 recordSummaryTurn(memory, episodeId, batch.to, ops, ledgerBefore, hooksBefore);
                 dropLostQuotes(memory, batch.to);
                 if (s.voiceEnabled) applyVoices(memory, voices, batch, episodeId);
-                memory.cursor = batch.to;
+                memory.cursor = cursorNow = batch.to;
                 tagMessages(rangeIndices(batch.from, batch.to), episodeId);
                 memory.timeline[memory.timeline.length - 1].msgCount = batch.to - batch.from + 1;
                 if (s.hideSummarized) {
@@ -11134,6 +11183,10 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             updateStatus();
             if (s.autoCompact && !stopRun) await compactInternal(chatId, { force: false });
             await sleep(0);
+        }
+        if (moved) {
+            logActivity(auto ? 'auto' : 'compress', '요약하는 동안 메시지가 지워져서 그 구간은 넣지 않았어요. 다음 압축 때 다시 요약해요', 'warn');
+            if (!auto) noteBatchMoved();
         }
         if (done) {
             if (!auto) toastr.success(`${done}개 구간을 기억에 저장했습니다.`);
@@ -11179,7 +11232,6 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         busy = false;
         abortController = null;
         compressIsAuto = false;
-        runPendingTurn();
         setBusyUI(false);
         setProgress('');
         refreshInjection();
@@ -11333,6 +11385,7 @@ async function runFillGaps({ asked = false } = {}) {
             let summary = await summarizeBatch(memory, batch);
             summary = await verifyAfterSummary(memory, batch, summary);
             if (!stillSameChat(chatId) || getMemory(false) !== memory) break;
+            if (batchMoved(batch)) { noteBatchMoved(); break; }
             const { node, events, changes } = summary;
             markStarredNode(node, batch);
             pushHistory(memory, `빈 구간 요약 #${batch.from}-#${batch.to}`);
@@ -11407,6 +11460,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
     const batch = { from: indices[0], to: indices[indices.length - 1], lines, indices: used, notes }; // one number per line
+    rememberMessages(batch);
     // v2.8.7: only the newest memory may update the fact sheet, scene and foreshadowing. An older
     // stretch describes how things were back then (strangers, the first place they met), and
     // writing that over the present turned a married couple back into strangers. This is what
@@ -11432,6 +11486,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
         }
         const { node: fresh, ops, events, hooks, changes } = summary;
         if (!stillSameChat(chatId)) return;
+        if (batchMoved(batch) || !memory.timeline.includes(node)) return noteBatchMoved();
         // v2.8.30: half an answer does not replace the summary there is.
         if (fresh.cutOff) {
             toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
@@ -11560,7 +11615,9 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     const memNow = getMemory(false);
     const every = Math.max(1, Number(s.liveEvery) || 1);
     const sinceState = memNow ? repliesSince(memoAt(memNow), messageId) : 0;
-    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor() && (every <= 1 || doCheck || sinceState >= every);
+    const doState = !recheck && s.liveStateUpdate && !!memNow && memNow.cursor >= 0 && !bgRunningFor()
+        // v2.8.32: newer replies have been noted already; an older one must not write over them.
+        && messageId >= memoAt(memNow) && (every <= 1 || doCheck || sinceState >= every);
     // A request that never came back used to leave the check "running" forever, so no later
     // reply was ever checked. Give up on it after the timeout.
     if (turnBusy && Date.now() - turnStartedAt > TURN_TIMEOUT_MS + 10000) turnBusy = false;
@@ -12026,11 +12083,16 @@ function decorateAll() {
 
 // v2.2.0: one way in for "꼭 기억할 것", from a message, a summary, a recalled note or typed in.
 // The same text twice is kept once.
+function findMustRemember(memory, text) {
+    const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const value = norm(String(text ?? '').trim().slice(0, 1500));
+    return value ? memory?.ledger?.entries.find(e => e.cat === 'note' && norm(e.value) === value) : undefined;
+}
+
 function addMustRemember(memory, text, { key = '', at = null } = {}) {
     const value = String(text ?? '').trim().slice(0, 1500);
     if (!value || !memory?.ledger) return null;
-    const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
-    const dup = memory.ledger.entries.find(e => e.cat === 'note' && norm(e.value) === norm(value));
+    const dup = findMustRemember(memory, value);
     if (dup) return { entry: dup, dup: true };
     const where = Number.isInteger(at) && at >= 0 ? at : Math.max(0, (ctx().chat?.length || 1) - 1);
     const entry = { id: newId(), cat: 'note', key: String(key || `메모 #${where}`).slice(0, 80), value, importance: 5, pinned: true, status: 'open', updatedAt: where, knownBy: [], due: '' };
@@ -12042,13 +12104,14 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
     if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return false; }
     if (busy) { toastr.warning('코끼리가 작업 중이에요. 끝난 뒤에 다시 넣어 주세요.', APP_NAME); return false; }
     const memory = getMemory(true);
-    pushHistory(memory, label);
-    const out = addMustRemember(memory, text, { key, at });
-    if (!out || out.dup) {
-        memory.history.pop();
-        if (out?.dup) toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
+    // Looked at first: taking a new undo step can push the oldest one out for good (v2.8.32).
+    const dup = !!findMustRemember(memory, text);
+    if (dup || !String(text ?? '').trim()) {
+        if (dup) toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME);
         return false;
     }
+    pushHistory(memory, label);
+    const out = addMustRemember(memory, text, { key, at });
     await ctx().saveMetadata();
     refreshInjection();
     updateStatus();
@@ -12080,9 +12143,9 @@ async function pinMessage(id) {
     const text = String(value ?? '').trim();
     if (!text || blockedAfterAsk(chatId)) return;
     const memory = getMemory(true);
+    if (findMustRemember(memory, text)) { toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME); return; }
     pushHistory(memory, '기억에 새기기');
-    const added = addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
-    if (added?.dup) { memory.history.pop(); toastr.info('이미 "꼭 기억할 것"에 있는 내용이에요.', APP_NAME); return; }
+    addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
     memory.events.push({ id: newId(), from: id, to: id, episodeId: null, text, characters: msg.name ? [msg.name] : [], place: '', items: [], keywords: [], when: '', importance: 5 });
     await c.saveMetadata();
     refreshInjection();
@@ -12236,15 +12299,19 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     const memory = getMemory(false);
     const lf = store();
     if (!memory || !lf) return false;
-    const list = (await lf.getItem(backupKey())) || [];
+    // v2.8.32: the chat can be switched while the browser store answers. The key was asked for
+    // again then, and one chat's list was written over the other's.
+    const where = backupKey();
     const { history, ...data } = memory;
+    const copy = structuredClone(data);
+    const list = (await lf.getItem(where)) || [];
     const kept = list.filter(b => b.keep).length;
     // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
     const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
-    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: structuredClone(data) };
+    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
     if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
     list.push(item);
-    await lf.setItem(backupKey(), trimBackups(list));
+    await lf.setItem(where, trimBackups(list));
     followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
     return item.keep ? 'kept' : true;
 }
@@ -12252,12 +12319,13 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
 async function setBackupKeep(at, keep) {
     const lf = store();
     if (!lf) return false;
-    const list = (await lf.getItem(backupKey())) || [];
+    const where = backupKey();
+    const list = (await lf.getItem(where)) || [];
     const item = list.find(b => b.at === at);
     if (!item) return false;
     if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
     if (keep) item.keep = true; else delete item.keep;
-    await lf.setItem(backupKey(), trimBackups(list));
+    await lf.setItem(where, trimBackups(list));
     return true;
 }
 
@@ -12776,7 +12844,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.31';
+const EXT_VERSION = '2.8.32';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -13696,6 +13764,8 @@ summary:
         .map(n => `<episode importance="${n.importance}"${n.starred ? ' marked_important="yes"' : ''} messages="#${n.from}-#${n.to}" title="${esc(n.title)}">\n${n.text}\n</episode>`)
         .join('\n\n');
     const out = await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'chapter' });
+    // v2.8.32: their messages were deleted (or the last summary rewound) while the model wrote.
+    if (run.some(n => !memory.timeline.includes(n))) return false;
     const parsed = parseNodeBlock(extractTag(out, 'chapter'));
     if (!parsed) throw new Error('챕터 병합 응답을 해석하지 못했습니다.');
     const chapterId = newId();
@@ -13766,6 +13836,7 @@ Reply with exactly this block and nothing else:
     ].join('\n\n');
     const part = (extractTag(await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'saga' }), 'saga') || '').trim();
     if (!part) throw new Error('지금까지의 이야기에 덧붙일 단락을 해석하지 못했습니다.');
+    if (run.some(n => !memory.timeline.includes(n))) return false;
     const runIds = run.map(n => n.id);
     for (const n of run) archiveNode(memory, n, 'timeline', SAGA_OWNER);
     retagOwners(runIds, SAGA_OWNER);
@@ -13851,6 +13922,7 @@ async function condenseLedger(memory, forced = null, { again = false } = {}) {
     const s = getSettings();
     const limit = forced ?? Math.floor(s.memoryBudget * 0.4);
     if (estTokens(ledgerText(memory.ledger)) <= limit) return false;
+    const sent = new Map();
     const picks = memory.ledger.entries
         // Items the user wrote or fixed by hand keep their words, as in every other clean-up step (v2.8.7).
         .filter(e => !e.pinned && !e.manual && e.cat !== 'note' && (Number(e.shortened) || 0) < (again ? 2 : 1) && e.status !== 'closed' && estTokens(e.value) > (again ? 30 : 45))
@@ -13861,13 +13933,15 @@ async function condenseLedger(memory, forced = null, { again = false } = {}) {
 
 Reply with one block per entry, using the same id, and nothing else:
 <entry id="ID">shortened value</entry>`;
+    for (const e of picks) sent.set(e, e.value);
     const user = picks.map(e => `<entry id="${e.id}" key="${esc(e.key)}">\n${e.value}\n</entry>`).join('\n\n');
     const out = await callModel(compactSystemPrompt(task), user, { task: 'tidy', writesMemory: true, expectTag: 'entry' });
     let changed = 0;
     for (const { id, text } of extractAllTags(out, 'entry')) {
         // Only entries that were sent: a model echoing another id must not rewrite it.
         const e = picks.find(x => x.id === id);
-        if (!e || !text || text.length >= e.value.length) continue;
+        // v2.8.32: noted anew while the model shortened the old wording: the new one stays.
+        if (!e || !text || text.length >= e.value.length || e.value !== sent.get(e)) continue;
         e.value = text;
         changed++;
     }
@@ -13970,6 +14044,7 @@ Reply with exactly this block and nothing else:
 <part>
 <the merged part>
 </part>`;
+    const textBefore = memory.saga.text;
     const user = run.map(p => `<part messages="${sagaPartRange(p)}">\n${p.text}\n</part>`).join('\n\n');
     let merged = '';
     try {
@@ -13978,6 +14053,7 @@ Reply with exactly this block and nothing else:
         if (isAuthError?.(err) || String(err?.message) === 'aborted') throw err;
         console.warn(LOG_PREFIX, 'saga merge failed', err);
     }
+    if (memory.saga.text !== textBefore) return false; // its messages were deleted meanwhile
     if (!merged || estTokens(merged) >= size * 0.9) {
         memory.sagaMergeFailed = { len: memory.saga.text.length, n: (memory.sagaMergeFailed?.n || 0) + 1 };
         return false;
@@ -14015,17 +14091,18 @@ Reply with exactly this block and nothing else:
         try {
             condensed = (extractTag(await callModel(compactSystemPrompt(task), part, { task: 'tidy', writesMemory: true, expectTag: 'part' }), 'part') || '').trim();
         } catch (err) {
-            if (isAuthError?.(err)) throw err;
+            if (isAuthError?.(err) || String(err?.message) === 'aborted') throw err;
             console.warn('[elephant] saga part failed', err);
         }
         if (condensed && estTokens(condensed) > goal * 1.4) {
             // The model ignored the limit; ask once more for half the length and keep the shorter one.
             const strict = task.replace(`about ${words} words`, `about ${Math.max(40, Math.round(words / 2))} words`).replace(`at most ${goal} characters`, `at most ${Math.max(100, Math.round(goal / 2))} characters`);
-            const again = (extractTag(await callModel(compactSystemPrompt(strict), part, { task: 'tidy', writesMemory: true, expectTag: 'part' }).catch(() => ''), 'part') || '').trim();
+            const again = (extractTag(await callModel(compactSystemPrompt(strict), part, { task: 'tidy', writesMemory: true, expectTag: 'part' }).catch(err => { if (String(err?.message) === 'aborted') throw err; return ''; }), 'part') || '').trim();
             if (again && again.length < condensed.length) condensed = again;
         }
         out.push(condensed && condensed.length < part.length ? condensed : part);
     }
+    if (memory.saga.text.trim() !== text) return false; // its messages were deleted meanwhile
     const next = out.join('\n\n');
     if (estTokens(next) >= now * 0.95) {
         memory.sagaCondenseFailed = { len: text.length, n: tries + 1 };
@@ -15149,6 +15226,9 @@ async function runUndo() {
     memory.hiddenRanges = listToRanges([...prevHidden].sort((a, b) => a - b));
     fitToChat(memory);
     retagFromRanges(memory);
+    // v2.8.32: the step can be older than a deletion: what the deleted replies told goes again.
+    undoRemovedLiveTurns();
+    marksWithinChat();
     await persistChat();
     refreshInjection();
     updateStatus();
@@ -15267,8 +15347,11 @@ async function runReset({ only = null } = {}) {
     const labels = parts.map(id => RESET_PARTS.find(p => p.id === id)?.label).filter(Boolean);
     if (!parts.includes('summaries')) pushHistory(memory, `초기화: ${labels.join(', ')}`);
     applyReset(memory, parts, { keepHidden });
-    if (parts.includes('summaries')) await purgeVectors();
+    // Saved first: a chat switched while the index is cleared would keep the old memory (v2.8.32).
+    const cleared = parts.includes('summaries') ? purgeVectors() : null;
     await persistChat();
+    await cleared;
+    if (!stillSameChat(chatId)) return;
     refreshInjection();
     updateStatus();
     syncAfter();
@@ -16695,6 +16778,9 @@ function renderLoreList() {
 }
 
 function setBusyUI(isBusy) {
+    // v2.8.32: every job ends here. A reply that came meanwhile is looked at now; after most jobs
+    // (wiki, memory check, clean-up) it used to be left out.
+    if (!isBusy) runPendingTurn();
     const root = document.getElementById('lm_settings');
     if (!root) return;
     root.classList.toggle('lm-busy', isBusy);
@@ -19283,7 +19369,7 @@ async function saveManagerEditsImpl({ root, memory, chatId, opened = null }) {
             const ok = await lmConfirm('지운 구간 다시 요약',
                 `지운 기억이 있던 구간(${gapLabel(gaps)})은 이제 요약 없이 원본만 남아 있어요. 압축은 뒤쪽만 이어서 하기 때문에 이 구간은 저절로 다시 요약되지 않아요.<br><br>지금 다시 요약할까요? 나중에 하려면 기억장 → 타임라인의 '요약 없음' 칸에서 할 수 있어요.`,
                 { okButton: '지금 다시 요약', cancelButton: '나중에' });
-            if (ok) await runFillGaps({ asked: true });
+            if (ok && !blockedAfterAsk(chatId)) await runFillGaps({ asked: true });
         }, 400);
     }
     return true;
@@ -25971,6 +26057,35 @@ function memoryFingerprint(memory) {
     ])));
 }
 
+// v2.8.32: a compress never touches these, and of the cast only what it learned from the story.
+// Putting its result in took back what the user had written there while it ran.
+const BG_UNTOUCHED = ['frame', 'wiki', 'wikiDedupeAt', 'qna', 'evalSet', 'audit', 'merged', 'recallMute', 'cutDeclined'];
+const BG_CAST_FIELDS = ['name', 'core', 'speech', 'self', 'aliases', 'calls', 'endings', 'levels', 'lockSpeech', 'lockCore'];
+
+function castBaseline(memory) {
+    return structuredClone((memory?.cast || []).map(m => ({ id: m.id, ...Object.fromEntries(BG_CAST_FIELDS.map(k => [k, m[k]])) })));
+}
+
+function withMeanwhile(result, current) {
+    const out = structuredClone(result.memory);
+    if (!current) return out;
+    for (const k of BG_UNTOUCHED) if (current[k] !== undefined) out[k] = structuredClone(current[k]);
+    const scene = current.ledger?.scene;
+    if ((scene?.at ?? -1) > (out.ledger?.scene?.at ?? -1)) out.ledger.scene = structuredClone(scene);
+    if (!Array.isArray(result.baseCast)) return out; // stored by an older version
+    const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    const base = new Map(result.baseCast.map(m => [m.id, m]));
+    const now = new Map((current.cast || []).map(m => [m.id, m]));
+    out.cast = (out.cast || []).filter(m => now.has(m.id) || !base.has(m.id));
+    for (const [id, m] of now) {
+        const was = base.get(id);
+        const mine = out.cast.find(x => x.id === id);
+        if (!was) { if (!mine && !castFind(out, m.name)) out.cast.push(structuredClone(m)); continue; }
+        if (mine) for (const k of BG_CAST_FIELDS) if (!same(m[k], was[k])) mine[k] = structuredClone(m[k]);
+    }
+    return out;
+}
+
 function messageHashes(chat, upTo) {
     const out = [];
     for (let i = 0; i <= upTo && i < chat.length; i++) out.push(hashString(String(chat[i]?.mes ?? '')));
@@ -26095,7 +26210,7 @@ async function writeResultToChat(result) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
     }
-    const newMem = structuredClone(result.memory);
+    const newMem = withMeanwhile(result, oldMem);
     delete newMem.history;
     retagMessages(messages, oldMem, newMem);
     header.chat_metadata[META_KEY] = newMem;
@@ -26132,6 +26247,7 @@ function bgSnapshot(job) {
         baseCursor: job.baseCursor,
         baseFp: job.baseFp,
         lastFp: job.lastFp,
+        baseCast: job.baseCast,
         hashes: job.hashes.slice(0, memory.cursor + 1),
         memory: JSON.parse(JSON.stringify(data)),
     };
@@ -26149,6 +26265,8 @@ async function bgKeep(job, { partial }) {
             job.written = result.memory.cursor;
             job.lastFp = memoryFingerprint(result.memory);
             result.lastFp = job.lastFp;
+            // The file now holds what this job learned; only what differs from it is the user's.
+            job.baseCast = result.baseCast = castBaseline(result.memory);
             await bgSave(result);
         }
         // The last stretch was already written by the progress save a moment ago: that is done,
@@ -26244,6 +26362,7 @@ async function runBackgroundJob(entry) {
         ref, label: entry.label, settings: entry.settings, frame, win, errors,
         baseCursor: baseMemory.cursor ?? -1,
         baseFp: memoryFingerprint(baseMemory),
+        baseCast: castBaseline(baseMemory),
         lastFp: null,
         hashes: messageHashes(chat, end),
         target: end,
@@ -26509,7 +26628,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
         if (ctx().getCurrentChatId() !== chatId || busy) return false;
     }
     const before = memory.cursor;
-    await restoreMemory(result.memory, `백그라운드 압축 #${before + 1}-#${cursor}`);
+    await restoreMemory(withMeanwhile(result, memory), `백그라운드 압축 #${before + 1}-#${cursor}`);
     await drop();
     if (bgNotice?.chatId === chatId) bgNotice = null;
     decorateAll();
