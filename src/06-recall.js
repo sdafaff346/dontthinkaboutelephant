@@ -120,6 +120,12 @@ function buildCorpus(memory) {
             const shown = group.map(g => g.show).filter(Boolean).join('\n') || whole;
             const starred = group.some(g => isStarred(chat[g.i]));
             items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: shown.length > s.rawChunkChars ? endAtSentence(shown.slice(0, s.rawChunkChars)) : shown, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
+            // v2.8.35: the rest of long messages. The first item keeps its hash, so it is not indexed again.
+            if (whole.length > s.rawChunkChars) {
+                for (const t of rawTails(group, s.rawChunkChars, Math.max(0, s.rawChunkChars - (whole.length - group.map(g => g.show).filter(Boolean).join('\n').length)))) {
+                    items.push({ hash: hashString(`raw|${t.i}|${t.text}`), kind: 'raw', text: t.text, display: t.text, importance: isStarred(chat[t.i]) ? 5 : 3, from: t.i, to: t.i });
+                }
+            }
             group = [];
         };
         for (let i = 0; i <= rawEnd; i++) {
@@ -1862,8 +1868,9 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     const usedRaw = [];
     // Older summaries have their own small quota and budget, so a long chapter does not push the
     // events and lines out (and the other way round).
-    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) + (reminisce ? 1 : 0) : 0;
-    const nodeBudget = Math.round(Math.max(200, Number(s.relevantNodeBudget) || 1200) * (reminisce ? 1 + REMINISCE_EXTRA : 1));
+    // v2.8.35: allNodes is a look-up, not the prompt. Without layered memory it got no summary at all.
+    const nodeMax = allNodes ? Math.max(2, Math.ceil(maxItems / 2)) : core ? clampInt(s.relevantNodes, 0, 10, 2) + (reminisce ? 1 : 0) : 0;
+    const nodeBudget = allNodes ? Math.max(1200, maxTokens) : Math.round(Math.max(200, Number(s.relevantNodeBudget) || 1200) * (reminisce ? 1 + REMINISCE_EXTRA : 1));
     let nodes = 0;
     let nodeTokens = 0;
     for (const r of ranked) {

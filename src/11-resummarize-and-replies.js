@@ -406,7 +406,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         let past = '';
         if (memory.cursor >= 0 && !memoOnly) {
             try {
-                const { results } = await withTimeout(hybridRecall(memory, [...checkQueries(replyLine), recent.slice(-1)[0] || ''], { topK: 8, budget: 2200, allNodes: true, before: messageId }), s.queryTimeoutMs);
+                const { results } = await withTimeout(hybridRecall(memory, [...checkQueries(replyLine), recent.slice(-1)[0] || ''], { topK: 8, budget: 2200, allNodes: true, before: messageId }), s.queryTimeoutMs + 1000);
                 past = results.map(({ item }) => `- [${rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2)}] ${item.display.replace(/\n+/g, ' / ')}`).join('\n');
             } catch (err) {
                 console.warn(LOG_PREFIX, 'check recall skipped', err);
@@ -423,6 +423,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             // v2.8.4: the scene notes write to the ledger too, so they also get the card and the twist rule.
             doState && card && `<character_card>\nReference only: who the characters are, as the user wrote them.\n${card}\n</character_card>\nIf the new reply suddenly contradicts <character_card> about a character's background, habits, tastes, past or nature (for example by revealing that a trait the card lists was only an act or a lie), do not write it into the ledger as a fact.`,
             `<established_memory>\nSummary of the story up to message #${memory.cursor}. It is older than the recent messages below; where they differ, the recent messages are right.\n${scene ? `Last recorded scene: ${scene}\n\n` : ''}${(memoOnly ? ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, `${recent.join('\n')}\n${replyLine}`) }) : ledgerText(memory.ledger)) || '(empty)'}\n\n${timelineText(memory, { lastN: memoOnly ? 1 : 2 })}\n</established_memory>`,
+            acceptedText(memory),
             past && `<related_earlier_moments>\nOlder excerpts found by search, for background only. Anything later overrides them.\n${past}\n</related_earlier_moments>`,
             doVoice && `<cast>\n${castText(memory, { quotes: true })}\n</cast>`,
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
@@ -437,7 +438,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 .map(i => ({ quote: String(i.quote || '').slice(0, 200), evidence: String(i.evidence || '').slice(0, 300), source: String(i.source || '').slice(0, 40), problem: String(i.problem).slice(0, 400) }));
             const found = issues.length;
             // v2.8.34: only what stood before the reply can back up a warning, not the reply itself.
-            const { sure, unsure } = filterIssues(issues, before, replyLine);
+            const { sure, unsure } = filterIssues(issues.filter(x => !isAccepted(memory, x)), before, replyLine);
             // Without a second look, a warning that could not be backed up is only a maybe.
             let filtered = unsure.map(x => ({ ...x, verdict: 'unsure' }));
             let rechecked = false;

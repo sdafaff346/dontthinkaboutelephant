@@ -39,7 +39,7 @@ Reply with:
 </changes>`;
 
 const FUN_JUDGE = `Each candidate is a sentence to be added to the summary of a scene, with the note it goes into and the original messages around it. Answer two questions for each, from the messages only:
-1. "true": is everything in the sentence shown there: who did or said it, to whom, and how it was taken? "yes" or "no". A joke or lie written down as a fact, a feeling nobody showed, or the wrong person is "no".
+1. "true": is everything in the sentence shown there: who did or said it, to whom, and how it was taken? "yes" or "no". A joke or lie written down as a fact, a feeling nobody showed, or the wrong person is "no". That something happens again or keeps coming back may be shown by "elsewhere in the story" instead.
 2. "known": does the note already say this? "yes" or "no".
 Reply with one item per candidate:
 <verdicts>
@@ -60,6 +60,15 @@ function funInsert(text, after, add) {
     return { find, replace: `${find} ${add}` };
 }
 
+// The sentence of the note that is most like the words the model pointed at. Models often change
+// a word when they copy, and a good moment was then lost without a trace.
+function funAnchor(text, after) {
+    if (!locateWords(text, after).error) return after;
+    const own = splitSentences(text).filter(x => !locateWords(text, x).error);
+    const best = own.map(x => ({ x, score: textOverlap(x, after) })).sort((a, b) => b.score - a.score)[0];
+    return best?.score >= 0.45 ? best.x : after;
+}
+
 // One answer item as an edit of the note, or null when the original messages do not carry it.
 function funItem(memory, node, id, ids, lines, raw) {
     const add = String(raw?.add || '').replace(/\s+/g, ' ').trim();
@@ -76,14 +85,32 @@ function funItem(memory, node, id, ids, lines, raw) {
     }
     const numberOf = (i) => Number(lines[i].match(/^\[#(\d+)/)?.[1] ?? -1);
     const at = hits.find(i => numberOf(i) === told) ?? hits[0];
-    const place = funInsert(node.text, raw.after, add);
+    const place = funInsert(node.text, funAnchor(node.text, raw.after), add);
     if (!place) return null;
     const why = [FUN_KINDS[raw.kind], String(raw.why || '').trim()].filter(Boolean).join(' · ');
     const items = [];
     collectFixes(memory, [{ op: 'episode', id, ...place, type: 'fun', why, src: `#${numberOf(at)}`, quote: raw.quote }], ids, items, { allowNew: false });
     const item = items[0];
     if (!item) return null;
-    return Object.assign(item, { add, node, proof: { at: numberOf(at), where: `#${numberOf(at)}`, text: String(raw.quote).trim() }, around: lines.slice(Math.max(0, at - 2), at + 2).map(l => clipAtBreak(l, 1500)).join('\n') });
+    return Object.assign(item, { add, node, funKind: raw.kind, proof: { at: numberOf(at), where: `#${numberOf(at)}`, text: String(raw.quote).trim() }, around: lines.slice(Math.max(0, at - 2), at + 2).map(l => clipAtBreak(l, 1500)).join('\n') });
+}
+
+// Two parts of one scene, or two looks, can bring the same moment back twice.
+function dropSameFun(items) {
+    items.forEach((x, i) => {
+        if (items.slice(0, i).some(y => !y.drop && y.node === x.node && (y.proof.text === x.proof.text || textOverlap(y.add, x.add) >= 0.6))) x.drop = true;
+    });
+    return items.filter(x => !x.drop);
+}
+
+// "Once again", "for the third time": whether a joke keeps coming back is shown elsewhere in the
+// story, and the judge only saw the lines around it and turned such sentences down.
+async function funElsewhere(memory, items) {
+    for (const x of items) {
+        if (x.funKind !== 'running') continue;
+        const found = await storySearch(memory, [`${x.add} ${x.proof.text}`], { topK: 5, budget: 900 });
+        x.elsewhere = found.filter(y => !(y.from <= x.proof.at && (y.to ?? y.from) >= x.proof.at) && !(y.kind === 'node' && y.nodeId === x.node.id)).map(y => storyLine(y, 400)).join('\n');
+    }
 }
 
 async function judgeFun(items) {
@@ -93,7 +120,7 @@ async function judgeFun(items) {
         setProgress(`찾은 문장이 원래 대화와 맞는지 확인하는 중 (${Math.min(i + group.length, items.length)}/${items.length})`);
         let verdicts = [];
         try {
-            const out = await callModel(FUN_JUDGE, group.map((x, k) => `<candidate n="${k + 1}">\nsentence: ${x.add}\nnote: ${x.node.text}\nmessages:\n${x.around}\n</candidate>`).join('\n\n'), { task: 'tidy', retries: 1 });
+            const out = await callModel(FUN_JUDGE, group.map((x, k) => `<candidate n="${k + 1}">\nsentence: ${x.add}\nnote: ${x.node.text}\nmessages:\n${x.around}${x.elsewhere ? `\nelsewhere in the story:\n${x.elsewhere}` : ''}\n</candidate>`).join('\n\n'), { task: 'tidy', retries: 1 });
             verdicts = [parseJsonLenient(extractTag(out, 'verdicts') || '') || []].flat();
         } catch (err) {
             if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
@@ -114,14 +141,24 @@ function funTargets(memory, { all = false } = {}) {
         .map(x => ({ ...x, pieces: sourcePieces(x.lines) }));
 }
 
+// How much liveliness of the messages is missing from the summary, by simple signs of it.
+const LIVELY_RE = /ㅋㅋ+|ㅎㅎ+|\?!|!\?|[!！]{1,}|농담|장난|놀리|놀려|웃|깜짝|\b(?:haha|lol|laugh\w*|joke\w*|teas\w*|grin\w*|smirk\w*|gasp\w*|startl\w*)|笑|冗談|からか|玩笑|吃惊/gi;
+function flatness({ node, lines }) {
+    const count = (t) => (String(t).match(LIVELY_RE) || []).length;
+    return count(lines.join('\n')) / lines.length / (1 + count(node.text) * 300 / Math.max(300, node.text.length));
+}
+
 async function addFunToSummaries() {
     const memory = fixTarget();
     if (!memory) return false;
+    const old = await reopenFinds('fun', memory);
+    if (old !== undefined) return old;
     const lists = new Map();
     const opt = { count: 10, all: false };
     const picked = () => {
         if (!lists.has(opt.all)) lists.set(opt.all, funTargets(memory, opt));
         const list = lists.get(opt.all);
+        if (opt.flat) return [...list].sort((a, b) => flatness(b) - flatness(a)).slice(0, 10);
         return opt.count ? list.slice(0, opt.count) : list;
     };
     const cost = () => {
@@ -132,7 +169,7 @@ async function addFunToSummaries() {
         return `요약 ${list.length}개 · 모델 호출 약 <b>${calls + Math.max(1, Math.ceil(calls / 6))}번</b> · 약 ${(Math.ceil(tokens * 1.2 / 1000) * 1000).toLocaleString()} 토큰`;
     };
     const onChange = (event) => {
-        if (event.target?.id === 'lm_fun_count') opt.count = Number(event.target.value) || 0;
+        if (event.target?.id === 'lm_fun_count') Object.assign(opt, { count: Number(event.target.value) || 0, flat: event.target.value === 'flat' });
         else if (event.target?.id === 'lm_fun_all') opt.all = event.target.checked;
         else return;
         const box = document.getElementById('lm_fun_cost');
@@ -143,7 +180,7 @@ async function addFunToSummaries() {
     try {
         go = await lmConfirm('요약에 재미 살리기', `<div class="lm-fix-box"><p>요약을 원래 대화와 나란히 읽고, 빠진 <b>농담·티키타카·놀란 순간·남은 긴장</b>을 찾아 한 문장씩 넣어요. 바로 넣지 않고 먼저 보여줘요.</p>
 <p>있던 내용은 지우거나 바꾸지 않고 <b>문장을 더하기만</b> 해요. 원래 대화에 없는 말은 빼요.</p>
-<label class="lm-fun-count" for="lm_fun_count"><span>어디까지 볼까요?</span><select id="lm_fun_count" class="text_pole"><option value="10" selected>최근 요약 10개</option><option value="30">최근 요약 30개</option><option value="0">모든 요약</option></select></label>
+<label class="lm-fun-count" for="lm_fun_count"><span>어디까지 볼까요?</span><select id="lm_fun_count" class="text_pole"><option value="10" selected>최근 요약 10개</option><option value="30">최근 요약 30개</option><option value="flat">재미가 많이 빠진 것 같은 요약 10개</option><option value="0">모든 요약</option></select></label>
 ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type="checkbox" id="lm_fun_all"><span>이미 재미를 챙긴 요약도 다시 보기</span></label>' : ''}
 <p id="lm_fun_cost">${cost()}</p></div>`, { okButton: '찾아보기', cancelButton: '그만두기' });
     } finally {
@@ -172,7 +209,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
                     if (!found) failed.add(node);
                     for (const raw of [found || []].flat().slice(0, FUN_PER_PIECE)) {
                         const item = funItem(memory, node, names.get(node), ids, lines, raw);
-                        if (item) items.push(item);
+                        // What the user left out before is not offered again.
+                        if (item && !(Array.isArray(node.funNo) ? node.funNo : []).some(q => textOverlap(q, item.proof.text) >= 0.6)) items.push(item);
                     }
                 } catch (err) {
                     if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
@@ -185,6 +223,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
         const lanes = taskProfile('tidy') ? clampInt(getSettings().compressParallel, 1, 4, 2) : 1;
         await Promise.all(Array.from({ length: Math.min(lanes, jobs.length) }, worker));
         if (lastError && failed.size === list.length) throw lastError;
+        items.splice(0, items.length, ...dropSameFun(items));
+        await funElsewhere(memory, items);
         await judgeFun(items);
         return true;
     });
@@ -193,6 +233,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
     const settle = () => { for (const x of list) if (!failed.has(x.node)) x.node.fun = 1; };
     const left = items.filter(x => !x.drop).sort((a, b) => memory.timeline.indexOf(a.node) - memory.timeline.indexOf(b.node) || a.proof.at - b.proof.at);
     const notes = failed.size ? [`요약 ${failed.size}개는 읽지 못했어요. 나중에 다시 해 주세요.`] : [];
+    const wrong = items.length - left.length;
+    if (wrong) notes.push(`${wrong}개는 원래 대화와 맞지 않거나 이미 적혀 있어서 뺐어요.`);
     if (!left.length) {
         settle();
         await persistChat();
@@ -205,16 +247,21 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
         // A chapter covers many messages; more than this would bury its plot.
         if (per.get(x.node) > 6) Object.assign(x, { on: false, warn: x.warn || '이 요약에 넣을 문장이 많아서 빼 뒀어요.' });
     }
-    const chosen = await pickFixes(left, notes, `재미를 살릴 문장 ${left.length}개를 찾았어요`);
-    if (!chosen || getMemory(false) !== memory) return false;
-    if (!chosen.length) {
-        settle();
-        await persistChat();
-        return false;
-    }
-    const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
-    // v2.8.30: each goes right behind its sentence, so the latest moment is put in first.
-    const n = await saveFixes(memory, [...chosen].reverse(), '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
-    if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
-    return n > 0;
+    return pickOrKeep('fun', memory, left, notes, `재미를 살릴 문장 ${left.length}개를 찾았어요`, async (chosen, offered) => {
+        if (!chosen || getMemory(false) !== memory) return false;
+        const decline = () => {
+            for (const x of offered) if (!chosen.includes(x) && !x.warn) x.node.funNo = [...(Array.isArray(x.node.funNo) ? x.node.funNo : []), x.proof.text].slice(-20);
+            settle();
+        };
+        if (!chosen.length) {
+            decline();
+            await persistChat();
+            return false;
+        }
+        const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
+        // v2.8.30: each goes right behind its sentence, so the latest moment is put in first.
+        const n = await saveFixes(memory, [...chosen].reverse(), '요약에 재미 살리기', null, () => { decline(); keepMarks(); });
+        if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
+        return n > 0;
+    });
 }

@@ -4981,6 +4981,12 @@ function buildCorpus(memory) {
             const shown = group.map(g => g.show).filter(Boolean).join('\n') || whole;
             const starred = group.some(g => isStarred(chat[g.i]));
             items.push({ hash: hashString(`raw|${group[0].i}|${text}`), kind: 'raw', text, display: shown.length > s.rawChunkChars ? endAtSentence(shown.slice(0, s.rawChunkChars)) : shown, importance: starred ? 5 : 3, from: group[0].i, to: group[group.length - 1].i });
+            // v2.8.35: the rest of long messages. The first item keeps its hash, so it is not indexed again.
+            if (whole.length > s.rawChunkChars) {
+                for (const t of rawTails(group, s.rawChunkChars, Math.max(0, s.rawChunkChars - (whole.length - group.map(g => g.show).filter(Boolean).join('\n').length)))) {
+                    items.push({ hash: hashString(`raw|${t.i}|${t.text}`), kind: 'raw', text: t.text, display: t.text, importance: isStarred(chat[t.i]) ? 5 : 3, from: t.i, to: t.i });
+                }
+            }
             group = [];
         };
         for (let i = 0; i <= rawEnd; i++) {
@@ -6723,8 +6729,9 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
     const usedRaw = [];
     // Older summaries have their own small quota and budget, so a long chapter does not push the
     // events and lines out (and the other way round).
-    const nodeMax = core ? clampInt(s.relevantNodes, 0, 10, 2) + (reminisce ? 1 : 0) : 0;
-    const nodeBudget = Math.round(Math.max(200, Number(s.relevantNodeBudget) || 1200) * (reminisce ? 1 + REMINISCE_EXTRA : 1));
+    // v2.8.35: allNodes is a look-up, not the prompt. Without layered memory it got no summary at all.
+    const nodeMax = allNodes ? Math.max(2, Math.ceil(maxItems / 2)) : core ? clampInt(s.relevantNodes, 0, 10, 2) + (reminisce ? 1 : 0) : 0;
+    const nodeBudget = allNodes ? Math.max(1200, maxTokens) : Math.round(Math.max(200, Number(s.relevantNodeBudget) || 1200) * (reminisce ? 1 + REMINISCE_EXTRA : 1));
     let nodes = 0;
     let nodeTokens = 0;
     for (const r of ranked) {
@@ -6944,6 +6951,58 @@ async function rerankTop(ranked, query, rescore, source = 'voyage') {
     } finally {
         clearTimeout(timer);
     }
+}
+// ---------------------------------------------------------------- looking things up in the whole story (v2.8.35)
+// The recall index was only used for replies. The memory check, 말로 고치기, 재미 살리기 and the
+// warnings each searched by keywords alone, and a Korean request shares no word with notes
+// written in English, so the right place was never even shown to the model.
+// - searched by meaning as well where the index is on, and by keywords always;
+// - a model that lacks something says what (MemR3, arXiv 2512.20237: track the gap, fetch it);
+// - an outdated line next to the right one misleads more than an unrelated one does
+//   (2610.36308), so what is newer is marked as newer.
+
+const indexReady = () => getSettings().recallEnabled && denseAllowed() && !vectorCooling();
+
+// Moments of the story about something, or [] when nothing answers in time.
+async function storySearch(memory, queries, { topK = 6, budget = 1200, before = Infinity } = {}) {
+    const list = [queries].flat().map(q => String(q || '').replace(/\s+/g, ' ').trim().slice(0, 900)).filter(Boolean);
+    if (!list.length) return [];
+    const options = { topK, budget, allNodes: true, before };
+    try {
+        return (await withTimeout(hybridRecall(memory, list, options), getSettings().queryTimeoutMs + 1000)).results.map(r => r.item);
+    } catch {
+        return (await hybridRecall(memory, list, { ...options, useDense: false })).results.map(r => r.item);
+    }
+}
+
+const storyLine = (item, room = 700) => `- [${rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2)}] ${String(item.display || item.text).replace(/\s*\n+\s*/g, ' / ').slice(0, room)}`;
+
+// The summaries and events behind search results.
+function searchedThings(memory, items) {
+    const events = new Map((memory.events || []).filter(e => typeof e?.text === 'string').map(e => [hashString(`ev|${e.id}|${eventEmbedText(e)}`), e]));
+    return items.map(x => (x.kind === 'node' ? memory.timeline.find(n => n.id === x.nodeId) : x.kind === 'event' ? events.get(x.hash) : null)).filter(Boolean);
+}
+
+// The end of long messages. A group of messages was indexed only up to rawChunkChars, so what
+// was said later in a long reply could not be found by any search. shown: the lines without
+// status bars; from: how many characters of them the first item already covers.
+function rawTails(group, size, from) {
+    const out = [];
+    let passed = 0;
+    for (const g of group) {
+        const head = (g.show.match(/^\[#[^\]]*\] [^\n]{0,80}?: /) || [''])[0];
+        const start = Math.max(0, from - passed);
+        passed += g.show.length + (g.show ? 1 : 0);
+        let rest = start ? g.show.slice(start) : g.show;
+        // Begin with a whole sentence where one starts close by.
+        const cut = start ? rest.slice(0, 200).search(/[.!?。！？…]["”’」』)*]*\s/) : -1;
+        if (cut >= 0) rest = rest.slice(cut).replace(/^[.!?。！？…]["”’」』)*]*\s+/, '');
+        for (const piece of rest.trim() ? checkQueries(rest, Math.max(200, size - head.length), Infinity) : []) {
+            if (piece.length < 40) continue;
+            out.push({ i: g.i, text: piece.startsWith(head) && head ? piece : `${head}${piece}` });
+        }
+    }
+    return out;
 }
 // ---------------------------------------------------------------- avoid words
 // Long chats keep handing old wording back to the model: recalled original lines, voice samples
@@ -11770,7 +11829,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
         let past = '';
         if (memory.cursor >= 0 && !memoOnly) {
             try {
-                const { results } = await withTimeout(hybridRecall(memory, [...checkQueries(replyLine), recent.slice(-1)[0] || ''], { topK: 8, budget: 2200, allNodes: true, before: messageId }), s.queryTimeoutMs);
+                const { results } = await withTimeout(hybridRecall(memory, [...checkQueries(replyLine), recent.slice(-1)[0] || ''], { topK: 8, budget: 2200, allNodes: true, before: messageId }), s.queryTimeoutMs + 1000);
                 past = results.map(({ item }) => `- [${rangeLabel(item.from ?? -2, item.to ?? item.from ?? -2)}] ${item.display.replace(/\n+/g, ' / ')}`).join('\n');
             } catch (err) {
                 console.warn(LOG_PREFIX, 'check recall skipped', err);
@@ -11787,6 +11846,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             // v2.8.4: the scene notes write to the ledger too, so they also get the card and the twist rule.
             doState && card && `<character_card>\nReference only: who the characters are, as the user wrote them.\n${card}\n</character_card>\nIf the new reply suddenly contradicts <character_card> about a character's background, habits, tastes, past or nature (for example by revealing that a trait the card lists was only an act or a lie), do not write it into the ledger as a fact.`,
             `<established_memory>\nSummary of the story up to message #${memory.cursor}. It is older than the recent messages below; where they differ, the recent messages are right.\n${scene ? `Last recorded scene: ${scene}\n\n` : ''}${(memoOnly ? ledgerText({ ...memory.ledger, entries: relevantLedgerEntries(memory, `${recent.join('\n')}\n${replyLine}`) }) : ledgerText(memory.ledger)) || '(empty)'}\n\n${timelineText(memory, { lastN: memoOnly ? 1 : 2 })}\n</established_memory>`,
+            acceptedText(memory),
             past && `<related_earlier_moments>\nOlder excerpts found by search, for background only. Anything later overrides them.\n${past}\n</related_earlier_moments>`,
             doVoice && `<cast>\n${castText(memory, { quotes: true })}\n</cast>`,
             recent.length && `<recent_messages>\nMessages #${firstShown}-#${messageId - 1}, right before the new reply, in order. ${omittedFrom >= 0 ? `Messages #${gapStart}-#${omittedFrom} (also after the memory) are not shown; do not report a conflict with the memory that they could explain. ` : 'Every message after the memory is included. '}These are the newest established facts, including small physical details (what someone holds, wears, drinks, where they stand).\n${recent.join('\n\n')}\n</recent_messages>`,
@@ -11801,7 +11861,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
                 .map(i => ({ quote: String(i.quote || '').slice(0, 200), evidence: String(i.evidence || '').slice(0, 300), source: String(i.source || '').slice(0, 40), problem: String(i.problem).slice(0, 400) }));
             const found = issues.length;
             // v2.8.34: only what stood before the reply can back up a warning, not the reply itself.
-            const { sure, unsure } = filterIssues(issues, before, replyLine);
+            const { sure, unsure } = filterIssues(issues.filter(x => !isAccepted(memory, x)), before, replyLine);
             // Without a second look, a warning that could not be backed up is only a maybe.
             let filtered = unsure.map(x => ({ ...x, verdict: 'unsure' }));
             let rechecked = false;
@@ -12029,6 +12089,40 @@ function checkQueries(reply, size = 600, most = 3) {
     return parts.map(x => x.trim()).filter(Boolean).slice(-most);
 }
 
+// When the evidence of a warning was true, or -1 when nothing says.
+function evidenceAt(memory, issue) {
+    const cited = Number(/#(\d+)/.exec(issue.source)?.[1] ?? NaN);
+    if (cited >= 0) return cited;
+    const key = normQuote(issue.evidence);
+    if (key.length < 6) return -1;
+    const entry = memory.ledger.entries.find(e => normQuote(`${e.key}: ${e.value}`).includes(key));
+    return entry?.updatedAt ?? memory.timeline.find(n => normQuote(n.text).includes(key))?.to ?? -1;
+}
+
+// ---- warnings the user said are fine
+// memory.checkOk: [{ q, e, p, at }]. Only the same clash counts: another reply that breaks the
+// same fact in a different way is still reported.
+const CHECK_OK_MAX = 60;
+
+const acceptedList = (memory) => (Array.isArray(memory.checkOk) ? memory.checkOk.filter(o => o && typeof o === 'object') : []);
+
+function acceptIssue(memory, x) {
+    memory.checkOk = [...acceptedList(memory), { q: x.quote, e: x.evidence, p: x.problem, at: ctx().chat.length - 1 }].slice(-CHECK_OK_MAX);
+}
+
+function isAccepted(memory, x) {
+    return acceptedList(memory).some(o => {
+        const [a, b] = [normQuote(o?.e), normQuote(x.evidence)];
+        const sameFact = a.length >= 6 && b.length >= 6 ? a.includes(b) || b.includes(a) || textOverlap(a, b) >= 0.6 : a === b;
+        return sameFact && (textOverlap(o.q, x.quote) >= 0.6 || (textOverlap(o.p, x.problem) >= 0.7 && textOverlap(o.q, x.quote) >= 0.3));
+    });
+}
+
+function acceptedText(memory) {
+    const list = acceptedList(memory).slice(-10).filter(o => o?.p);
+    return list.length ? `<accepted_by_user>\nThe user looked at these earlier warnings and said they are fine. Do not report the same thing again.\n${list.map(o => `- "${o.q}" against "${o.e}": ${o.p}`).join('\n')}\n</accepted_by_user>` : '';
+}
+
 // What the whole story says about one warning: the recall index (events, every summary, the
 // original lines), plus the messages after the memory that did not fit into the check.
 async function warningEvidence(memory, issue, { messageId, gapStart, firstShown }) {
@@ -12039,18 +12133,11 @@ async function warningEvidence(memory, issue, { messageId, gapStart, firstShown 
         const key = `${from}|${text.slice(0, 80)}`;
         if (text.trim() && !found.has(key)) found.set(key, { from, to, text: text.replace(/\s*\n+\s*/g, ' / ').slice(0, 700) });
     };
-    const options = { topK: 5, budget: 1000, allNodes: true, before: messageId };
-    let results = [];
-    try {
-        ({ results } = await withTimeout(hybridRecall(memory, queries, options), getSettings().queryTimeoutMs + 1000));
-    } catch {
-        ({ results } = await hybridRecall(memory, queries, { ...options, useDense: false }));
-    }
-    for (const { item } of results) add(item.from ?? -2, item.to ?? item.from ?? -2, item.display);
+    for (const item of await storySearch(memory, queries, { topK: 5, budget: 1000, before: messageId })) add(item.from ?? -2, item.to ?? item.from ?? -2, item.display);
     const lines = (i) => {
         const m = chat[i];
         if (!m || isQrMessage(m) || (m.is_system && !m.extra?.lm_hidden)) return [];
-        return checkQueries(messageLine(m, i), 500, 20).map((text, k) => ({ hash: `${i}|${k}`, text, from: i }));
+        return checkQueries(messageLine(m, i), 500, 20).map(text => ({ hash: hashString(`chk|${text}`), text, from: i }));
     };
     const unseen = [];
     for (let i = gapStart; i < firstShown; i++) unseen.push(...lines(i));
@@ -12064,7 +12151,8 @@ async function warningEvidence(memory, issue, { messageId, gapStart, firstShown 
             if (best) add(i, i, best.text);
         }
     }
-    return [...found.values()].sort((a, b) => a.from - b.from).map(x => `- [${rangeLabel(x.from, x.to)}] ${x.text}`).join('\n');
+    const known = evidenceAt(memory, issue);
+    return [...found.values()].sort((a, b) => a.from - b.from).map(x => `- [${rangeLabel(x.from, x.to)}${known >= 0 && x.from > known ? ', LATER than the evidence' : ''}] ${x.text}`).join('\n');
 }
 
 function notKorean(text) {
@@ -12084,7 +12172,7 @@ function readVerdict(v) {
 async function doubleCheckIssues(issues, context, signal = null, look = null) {
     const system = `You double-check warnings from a continuity checker for an ongoing interactive story. The checker often makes these mistakes: it trusts an older summary over newer messages, it misses that the recent messages already changed or explained something, it treats new information as a contradiction, it takes a joke, lie, guess, dream, memory or figure of speech literally, or it misreads who did what.
 
-For each numbered warning, look again at the recent messages and at the lines under "found in the story" (a search of the whole story; the number says when, and the newest information wins). Then decide:
+For each numbered warning, look again at the recent messages and at the lines under "found in the story" (a search of the whole story; the number says when, the newest information wins, and a line marked LATER may be what made the evidence outdated). Then decide:
 - "real": the new reply clearly contradicts the latest established state, and nothing explains it.
 - "false": something explains it, the fact has changed since, it is only new information, or it is not really a contradiction.
 - "unsure": you looked, and it could honestly be either. Do not use this for warnings that merely lack support: those are "false".
@@ -12154,7 +12242,7 @@ function checkIssuesHtml(check, { canEdit = false } = {}) {
     const maybe = filtered.filter(x => x.verdict === 'unsure');
     const gone = filtered.filter(x => x.verdict !== 'unsure');
     const sourceLabel = (x) => (x === 'memory' ? '기억' : x === 'cast' ? '캐해' : x);
-    const card = (x) => {
+    const card = (x, own = true) => {
         const t = (k) => esc(x.ko?.[k] || x[k] || '');
         const original = ['quote', 'evidence'].filter(k => x.ko?.[k] && x[k]);
         return `
@@ -12164,13 +12252,14 @@ function checkIssuesHtml(check, { canEdit = false } = {}) {
   ${x.evidence ? `<p class="lm-hint">근거: “${t('evidence')}”${x.source ? ` (${esc(sourceLabel(x.source))})` : ''}</p>` : ''}
   ${x.unverified ? `<p class="lm-hint">${x.unverified === 'quote' ? '답변에서 이 문장을 그대로 찾지 못했어요.' : '근거 문장을 원문에서 그대로 찾지 못했어요.'}</p>` : ''}
   ${x.why ? `<p class="lm-hint">${x.verdict === 'unsure' ? '애매한 이유' : '걸러진 이유'}: ${t('why')}</p>` : ''}
+  ${own ? `<p class="lm-issue-acts"><button type="button" class="lm-chipbtn" data-check-ok="${[...issues, ...filtered].indexOf(x)}">이건 괜찮아요</button><button type="button" class="lm-chipbtn" data-check-fix="${[...issues, ...filtered].indexOf(x)}">기억이 틀렸어요</button></p>` : ''}
   ${original.length ? `<details class="lm-more lm-issue-orig"><summary>원문 보기</summary>${original.map(k => `<p class="lm-hint">${k === 'quote' ? '답변' : '근거'}: “${esc(x[k])}”</p>`).join('')}</details>` : ''}
 </article>`;
     };
-    const cards = (list) => `<div class="lm-results">${list.map(card).join('')}</div>`;
+    const cards = (list, own) => `<div class="lm-results">${list.map(x => card(x, own)).join('')}</div>`;
     const st = check.stats;
     const summary = st?.found ? `<p class="lm-hint">점검 모델이 찾은 경고 ${st.found}개 중 ${st.unverified ? `근거를 그대로 찾지 못한 것 ${st.unverified}개, ` : ''}${st.rechecked ? `재확인에서 걸러진 것 ${st.dropped}개` : '재확인은 하지 않았어요'}${st.maybe ? `, 애매한 것 ${st.maybe}개` : ''} → 남은 경고 ${issues.length}개</p>` : '';
-    return `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>기억과 다른 부분</h3></div><p class="lm-hint lm-pane-intro">코끼리가 기억과 맞지 않는다고 본 곳이에요. 맞지 않으면 직접 고치거나 새로 생성하고, 괜찮으면 경고를 지우세요.${canEdit ? ' <b>직접 수정</b>을 누르면 경고를 잠시 보류하고, 고친 답변을 다시 점검해요.' : ''}</p>${check.edited ? '<p class="lm-hint">직접 수정한 답변을 다시 점검한 결과예요.</p>' : ''}${summary}${untranslated([...issues, ...filtered]).length ? '<p><button type="button" class="lm-chipbtn lm-check-ko">한국어로 보기</button></p>' : ''}${issues.length ? cards(issues) : maybe.length ? '' : '<p class="lm-hint">남은 경고는 없어요.</p>'}${maybe.length ? `<h4 class="lm-check-maybe">애매한 것 ${maybe.length}개</h4><p class="lm-hint">어긋난 건지 확실하지 않아요. 읽어 보고 괜찮으면 그냥 두셔도 돼요.</p>${cards(maybe)}` : ''}${gone.length ? `<details class="lm-more"><summary>걸러진 경고 ${gone.length}개 보기</summary>${cards(gone)}</details>` : ''}</div>`;
+    return `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>기억과 다른 부분</h3></div><p class="lm-hint lm-pane-intro">코끼리가 기억과 맞지 않는다고 본 곳이에요. 맞지 않으면 직접 고치거나 새로 생성하고, 괜찮으면 경고를 지우세요.${canEdit ? ' <b>직접 수정</b>을 누르면 경고를 잠시 보류하고, 고친 답변을 다시 점검해요.' : ''}</p>${check.edited ? '<p class="lm-hint">직접 수정한 답변을 다시 점검한 결과예요.</p>' : ''}${summary}${untranslated([...issues, ...filtered]).length ? '<p><button type="button" class="lm-chipbtn lm-check-ko">한국어로 보기</button></p>' : ''}${issues.length ? cards(issues) : maybe.length ? '' : '<p class="lm-hint">남은 경고는 없어요.</p>'}${issues.length || maybe.length ? '<p class="lm-hint"><b>이건 괜찮아요</b>를 누르면 같은 경고를 다시 띄우지 않아요. 답변이 맞고 기억이 낡았으면 <b>기억이 틀렸어요</b>를 눌러 기억을 고치세요.</p>' : ''}${maybe.length ? `<h4 class="lm-check-maybe">애매한 것 ${maybe.length}개</h4><p class="lm-hint">어긋난 건지 확실하지 않아요. 읽어 보고 괜찮으면 그냥 두셔도 돼요.</p>${cards(maybe)}` : ''}${gone.length ? `<details class="lm-more"><summary>걸러진 경고 ${gone.length}개 보기</summary>${cards(gone, false)}</details>` : ''}</div>`;
 }
 
 async function showCheckIssues(messageId) {
@@ -12187,7 +12276,29 @@ async function showCheckIssues(messageId) {
         applyThemeMode(wrap.firstElementChild);
     };
     draw();
+    // One warning is settled: it leaves the message, and the mark goes with the last one.
+    const settle = async (x) => {
+        for (const list of [issues, filtered]) if (list.includes(x)) list.splice(list.indexOf(x), 1);
+        if (!issues.length && !filtered.some(y => y.verdict === 'unsure')) delete msg.extra.lm_check;
+        decorateMessage(messageId);
+        draw();
+        await c.saveChat();
+    };
     wrap.addEventListener('click', async (event) => {
+        const act = event.target.closest('[data-check-ok], [data-check-fix]');
+        if (act) {
+            const x = [...issues, ...filtered][Number(act.dataset.checkOk ?? act.dataset.checkFix)];
+            const memory = getMemory(false);
+            if (!x || !memory || c.chat[messageId] !== msg) return;
+            if (act.dataset.checkOk !== undefined) {
+                acceptIssue(memory, x);
+                await settle(x);
+                toastr.success('같은 경고는 다시 띄우지 않을게요.', APP_NAME);
+            } else if (await fixMemoryByWords('', { draft: `기억에는 "${x.ko?.evidence || x.evidence || x.ko?.problem || x.problem}"라고 되어 있는데, 지금은 #${messageId} 답변의 "${x.ko?.quote || x.quote}"가 맞아.` })) {
+                await settle(x);
+            }
+            return;
+        }
         const button = event.target.closest('.lm-check-ko');
         if (!button || button.disabled) return;
         button.disabled = true;
@@ -13069,7 +13180,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.34';
+const EXT_VERSION = '2.8.35';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -24531,6 +24642,8 @@ function downloadStoryDoc(memory = getMemory(false)) {
 // - v2.8.29: summaries were only compared with each other, so a summary that was wrong from the
 //   start was never found. They are now read next to the messages they were made from
 //   (sourceParts), once, and again only after they changed (memory.audit.src).
+// - v2.8.35: evidence is searched by meaning too (06-story-search.js), lines written after a note
+//   are marked, and a corrected summary is followed into what was built on it (PACMI, 2610.05732);
 // - what was built on a wrong memory stays behind when only the source is fixed (2608.10502):
 //   confirmed fixes are followed into the other parts in the same run.
 const FIX_KINDS = ['scene', 'set', 'close', 'delete', 'episode', 'saga', 'cast', 'hook', 'event'];
@@ -24952,6 +25065,7 @@ Reply with:
 </changes>
 <note>one short sentence to the user, in Korean: what you changed, or why nothing was changed</note>
 <ask>only when the request can mean two different things and the answer changes the edits: one short question to the user, in Korean. Then return [] in changes. Otherwise leave this tag out.</ask>
+<look>only when something you need is not shown: ids of notes marked "(shortened)" that may say the old thing, and two to five words to search the story for, in the language of the notes and of the messages, separated by commas. You get them and are asked again. Otherwise leave this tag out.</look>
 
 Every item has "why": a few Korean words on why this place changes.
 Operations:
@@ -24964,12 +25078,13 @@ Rules:
 - Use ids and names exactly as they appear in the memory.
 ${FIND_RULES}
 - When text is replaced, keep the language and style of the existing notes and every detail the request does not mention.
+- <found_in_story> holds original messages found by a search. Use them for what really happened when the request points at a scene ("as it was in the story"). Where they differ from the request, the request wins.
 - Never guess. If the memory does not hold what the request is about and it adds nothing new, return [] and say so in <note>.`;
 }
 
 // Everything the request could touch. A long timeline goes in as the notes about the request in
 // full and the rest as one line each.
-function fixMemoryContext(memory, focus = '', wanted = []) {
+function fixMemoryContext(memory, focus = '', wanted = [], near = []) {
     const ids = fixRefs(memory);
     const names = refIds(ids);
     const total = memory.timeline.reduce((n, x) => n + x.text.length, 0);
@@ -24977,7 +25092,7 @@ function fixMemoryContext(memory, focus = '', wanted = []) {
     if (total > FIX_TIMELINE_CHARS) {
         full = new Set();
         let used = 0;
-        const first = [...wanted.map(id => ids.get(id)).filter(x => memory.timeline.includes(x)), ...findAbout(timelineDocs(memory, ids), focus, 40), ...memory.timeline.slice(-3)];
+        const first = [...[...wanted.map(id => ids.get(id)), ...near].filter(x => memory.timeline.includes(x)), ...findAbout(timelineDocs(memory, ids), focus, 40), ...memory.timeline.slice(-3)];
         for (const n of first) {
             if (full.has(n) || used + n.text.length > FIX_TIMELINE_CHARS) continue;
             full.add(n);
@@ -24986,7 +25101,8 @@ function fixMemoryContext(memory, focus = '', wanted = []) {
     }
     const tl = memory.timeline.map(n => (!full || full.has(n) ? fixEpisodeText(n, names.get(n)) : `[${names.get(n)}] ${n.title} (shortened) ${n.text.replace(/\s+/g, ' ').slice(0, 90)}…`));
     const docs = (memory.events || []).filter(e => e?.text).map(e => ({ hash: hashString(`fixev|${e.text}`), text: `${e.text} ${asList(e.keywords).join(' ')} ${asList(e.characters).join(' ')}`, ref: e }));
-    const events = findAbout(docs, focus, 30).map(e => `[${names.get(e)}] ${e.when ? `(${e.when}) ` : ''}${e.text}`);
+    const about = [...wanted.map(id => ids.get(id)), ...near].filter(x => (memory.events || []).includes(x));
+    const events = [...new Set([...about, ...findAbout(docs, focus, 30)])].slice(0, 40).map(e => `[${names.get(e)}] ${e.when ? `(${e.when}) ` : ''}${e.text}`);
     const text = [
         memory.saga?.text && `<story_so_far>\n${memory.saga.text}\n</story_so_far>`,
         tl.length && `<timeline>\n${tl.join('\n\n')}\n</timeline>`,
@@ -25305,6 +25421,31 @@ async function pickFixes(items, notes, title) {
     }
 }
 
+// v2.8.35: closing the list threw away what the model calls had found. The list is kept until the
+// page is reloaded, and offered again before anything new is asked. Text that changed meanwhile
+// is left alone when saving, as always.
+const keptFinds = new Map();
+
+async function pickOrKeep(kind, memory, items, notes, title, finish) {
+    keptFinds.delete(kind);
+    const chosen = await pickFixes(items, notes, title);
+    if (!chosen) keptFinds.set(kind, { memory, items, notes, title, finish });
+    return finish(chosen, items);
+}
+
+// undefined: nothing is waiting, or the user wants a new search.
+async function reopenFinds(kind, memory) {
+    const kept = keptFinds.get(kind);
+    if (!kept) return undefined;
+    keptFinds.delete(kind);
+    if (kept.memory !== memory) return undefined;
+    const here = new Set([...memory.timeline, ...memory.events, ...memory.ledger.entries, ...(memory.cast || []), ...(memory.hooks || [])]);
+    const items = kept.items.filter(x => (!x.fix.target || here.has(x.fix.target)) && (!x.node || here.has(x.node)));
+    if (!items.some(x => !x.held)) return undefined;
+    const again = await lmConfirm('지난번에 찾은 것이 남아 있어요', `<p>아직 고르지 않은 곳이 <b>${items.filter(x => !x.held).length}개</b> 있어요. 다시 여는 데는 토큰이 들지 않아요.</p>`, { okButton: '다시 열기', cancelButton: '새로 찾기' });
+    return again ? pickOrKeep(kind, memory, items, kept.notes, kept.title, kept.finish) : undefined;
+}
+
 // Runs model work with the busy flag, the stop button and the progress line.
 async function runFixJob(title, work) {
     busy = true;
@@ -25332,6 +25473,13 @@ async function saveFixes(memory, chosen, label, before = null, after = null) {
     before?.();
     const n = applyFixes(memory, chosen.map(x => x.fix));
     after?.();
+    if (!n && !before) {
+        // Nothing could be changed, so there is nothing to undo either.
+        if (getSettings().maxUndo > 0) memory.history.pop();
+        await persistChat();
+        toastr.info('그 사이 내용이 바뀌어서 고칠 곳이 남아 있지 않았어요.', label);
+        return 0;
+    }
     memory.rev = (memory.rev || 0) + 1;
     await persistChat();
     refreshInjection();
@@ -25352,11 +25500,11 @@ function fixTarget() {
 
 // ---------------------------------------------------------------- 말로 기억 고치기
 
-async function askFixRequest(question = '', before = '') {
+async function askFixRequest(question = '', before = '', draft = '') {
     const body = question
         ? `<p>${esc(question)}</p><p class="lm-hint">처음 적은 말: ${esc(before)}</p>`
         : '<p>무엇을 어떻게 고칠지 말로 적어 주세요. 여러 개를 한 번에 적어도 돼요.</p><p class="lm-hint">예: 지금은 11월이 아니라 3월이야 · 린은 아직 깡을 믿지 않아 · 반지는 처음부터 미루가 갖고 있었어</p>';
-    return String(await lmInput('말로 기억 고치기', body, '', { rows: 3 }) || '').trim();
+    return String(await lmInput('말로 기억 고치기', body, draft, { rows: draft ? 5 : 3 }) || '').trim();
 }
 
 // One request: find the places, then look once more for the ones that were missed.
@@ -25366,31 +25514,45 @@ async function findWordFixes(memory, request) {
     let focus = request;
     let failed = [];
     let wanted = [];
-    for (let look = 0; look < 2; look++) {
+    let words = [];
+    // A third look only when the model says that something it needs was not shown.
+    for (let look = 0; look < 3; look++) {
         setProgress(look ? '빠뜨린 곳이 있는지 다시 보는 중…' : '고칠 곳을 찾는 중…');
-        const { text, ids } = fixMemoryContext(memory, focus, wanted);
+        const far = indexReady() ? await storySearch(memory, [request, words.join(' '), look ? focus : ''], { topK: 10, budget: 2500 }) : [];
+        const { text, ids } = fixMemoryContext(memory, focus, wanted, searchedThings(memory, far));
+        const story = evidenceFinder(memory, ids).about([request, ...words], far);
         const card = look ? '' : cardReferenceText(request);
         const again = look ? `\n\n<already_found>\n${items.map(x => `- ${fixAsText(x.fix)}`).join('\n') || '(none)'}\n</already_found>${failed.length ? `\n\n<could_not_be_applied>\n${failed.join('\n')}\n</could_not_be_applied>` : ''}\n\nThe edits in <already_found> will be made; do not repeat them. Go through the whole memory once more and return only the places that still say the old thing or follow from it, and corrected versions of what could not be applied. If there are none, return [].` : '';
-        const out = await callModel(fixSystemPrompt(), `${card ? `<character_card>\n${card}\n</character_card>\n\n` : ''}${text}\n\n<request>\n${request}\n</request>${again}`, { task: 'tidy', retries: 1 });
+        const out = await callModel(fixSystemPrompt(), `${card ? `<character_card>\n${card}\n</character_card>\n\n` : ''}${text}${story ? `\n\n<found_in_story>\n${story}\n</found_in_story>` : ''}\n\n<request>\n${request}\n</request>${again}`, { task: 'tidy', retries: 1 });
         const ops = parseFixOps(out);
         const ask = cleanOutput(extractTag(out, 'ask') || '').trim();
-        if (!look) note = cleanOutput(extractTag(out, 'note') || '').trim();
+        const need = String(extractTag(out, 'look') || '').split(/[,，、\n]+/).map(x => x.trim()).filter(x => x && x.length <= 60).slice(0, 12);
+        const found = cleanOutput(extractTag(out, 'note') || '').trim();
+        if (found && (!look || !items.length)) note = found;
         if (!look && !ops?.length && ask) return { ask, items, note };
-        if (!ops && !look) throw new Error('모델 답을 읽지 못했어요. 한 번 더 눌러 주세요.');
-        failed = collectFixes(memory, ops || [], ids, items).failed;
-        if (!items.length && !failed.length) break;
+        if (!ops && !look && !need.length) throw new Error('모델 답을 읽지 못했어요. 한 번 더 눌러 주세요.');
+        // An answer that cannot be read must not hide what could not be placed before it.
+        if (ops) failed = collectFixes(memory, ops, ids, items).failed;
+        const isId = (x) => /^[EVLH]\d+$/i.test(x);
+        const news = need.filter(x => (isId(x) ? !wanted.includes(x.toUpperCase()) : !words.includes(x)));
+        if (look ? !news.length : !items.length && !failed.length && !news.length) break;
         // The old wording leads to the other places that use it.
-        focus = [request, ...items.map(x => [x.fix.target?.key, x.fix.find || x.fix.before, x.fix.replace || x.fix.after].filter(Boolean).join(' ').slice(0, 300))].join('\n');
-        wanted = (ops || []).map(o => String(o.id || '').toUpperCase());
+        words = [...words, ...need.filter(x => !isId(x))].slice(0, 12);
+        focus = [request, ...words, ...items.map(x => [x.fix.target?.key, x.fix.find || x.fix.before, x.fix.replace || x.fix.after].filter(Boolean).join(' ').slice(0, 300))].join('\n');
+        wanted = [...new Set([...need.filter(isId), ...wanted, ...(ops || []).map(o => String(o.id || ''))].map(x => x.toUpperCase()).filter(Boolean))];
     }
     return { items, note, failed: failed.length };
 }
 
-async function fixMemoryByWords(request) {
+async function fixMemoryByWords(request, { draft = '' } = {}) {
     request = String(request || '').trim();
     const memory = fixTarget();
     if (!memory) return false;
-    if (!request) request = await askFixRequest();
+    if (!request && !draft) {
+        const old = await reopenFinds('words', memory);
+        if (old !== undefined) return old;
+    }
+    if (!request) request = await askFixRequest('', '', draft);
     if (!request) return false;
     let found = null;
     for (let turn = 0; turn < 3; turn++) {
@@ -25412,13 +25574,13 @@ async function fixMemoryByWords(request) {
     const stale = staleness(memory).stale;
     if (stale) for (const x of items) if (x.fix.kind === 'scene') x.line += '<br>장면의 오래된 나머지 칸은 비워요 (다음 자동 메모 때 다시 채워요)';
     const notes = [note, found.failed ? `${found.failed}곳은 위치를 정확히 찾지 못해서 뺐어요.` : ''].filter(Boolean);
-    const chosen = await pickFixes(items, notes, `이렇게 고칠까요? (${items.length}곳)`);
-    if (!chosen?.length) return false;
-    const n = await saveFixes(memory, chosen, '말로 기억 고치기', () => {
-        if (stale && chosen.some(x => x.fix.kind === 'scene')) memory.ledger.scene = emptyMemory().ledger.scene;
+    return pickOrKeep('words', memory, items, notes, `이렇게 고칠까요? (${items.length}곳)`, async (chosen) => {
+        if (!chosen?.length) return false;
+        const clear = stale && chosen.some(x => x.fix.kind === 'scene');
+        const n = await saveFixes(memory, chosen, '말로 기억 고치기', clear ? () => { memory.ledger.scene = emptyMemory().ledger.scene; } : null);
+        if (n) logActivity('edit', `말로 고치기: ${request.slice(0, 60)} · ${n}곳`);
+        return n > 0;
     });
-    if (n) logActivity('edit', `말로 고치기: ${request.slice(0, 60)} · ${n}곳`);
-    return n > 0;
 }
 
 // ---------------------------------------------------------------- 기억 점검해서 고치기
@@ -25496,6 +25658,25 @@ function evidenceFinder(memory, ids) {
     };
 
     return {
+        // What the index finds by meaning. Asked for before of(), which cannot wait.
+        async reach(list) {
+            if (!indexReady()) return;
+            for (let i = 0; i < list.length; i += 4) {
+                await Promise.all(list.slice(i, i + 4).map(async x => {
+                    const t = x.fix.target;
+                    const found = await storySearch(memory, [query(x), asList(x.look).join(' ')], { topK: 5 });
+                    x.far = found.filter(y => !(y.kind === 'node' && y.nodeId === t?.id) && !(y.kind === 'event' && t?.text && y.display.includes(t.text)));
+                }));
+            }
+        },
+        // Original messages about a request, oldest first.
+        about(words, far = []) {
+            const hits = new Set([...words.flatMap(w => search(passages, w, 5))]);
+            const lines = [...hits].map(p => ({ from: p.ref, text: `- [#${p.ref}] ${who(p.ref)}: ${p.text}` }))
+                .concat(far.filter(y => y.kind === 'raw' && ![...hits].some(p => p.ref >= y.from && p.ref <= y.to)).map(y => ({ from: y.from, text: storyLine(y) })));
+            let used = 0;
+            return lines.filter(l => (used += l.text.length) <= 6000).sort((a, b) => a.from - b.from).map(l => l.text).join('\n');
+        },
         // Where the quoted words really are. null when they are nowhere: the model made them up.
         prove(x) {
             const q = plainText(x.quote);
@@ -25544,11 +25725,12 @@ function evidenceFinder(memory, ids) {
             const things = citedThings(x).filter(y => y !== f.target);
             const summaries = new Set(things.filter(y => memory.timeline.includes(y)));
             if (f.kind !== 'episode') for (const h of search(notes, wide && x.look?.length ? `${x.look.join(' ')} ${q}` : q, wide ? 5 : 2)) summaries.add(h.ref);
-            const lines = [...picked].sort((a, b) => a[0] - b[0]).map(([i, set]) => `#${i} ${who(i)}: ${byMessage.get(i).filter(p => set.has(p)).map(p => p.text).join(' … ')}`);
+            const lines = [...picked].sort((a, b) => a[0] - b[0]).map(([i, set]) => `#${i}${Number.isInteger(since) && since >= 0 && i > since ? ' (after the note was written)' : ''} ${who(i)}: ${byMessage.get(i).filter(p => set.has(p)).map(p => p.text).join(' … ')}`);
             const other = things.filter(y => !memory.timeline.includes(y)).map(y => (y.cat ? fixEntryLine(y, names.get(y)) : `[${names.get(y)}] ${y.text}`));
             return [
                 other.length && `other notes:\n${other.join('\n')}`,
                 summaries.size && `summaries:\n${memory.timeline.filter(n => summaries.has(n)).map(n => fixEpisodeText(n, names.get(n))).join('\n')}`,
+                x.far?.length && `found by meaning:\n${x.far.map(y => storyLine(y, 500)).join('\n')}`,
                 `messages:\n${lines.join('\n') || '(none found)'}`,
             ].filter(Boolean).join('\n');
         },
@@ -25569,7 +25751,7 @@ Answer these questions one by one, each from the evidence and not from the reaso
 2. "fix": is what the change would write true according to the evidence? "yes" or "no". For closing or deleting: is that the right thing to do?
 3. "loses": would the change remove something that is still true and written nowhere else? "yes" or "no".
 When "wrong" is "yes" and "fix" is "no", or it loses something, give "right": the complete text that should stand in place of the new text, in the language of the note.
-When "wrong" is "unknown", give "look": two to five words or names to search the story for.
+When "wrong" is "unknown", give "look": two to five words or names to search the story for, in the language the messages are written in.
 Reply with one item per candidate:
 <verdicts>
 [{"n":1,"wrong":"yes","fix":"yes","loses":"no","src":"#812","quote":"<the words that prove it, copied exactly>"},{"n":2,"wrong":"no","why":"<short Korean sentence>"},{"n":3,"wrong":"unknown","look":["<word>","<word>"]}]
@@ -25610,6 +25792,7 @@ async function verifyFixes(memory, items, ids, finder, onStep) {
         for (let i = 0; i < open.length; i += AUDIT_VERIFY_EACH) groups.push(open.slice(i, i + AUDIT_VERIFY_EACH));
         for (const [g, group] of groups.entries()) {
             onStep(g + 1, groups.length, round);
+            await finder.reach(group);
             const about = (x) => (x.type === 'card' || x.fix.kind === 'cast' ? `${x.fix.before || ''} ${x.fix.after || ''}` : '');
             const list = group.map((x, k) => `<candidate n="${k + 1}">\nchange: ${fixAsText(x.fix)}\n${x.type ? `kind of mistake: ${x.type}\n` : ''}reason given: ${x.why || '-'}\nevidence:\n${finder.of(x, round > 0)}\n</candidate>`).join('\n\n');
             const focus = group.map(about).join(' ').trim();
@@ -25646,7 +25829,7 @@ async function verifyFixes(memory, items, ids, finder, onStep) {
 
 // What follows from the confirmed corrections in parts of the memory that were read on their own.
 async function followFixes(memory, items, ids) {
-    const done = items.filter(x => x.on && !x.drop && !['broken', 'dup', 'when', 'name'].includes(x.type) && ['set', 'cast', 'saga'].includes(x.fix.kind));
+    const done = items.filter(x => x.on && !x.drop && !['broken', 'dup', 'when', 'name', 'missing'].includes(x.type) && ['set', 'cast', 'saga', 'episode', 'event'].includes(x.fix.kind));
     if (!done.length) return [];
     const { text, ids: own } = fixMemoryContext(memory, done.map(x => `${x.fix.target?.key || x.fix.target?.name || ''} ${x.fix.find || x.fix.before || ''} ${x.fix.replace || x.fix.after || ''}`.slice(0, 300)).join('\n'));
     const list = items.filter(x => !x.drop).map(x => `- ${fixAsText(x.fix)}`).join('\n');
@@ -25669,6 +25852,8 @@ function auditCostText(parts, deep) {
 async function auditMemory() {
     const memory = fixTarget();
     if (!memory) return false;
+    const old = await reopenFinds('audit', memory);
+    if (old !== undefined) return old;
     const made = new Map();
     const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key); };
     const srcParts = (o) => once(`source|${o.all}`, () => sourceParts(memory, o));
@@ -25807,28 +25992,29 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
         logActivity('edit', `기억 점검: 고칠 곳 없음 (${parts.length}묶음)`);
         return false;
     }
-    const asked = left.filter(x => !x.held);
-    const chosen = await pickFixes(left, notes, `고칠 곳 ${asked.length}개를 찾았어요`);
-    if (getMemory(false) !== memory) return false;
-    if (!chosen) {
-        // Closed without an answer: these are offered again, the rest stays checked.
-        settle(asked);
-        await persistChat();
-        return false;
-    }
-    const finish = () => {
-        rememberDeclined(memory, asked.filter(x => !chosen.includes(x)));
-        settle();
-    };
-    if (!chosen.length) {
-        finish();
-        await persistChat();
-        toastr.info('고치지 않고 그대로 뒀어요. 같은 곳은 다시 묻지 않아요.', '기억 점검');
-        return false;
-    }
-    const n = await saveFixes(memory, chosen, '기억 점검해서 고치기', null, finish);
-    if (n) logActivity('edit', `기억 점검: ${asked.length}곳 찾음 · ${n}곳 고침 (${parts.length}묶음)`);
-    return n > 0;
+    return pickOrKeep('audit', memory, left, notes, `고칠 곳 ${left.filter(x => !x.held).length}개를 찾았어요`, async (chosen, list) => {
+        const asked = list.filter(x => !x.held);
+        if (getMemory(false) !== memory) return false;
+        if (!chosen) {
+            // Closed without an answer: these are offered again, the rest stays checked.
+            settle(asked);
+            await persistChat();
+            return false;
+        }
+        const finish = () => {
+            rememberDeclined(memory, asked.filter(x => !chosen.includes(x)));
+            settle();
+        };
+        if (!chosen.length) {
+            finish();
+            await persistChat();
+            toastr.info('고치지 않고 그대로 뒀어요. 같은 곳은 다시 묻지 않아요.', '기억 점검');
+            return false;
+        }
+        const n = await saveFixes(memory, chosen, '기억 점검해서 고치기', null, finish);
+        if (n) logActivity('edit', `기억 점검: ${asked.length}곳 찾음 · ${n}곳 고침 (${parts.length}묶음)`);
+        return n > 0;
+    });
 }
 // ---------------------------------------------------------------- keep the fun of the story (v2.8.29)
 // The summary rules ask for neutral, plain facts, so jokes, banter and hanging tension were what
@@ -25871,7 +26057,7 @@ Reply with:
 </changes>`;
 
 const FUN_JUDGE = `Each candidate is a sentence to be added to the summary of a scene, with the note it goes into and the original messages around it. Answer two questions for each, from the messages only:
-1. "true": is everything in the sentence shown there: who did or said it, to whom, and how it was taken? "yes" or "no". A joke or lie written down as a fact, a feeling nobody showed, or the wrong person is "no".
+1. "true": is everything in the sentence shown there: who did or said it, to whom, and how it was taken? "yes" or "no". A joke or lie written down as a fact, a feeling nobody showed, or the wrong person is "no". That something happens again or keeps coming back may be shown by "elsewhere in the story" instead.
 2. "known": does the note already say this? "yes" or "no".
 Reply with one item per candidate:
 <verdicts>
@@ -25892,6 +26078,15 @@ function funInsert(text, after, add) {
     return { find, replace: `${find} ${add}` };
 }
 
+// The sentence of the note that is most like the words the model pointed at. Models often change
+// a word when they copy, and a good moment was then lost without a trace.
+function funAnchor(text, after) {
+    if (!locateWords(text, after).error) return after;
+    const own = splitSentences(text).filter(x => !locateWords(text, x).error);
+    const best = own.map(x => ({ x, score: textOverlap(x, after) })).sort((a, b) => b.score - a.score)[0];
+    return best?.score >= 0.45 ? best.x : after;
+}
+
 // One answer item as an edit of the note, or null when the original messages do not carry it.
 function funItem(memory, node, id, ids, lines, raw) {
     const add = String(raw?.add || '').replace(/\s+/g, ' ').trim();
@@ -25908,14 +26103,32 @@ function funItem(memory, node, id, ids, lines, raw) {
     }
     const numberOf = (i) => Number(lines[i].match(/^\[#(\d+)/)?.[1] ?? -1);
     const at = hits.find(i => numberOf(i) === told) ?? hits[0];
-    const place = funInsert(node.text, raw.after, add);
+    const place = funInsert(node.text, funAnchor(node.text, raw.after), add);
     if (!place) return null;
     const why = [FUN_KINDS[raw.kind], String(raw.why || '').trim()].filter(Boolean).join(' · ');
     const items = [];
     collectFixes(memory, [{ op: 'episode', id, ...place, type: 'fun', why, src: `#${numberOf(at)}`, quote: raw.quote }], ids, items, { allowNew: false });
     const item = items[0];
     if (!item) return null;
-    return Object.assign(item, { add, node, proof: { at: numberOf(at), where: `#${numberOf(at)}`, text: String(raw.quote).trim() }, around: lines.slice(Math.max(0, at - 2), at + 2).map(l => clipAtBreak(l, 1500)).join('\n') });
+    return Object.assign(item, { add, node, funKind: raw.kind, proof: { at: numberOf(at), where: `#${numberOf(at)}`, text: String(raw.quote).trim() }, around: lines.slice(Math.max(0, at - 2), at + 2).map(l => clipAtBreak(l, 1500)).join('\n') });
+}
+
+// Two parts of one scene, or two looks, can bring the same moment back twice.
+function dropSameFun(items) {
+    items.forEach((x, i) => {
+        if (items.slice(0, i).some(y => !y.drop && y.node === x.node && (y.proof.text === x.proof.text || textOverlap(y.add, x.add) >= 0.6))) x.drop = true;
+    });
+    return items.filter(x => !x.drop);
+}
+
+// "Once again", "for the third time": whether a joke keeps coming back is shown elsewhere in the
+// story, and the judge only saw the lines around it and turned such sentences down.
+async function funElsewhere(memory, items) {
+    for (const x of items) {
+        if (x.funKind !== 'running') continue;
+        const found = await storySearch(memory, [`${x.add} ${x.proof.text}`], { topK: 5, budget: 900 });
+        x.elsewhere = found.filter(y => !(y.from <= x.proof.at && (y.to ?? y.from) >= x.proof.at) && !(y.kind === 'node' && y.nodeId === x.node.id)).map(y => storyLine(y, 400)).join('\n');
+    }
 }
 
 async function judgeFun(items) {
@@ -25925,7 +26138,7 @@ async function judgeFun(items) {
         setProgress(`찾은 문장이 원래 대화와 맞는지 확인하는 중 (${Math.min(i + group.length, items.length)}/${items.length})`);
         let verdicts = [];
         try {
-            const out = await callModel(FUN_JUDGE, group.map((x, k) => `<candidate n="${k + 1}">\nsentence: ${x.add}\nnote: ${x.node.text}\nmessages:\n${x.around}\n</candidate>`).join('\n\n'), { task: 'tidy', retries: 1 });
+            const out = await callModel(FUN_JUDGE, group.map((x, k) => `<candidate n="${k + 1}">\nsentence: ${x.add}\nnote: ${x.node.text}\nmessages:\n${x.around}${x.elsewhere ? `\nelsewhere in the story:\n${x.elsewhere}` : ''}\n</candidate>`).join('\n\n'), { task: 'tidy', retries: 1 });
             verdicts = [parseJsonLenient(extractTag(out, 'verdicts') || '') || []].flat();
         } catch (err) {
             if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
@@ -25946,14 +26159,24 @@ function funTargets(memory, { all = false } = {}) {
         .map(x => ({ ...x, pieces: sourcePieces(x.lines) }));
 }
 
+// How much liveliness of the messages is missing from the summary, by simple signs of it.
+const LIVELY_RE = /ㅋㅋ+|ㅎㅎ+|\?!|!\?|[!！]{1,}|농담|장난|놀리|놀려|웃|깜짝|\b(?:haha|lol|laugh\w*|joke\w*|teas\w*|grin\w*|smirk\w*|gasp\w*|startl\w*)|笑|冗談|からか|玩笑|吃惊/gi;
+function flatness({ node, lines }) {
+    const count = (t) => (String(t).match(LIVELY_RE) || []).length;
+    return count(lines.join('\n')) / lines.length / (1 + count(node.text) * 300 / Math.max(300, node.text.length));
+}
+
 async function addFunToSummaries() {
     const memory = fixTarget();
     if (!memory) return false;
+    const old = await reopenFinds('fun', memory);
+    if (old !== undefined) return old;
     const lists = new Map();
     const opt = { count: 10, all: false };
     const picked = () => {
         if (!lists.has(opt.all)) lists.set(opt.all, funTargets(memory, opt));
         const list = lists.get(opt.all);
+        if (opt.flat) return [...list].sort((a, b) => flatness(b) - flatness(a)).slice(0, 10);
         return opt.count ? list.slice(0, opt.count) : list;
     };
     const cost = () => {
@@ -25964,7 +26187,7 @@ async function addFunToSummaries() {
         return `요약 ${list.length}개 · 모델 호출 약 <b>${calls + Math.max(1, Math.ceil(calls / 6))}번</b> · 약 ${(Math.ceil(tokens * 1.2 / 1000) * 1000).toLocaleString()} 토큰`;
     };
     const onChange = (event) => {
-        if (event.target?.id === 'lm_fun_count') opt.count = Number(event.target.value) || 0;
+        if (event.target?.id === 'lm_fun_count') Object.assign(opt, { count: Number(event.target.value) || 0, flat: event.target.value === 'flat' });
         else if (event.target?.id === 'lm_fun_all') opt.all = event.target.checked;
         else return;
         const box = document.getElementById('lm_fun_cost');
@@ -25975,7 +26198,7 @@ async function addFunToSummaries() {
     try {
         go = await lmConfirm('요약에 재미 살리기', `<div class="lm-fix-box"><p>요약을 원래 대화와 나란히 읽고, 빠진 <b>농담·티키타카·놀란 순간·남은 긴장</b>을 찾아 한 문장씩 넣어요. 바로 넣지 않고 먼저 보여줘요.</p>
 <p>있던 내용은 지우거나 바꾸지 않고 <b>문장을 더하기만</b> 해요. 원래 대화에 없는 말은 빼요.</p>
-<label class="lm-fun-count" for="lm_fun_count"><span>어디까지 볼까요?</span><select id="lm_fun_count" class="text_pole"><option value="10" selected>최근 요약 10개</option><option value="30">최근 요약 30개</option><option value="0">모든 요약</option></select></label>
+<label class="lm-fun-count" for="lm_fun_count"><span>어디까지 볼까요?</span><select id="lm_fun_count" class="text_pole"><option value="10" selected>최근 요약 10개</option><option value="30">최근 요약 30개</option><option value="flat">재미가 많이 빠진 것 같은 요약 10개</option><option value="0">모든 요약</option></select></label>
 ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type="checkbox" id="lm_fun_all"><span>이미 재미를 챙긴 요약도 다시 보기</span></label>' : ''}
 <p id="lm_fun_cost">${cost()}</p></div>`, { okButton: '찾아보기', cancelButton: '그만두기' });
     } finally {
@@ -26004,7 +26227,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
                     if (!found) failed.add(node);
                     for (const raw of [found || []].flat().slice(0, FUN_PER_PIECE)) {
                         const item = funItem(memory, node, names.get(node), ids, lines, raw);
-                        if (item) items.push(item);
+                        // What the user left out before is not offered again.
+                        if (item && !(Array.isArray(node.funNo) ? node.funNo : []).some(q => textOverlap(q, item.proof.text) >= 0.6)) items.push(item);
                     }
                 } catch (err) {
                     if (String(err?.message) === 'aborted' || abortController?.signal.aborted) throw err;
@@ -26017,6 +26241,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
         const lanes = taskProfile('tidy') ? clampInt(getSettings().compressParallel, 1, 4, 2) : 1;
         await Promise.all(Array.from({ length: Math.min(lanes, jobs.length) }, worker));
         if (lastError && failed.size === list.length) throw lastError;
+        items.splice(0, items.length, ...dropSameFun(items));
+        await funElsewhere(memory, items);
         await judgeFun(items);
         return true;
     });
@@ -26025,6 +26251,8 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
     const settle = () => { for (const x of list) if (!failed.has(x.node)) x.node.fun = 1; };
     const left = items.filter(x => !x.drop).sort((a, b) => memory.timeline.indexOf(a.node) - memory.timeline.indexOf(b.node) || a.proof.at - b.proof.at);
     const notes = failed.size ? [`요약 ${failed.size}개는 읽지 못했어요. 나중에 다시 해 주세요.`] : [];
+    const wrong = items.length - left.length;
+    if (wrong) notes.push(`${wrong}개는 원래 대화와 맞지 않거나 이미 적혀 있어서 뺐어요.`);
     if (!left.length) {
         settle();
         await persistChat();
@@ -26037,18 +26265,23 @@ ${memory.timeline.some(n => n.fun) ? '<label class="checkbox_label"><input type=
         // A chapter covers many messages; more than this would bury its plot.
         if (per.get(x.node) > 6) Object.assign(x, { on: false, warn: x.warn || '이 요약에 넣을 문장이 많아서 빼 뒀어요.' });
     }
-    const chosen = await pickFixes(left, notes, `재미를 살릴 문장 ${left.length}개를 찾았어요`);
-    if (!chosen || getMemory(false) !== memory) return false;
-    if (!chosen.length) {
-        settle();
-        await persistChat();
-        return false;
-    }
-    const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
-    // v2.8.30: each goes right behind its sentence, so the latest moment is put in first.
-    const n = await saveFixes(memory, [...chosen].reverse(), '요약에 재미 살리기', null, () => { settle(); keepMarks(); });
-    if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
-    return n > 0;
+    return pickOrKeep('fun', memory, left, notes, `재미를 살릴 문장 ${left.length}개를 찾았어요`, async (chosen, offered) => {
+        if (!chosen || getMemory(false) !== memory) return false;
+        const decline = () => {
+            for (const x of offered) if (!chosen.includes(x) && !x.warn) x.node.funNo = [...(Array.isArray(x.node.funNo) ? x.node.funNo : []), x.proof.text].slice(-20);
+            settle();
+        };
+        if (!chosen.length) {
+            decline();
+            await persistChat();
+            return false;
+        }
+        const keepMarks = holdAuditMarks(memory, chosen.map(x => x.node));
+        // v2.8.30: each goes right behind its sentence, so the latest moment is put in first.
+        const n = await saveFixes(memory, [...chosen].reverse(), '요약에 재미 살리기', null, () => { decline(); keepMarks(); });
+        if (n) logActivity('edit', `재미 살리기: 문장 ${n}개를 넣음 (요약 ${list.length}개)`);
+        return n > 0;
+    });
 }
 // ---------------------------------------------------------------- away recap (v2.6.0)
 // Coming back to a chat after a day or more, the user has often forgotten where the story was.

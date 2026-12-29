@@ -24,6 +24,8 @@
 // - v2.8.29: summaries were only compared with each other, so a summary that was wrong from the
 //   start was never found. They are now read next to the messages they were made from
 //   (sourceParts), once, and again only after they changed (memory.audit.src).
+// - v2.8.35: evidence is searched by meaning too (06-story-search.js), lines written after a note
+//   are marked, and a corrected summary is followed into what was built on it (PACMI, 2610.05732);
 // - what was built on a wrong memory stays behind when only the source is fixed (2608.10502):
 //   confirmed fixes are followed into the other parts in the same run.
 const FIX_KINDS = ['scene', 'set', 'close', 'delete', 'episode', 'saga', 'cast', 'hook', 'event'];
@@ -445,6 +447,7 @@ Reply with:
 </changes>
 <note>one short sentence to the user, in Korean: what you changed, or why nothing was changed</note>
 <ask>only when the request can mean two different things and the answer changes the edits: one short question to the user, in Korean. Then return [] in changes. Otherwise leave this tag out.</ask>
+<look>only when something you need is not shown: ids of notes marked "(shortened)" that may say the old thing, and two to five words to search the story for, in the language of the notes and of the messages, separated by commas. You get them and are asked again. Otherwise leave this tag out.</look>
 
 Every item has "why": a few Korean words on why this place changes.
 Operations:
@@ -457,12 +460,13 @@ Rules:
 - Use ids and names exactly as they appear in the memory.
 ${FIND_RULES}
 - When text is replaced, keep the language and style of the existing notes and every detail the request does not mention.
+- <found_in_story> holds original messages found by a search. Use them for what really happened when the request points at a scene ("as it was in the story"). Where they differ from the request, the request wins.
 - Never guess. If the memory does not hold what the request is about and it adds nothing new, return [] and say so in <note>.`;
 }
 
 // Everything the request could touch. A long timeline goes in as the notes about the request in
 // full and the rest as one line each.
-function fixMemoryContext(memory, focus = '', wanted = []) {
+function fixMemoryContext(memory, focus = '', wanted = [], near = []) {
     const ids = fixRefs(memory);
     const names = refIds(ids);
     const total = memory.timeline.reduce((n, x) => n + x.text.length, 0);
@@ -470,7 +474,7 @@ function fixMemoryContext(memory, focus = '', wanted = []) {
     if (total > FIX_TIMELINE_CHARS) {
         full = new Set();
         let used = 0;
-        const first = [...wanted.map(id => ids.get(id)).filter(x => memory.timeline.includes(x)), ...findAbout(timelineDocs(memory, ids), focus, 40), ...memory.timeline.slice(-3)];
+        const first = [...[...wanted.map(id => ids.get(id)), ...near].filter(x => memory.timeline.includes(x)), ...findAbout(timelineDocs(memory, ids), focus, 40), ...memory.timeline.slice(-3)];
         for (const n of first) {
             if (full.has(n) || used + n.text.length > FIX_TIMELINE_CHARS) continue;
             full.add(n);
@@ -479,7 +483,8 @@ function fixMemoryContext(memory, focus = '', wanted = []) {
     }
     const tl = memory.timeline.map(n => (!full || full.has(n) ? fixEpisodeText(n, names.get(n)) : `[${names.get(n)}] ${n.title} (shortened) ${n.text.replace(/\s+/g, ' ').slice(0, 90)}…`));
     const docs = (memory.events || []).filter(e => e?.text).map(e => ({ hash: hashString(`fixev|${e.text}`), text: `${e.text} ${asList(e.keywords).join(' ')} ${asList(e.characters).join(' ')}`, ref: e }));
-    const events = findAbout(docs, focus, 30).map(e => `[${names.get(e)}] ${e.when ? `(${e.when}) ` : ''}${e.text}`);
+    const about = [...wanted.map(id => ids.get(id)), ...near].filter(x => (memory.events || []).includes(x));
+    const events = [...new Set([...about, ...findAbout(docs, focus, 30)])].slice(0, 40).map(e => `[${names.get(e)}] ${e.when ? `(${e.when}) ` : ''}${e.text}`);
     const text = [
         memory.saga?.text && `<story_so_far>\n${memory.saga.text}\n</story_so_far>`,
         tl.length && `<timeline>\n${tl.join('\n\n')}\n</timeline>`,
@@ -798,6 +803,31 @@ async function pickFixes(items, notes, title) {
     }
 }
 
+// v2.8.35: closing the list threw away what the model calls had found. The list is kept until the
+// page is reloaded, and offered again before anything new is asked. Text that changed meanwhile
+// is left alone when saving, as always.
+const keptFinds = new Map();
+
+async function pickOrKeep(kind, memory, items, notes, title, finish) {
+    keptFinds.delete(kind);
+    const chosen = await pickFixes(items, notes, title);
+    if (!chosen) keptFinds.set(kind, { memory, items, notes, title, finish });
+    return finish(chosen, items);
+}
+
+// undefined: nothing is waiting, or the user wants a new search.
+async function reopenFinds(kind, memory) {
+    const kept = keptFinds.get(kind);
+    if (!kept) return undefined;
+    keptFinds.delete(kind);
+    if (kept.memory !== memory) return undefined;
+    const here = new Set([...memory.timeline, ...memory.events, ...memory.ledger.entries, ...(memory.cast || []), ...(memory.hooks || [])]);
+    const items = kept.items.filter(x => (!x.fix.target || here.has(x.fix.target)) && (!x.node || here.has(x.node)));
+    if (!items.some(x => !x.held)) return undefined;
+    const again = await lmConfirm('지난번에 찾은 것이 남아 있어요', `<p>아직 고르지 않은 곳이 <b>${items.filter(x => !x.held).length}개</b> 있어요. 다시 여는 데는 토큰이 들지 않아요.</p>`, { okButton: '다시 열기', cancelButton: '새로 찾기' });
+    return again ? pickOrKeep(kind, memory, items, kept.notes, kept.title, kept.finish) : undefined;
+}
+
 // Runs model work with the busy flag, the stop button and the progress line.
 async function runFixJob(title, work) {
     busy = true;
@@ -825,6 +855,13 @@ async function saveFixes(memory, chosen, label, before = null, after = null) {
     before?.();
     const n = applyFixes(memory, chosen.map(x => x.fix));
     after?.();
+    if (!n && !before) {
+        // Nothing could be changed, so there is nothing to undo either.
+        if (getSettings().maxUndo > 0) memory.history.pop();
+        await persistChat();
+        toastr.info('그 사이 내용이 바뀌어서 고칠 곳이 남아 있지 않았어요.', label);
+        return 0;
+    }
     memory.rev = (memory.rev || 0) + 1;
     await persistChat();
     refreshInjection();
@@ -845,11 +882,11 @@ function fixTarget() {
 
 // ---------------------------------------------------------------- 말로 기억 고치기
 
-async function askFixRequest(question = '', before = '') {
+async function askFixRequest(question = '', before = '', draft = '') {
     const body = question
         ? `<p>${esc(question)}</p><p class="lm-hint">처음 적은 말: ${esc(before)}</p>`
         : '<p>무엇을 어떻게 고칠지 말로 적어 주세요. 여러 개를 한 번에 적어도 돼요.</p><p class="lm-hint">예: 지금은 11월이 아니라 3월이야 · 린은 아직 깡을 믿지 않아 · 반지는 처음부터 미루가 갖고 있었어</p>';
-    return String(await lmInput('말로 기억 고치기', body, '', { rows: 3 }) || '').trim();
+    return String(await lmInput('말로 기억 고치기', body, draft, { rows: draft ? 5 : 3 }) || '').trim();
 }
 
 // One request: find the places, then look once more for the ones that were missed.
@@ -859,31 +896,45 @@ async function findWordFixes(memory, request) {
     let focus = request;
     let failed = [];
     let wanted = [];
-    for (let look = 0; look < 2; look++) {
+    let words = [];
+    // A third look only when the model says that something it needs was not shown.
+    for (let look = 0; look < 3; look++) {
         setProgress(look ? '빠뜨린 곳이 있는지 다시 보는 중…' : '고칠 곳을 찾는 중…');
-        const { text, ids } = fixMemoryContext(memory, focus, wanted);
+        const far = indexReady() ? await storySearch(memory, [request, words.join(' '), look ? focus : ''], { topK: 10, budget: 2500 }) : [];
+        const { text, ids } = fixMemoryContext(memory, focus, wanted, searchedThings(memory, far));
+        const story = evidenceFinder(memory, ids).about([request, ...words], far);
         const card = look ? '' : cardReferenceText(request);
         const again = look ? `\n\n<already_found>\n${items.map(x => `- ${fixAsText(x.fix)}`).join('\n') || '(none)'}\n</already_found>${failed.length ? `\n\n<could_not_be_applied>\n${failed.join('\n')}\n</could_not_be_applied>` : ''}\n\nThe edits in <already_found> will be made; do not repeat them. Go through the whole memory once more and return only the places that still say the old thing or follow from it, and corrected versions of what could not be applied. If there are none, return [].` : '';
-        const out = await callModel(fixSystemPrompt(), `${card ? `<character_card>\n${card}\n</character_card>\n\n` : ''}${text}\n\n<request>\n${request}\n</request>${again}`, { task: 'tidy', retries: 1 });
+        const out = await callModel(fixSystemPrompt(), `${card ? `<character_card>\n${card}\n</character_card>\n\n` : ''}${text}${story ? `\n\n<found_in_story>\n${story}\n</found_in_story>` : ''}\n\n<request>\n${request}\n</request>${again}`, { task: 'tidy', retries: 1 });
         const ops = parseFixOps(out);
         const ask = cleanOutput(extractTag(out, 'ask') || '').trim();
-        if (!look) note = cleanOutput(extractTag(out, 'note') || '').trim();
+        const need = String(extractTag(out, 'look') || '').split(/[,，、\n]+/).map(x => x.trim()).filter(x => x && x.length <= 60).slice(0, 12);
+        const found = cleanOutput(extractTag(out, 'note') || '').trim();
+        if (found && (!look || !items.length)) note = found;
         if (!look && !ops?.length && ask) return { ask, items, note };
-        if (!ops && !look) throw new Error('모델 답을 읽지 못했어요. 한 번 더 눌러 주세요.');
-        failed = collectFixes(memory, ops || [], ids, items).failed;
-        if (!items.length && !failed.length) break;
+        if (!ops && !look && !need.length) throw new Error('모델 답을 읽지 못했어요. 한 번 더 눌러 주세요.');
+        // An answer that cannot be read must not hide what could not be placed before it.
+        if (ops) failed = collectFixes(memory, ops, ids, items).failed;
+        const isId = (x) => /^[EVLH]\d+$/i.test(x);
+        const news = need.filter(x => (isId(x) ? !wanted.includes(x.toUpperCase()) : !words.includes(x)));
+        if (look ? !news.length : !items.length && !failed.length && !news.length) break;
         // The old wording leads to the other places that use it.
-        focus = [request, ...items.map(x => [x.fix.target?.key, x.fix.find || x.fix.before, x.fix.replace || x.fix.after].filter(Boolean).join(' ').slice(0, 300))].join('\n');
-        wanted = (ops || []).map(o => String(o.id || '').toUpperCase());
+        words = [...words, ...need.filter(x => !isId(x))].slice(0, 12);
+        focus = [request, ...words, ...items.map(x => [x.fix.target?.key, x.fix.find || x.fix.before, x.fix.replace || x.fix.after].filter(Boolean).join(' ').slice(0, 300))].join('\n');
+        wanted = [...new Set([...need.filter(isId), ...wanted, ...(ops || []).map(o => String(o.id || ''))].map(x => x.toUpperCase()).filter(Boolean))];
     }
     return { items, note, failed: failed.length };
 }
 
-async function fixMemoryByWords(request) {
+async function fixMemoryByWords(request, { draft = '' } = {}) {
     request = String(request || '').trim();
     const memory = fixTarget();
     if (!memory) return false;
-    if (!request) request = await askFixRequest();
+    if (!request && !draft) {
+        const old = await reopenFinds('words', memory);
+        if (old !== undefined) return old;
+    }
+    if (!request) request = await askFixRequest('', '', draft);
     if (!request) return false;
     let found = null;
     for (let turn = 0; turn < 3; turn++) {
@@ -905,13 +956,13 @@ async function fixMemoryByWords(request) {
     const stale = staleness(memory).stale;
     if (stale) for (const x of items) if (x.fix.kind === 'scene') x.line += '<br>장면의 오래된 나머지 칸은 비워요 (다음 자동 메모 때 다시 채워요)';
     const notes = [note, found.failed ? `${found.failed}곳은 위치를 정확히 찾지 못해서 뺐어요.` : ''].filter(Boolean);
-    const chosen = await pickFixes(items, notes, `이렇게 고칠까요? (${items.length}곳)`);
-    if (!chosen?.length) return false;
-    const n = await saveFixes(memory, chosen, '말로 기억 고치기', () => {
-        if (stale && chosen.some(x => x.fix.kind === 'scene')) memory.ledger.scene = emptyMemory().ledger.scene;
+    return pickOrKeep('words', memory, items, notes, `이렇게 고칠까요? (${items.length}곳)`, async (chosen) => {
+        if (!chosen?.length) return false;
+        const clear = stale && chosen.some(x => x.fix.kind === 'scene');
+        const n = await saveFixes(memory, chosen, '말로 기억 고치기', clear ? () => { memory.ledger.scene = emptyMemory().ledger.scene; } : null);
+        if (n) logActivity('edit', `말로 고치기: ${request.slice(0, 60)} · ${n}곳`);
+        return n > 0;
     });
-    if (n) logActivity('edit', `말로 고치기: ${request.slice(0, 60)} · ${n}곳`);
-    return n > 0;
 }
 
 // ---------------------------------------------------------------- 기억 점검해서 고치기
@@ -989,6 +1040,25 @@ function evidenceFinder(memory, ids) {
     };
 
     return {
+        // What the index finds by meaning. Asked for before of(), which cannot wait.
+        async reach(list) {
+            if (!indexReady()) return;
+            for (let i = 0; i < list.length; i += 4) {
+                await Promise.all(list.slice(i, i + 4).map(async x => {
+                    const t = x.fix.target;
+                    const found = await storySearch(memory, [query(x), asList(x.look).join(' ')], { topK: 5 });
+                    x.far = found.filter(y => !(y.kind === 'node' && y.nodeId === t?.id) && !(y.kind === 'event' && t?.text && y.display.includes(t.text)));
+                }));
+            }
+        },
+        // Original messages about a request, oldest first.
+        about(words, far = []) {
+            const hits = new Set([...words.flatMap(w => search(passages, w, 5))]);
+            const lines = [...hits].map(p => ({ from: p.ref, text: `- [#${p.ref}] ${who(p.ref)}: ${p.text}` }))
+                .concat(far.filter(y => y.kind === 'raw' && ![...hits].some(p => p.ref >= y.from && p.ref <= y.to)).map(y => ({ from: y.from, text: storyLine(y) })));
+            let used = 0;
+            return lines.filter(l => (used += l.text.length) <= 6000).sort((a, b) => a.from - b.from).map(l => l.text).join('\n');
+        },
         // Where the quoted words really are. null when they are nowhere: the model made them up.
         prove(x) {
             const q = plainText(x.quote);
@@ -1037,11 +1107,12 @@ function evidenceFinder(memory, ids) {
             const things = citedThings(x).filter(y => y !== f.target);
             const summaries = new Set(things.filter(y => memory.timeline.includes(y)));
             if (f.kind !== 'episode') for (const h of search(notes, wide && x.look?.length ? `${x.look.join(' ')} ${q}` : q, wide ? 5 : 2)) summaries.add(h.ref);
-            const lines = [...picked].sort((a, b) => a[0] - b[0]).map(([i, set]) => `#${i} ${who(i)}: ${byMessage.get(i).filter(p => set.has(p)).map(p => p.text).join(' … ')}`);
+            const lines = [...picked].sort((a, b) => a[0] - b[0]).map(([i, set]) => `#${i}${Number.isInteger(since) && since >= 0 && i > since ? ' (after the note was written)' : ''} ${who(i)}: ${byMessage.get(i).filter(p => set.has(p)).map(p => p.text).join(' … ')}`);
             const other = things.filter(y => !memory.timeline.includes(y)).map(y => (y.cat ? fixEntryLine(y, names.get(y)) : `[${names.get(y)}] ${y.text}`));
             return [
                 other.length && `other notes:\n${other.join('\n')}`,
                 summaries.size && `summaries:\n${memory.timeline.filter(n => summaries.has(n)).map(n => fixEpisodeText(n, names.get(n))).join('\n')}`,
+                x.far?.length && `found by meaning:\n${x.far.map(y => storyLine(y, 500)).join('\n')}`,
                 `messages:\n${lines.join('\n') || '(none found)'}`,
             ].filter(Boolean).join('\n');
         },
@@ -1062,7 +1133,7 @@ Answer these questions one by one, each from the evidence and not from the reaso
 2. "fix": is what the change would write true according to the evidence? "yes" or "no". For closing or deleting: is that the right thing to do?
 3. "loses": would the change remove something that is still true and written nowhere else? "yes" or "no".
 When "wrong" is "yes" and "fix" is "no", or it loses something, give "right": the complete text that should stand in place of the new text, in the language of the note.
-When "wrong" is "unknown", give "look": two to five words or names to search the story for.
+When "wrong" is "unknown", give "look": two to five words or names to search the story for, in the language the messages are written in.
 Reply with one item per candidate:
 <verdicts>
 [{"n":1,"wrong":"yes","fix":"yes","loses":"no","src":"#812","quote":"<the words that prove it, copied exactly>"},{"n":2,"wrong":"no","why":"<short Korean sentence>"},{"n":3,"wrong":"unknown","look":["<word>","<word>"]}]
@@ -1103,6 +1174,7 @@ async function verifyFixes(memory, items, ids, finder, onStep) {
         for (let i = 0; i < open.length; i += AUDIT_VERIFY_EACH) groups.push(open.slice(i, i + AUDIT_VERIFY_EACH));
         for (const [g, group] of groups.entries()) {
             onStep(g + 1, groups.length, round);
+            await finder.reach(group);
             const about = (x) => (x.type === 'card' || x.fix.kind === 'cast' ? `${x.fix.before || ''} ${x.fix.after || ''}` : '');
             const list = group.map((x, k) => `<candidate n="${k + 1}">\nchange: ${fixAsText(x.fix)}\n${x.type ? `kind of mistake: ${x.type}\n` : ''}reason given: ${x.why || '-'}\nevidence:\n${finder.of(x, round > 0)}\n</candidate>`).join('\n\n');
             const focus = group.map(about).join(' ').trim();
@@ -1139,7 +1211,7 @@ async function verifyFixes(memory, items, ids, finder, onStep) {
 
 // What follows from the confirmed corrections in parts of the memory that were read on their own.
 async function followFixes(memory, items, ids) {
-    const done = items.filter(x => x.on && !x.drop && !['broken', 'dup', 'when', 'name'].includes(x.type) && ['set', 'cast', 'saga'].includes(x.fix.kind));
+    const done = items.filter(x => x.on && !x.drop && !['broken', 'dup', 'when', 'name', 'missing'].includes(x.type) && ['set', 'cast', 'saga', 'episode', 'event'].includes(x.fix.kind));
     if (!done.length) return [];
     const { text, ids: own } = fixMemoryContext(memory, done.map(x => `${x.fix.target?.key || x.fix.target?.name || ''} ${x.fix.find || x.fix.before || ''} ${x.fix.replace || x.fix.after || ''}`.slice(0, 300)).join('\n'));
     const list = items.filter(x => !x.drop).map(x => `- ${fixAsText(x.fix)}`).join('\n');
@@ -1162,6 +1234,8 @@ function auditCostText(parts, deep) {
 async function auditMemory() {
     const memory = fixTarget();
     if (!memory) return false;
+    const old = await reopenFinds('audit', memory);
+    if (old !== undefined) return old;
     const made = new Map();
     const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key); };
     const srcParts = (o) => once(`source|${o.all}`, () => sourceParts(memory, o));
@@ -1300,26 +1374,27 @@ ${known ? '<label class="checkbox_label"><input type="checkbox" id="lm_audit_all
         logActivity('edit', `기억 점검: 고칠 곳 없음 (${parts.length}묶음)`);
         return false;
     }
-    const asked = left.filter(x => !x.held);
-    const chosen = await pickFixes(left, notes, `고칠 곳 ${asked.length}개를 찾았어요`);
-    if (getMemory(false) !== memory) return false;
-    if (!chosen) {
-        // Closed without an answer: these are offered again, the rest stays checked.
-        settle(asked);
-        await persistChat();
-        return false;
-    }
-    const finish = () => {
-        rememberDeclined(memory, asked.filter(x => !chosen.includes(x)));
-        settle();
-    };
-    if (!chosen.length) {
-        finish();
-        await persistChat();
-        toastr.info('고치지 않고 그대로 뒀어요. 같은 곳은 다시 묻지 않아요.', '기억 점검');
-        return false;
-    }
-    const n = await saveFixes(memory, chosen, '기억 점검해서 고치기', null, finish);
-    if (n) logActivity('edit', `기억 점검: ${asked.length}곳 찾음 · ${n}곳 고침 (${parts.length}묶음)`);
-    return n > 0;
+    return pickOrKeep('audit', memory, left, notes, `고칠 곳 ${left.filter(x => !x.held).length}개를 찾았어요`, async (chosen, list) => {
+        const asked = list.filter(x => !x.held);
+        if (getMemory(false) !== memory) return false;
+        if (!chosen) {
+            // Closed without an answer: these are offered again, the rest stays checked.
+            settle(asked);
+            await persistChat();
+            return false;
+        }
+        const finish = () => {
+            rememberDeclined(memory, asked.filter(x => !chosen.includes(x)));
+            settle();
+        };
+        if (!chosen.length) {
+            finish();
+            await persistChat();
+            toastr.info('고치지 않고 그대로 뒀어요. 같은 곳은 다시 묻지 않아요.', '기억 점검');
+            return false;
+        }
+        const n = await saveFixes(memory, chosen, '기억 점검해서 고치기', null, finish);
+        if (n) logActivity('edit', `기억 점검: ${asked.length}곳 찾음 · ${n}곳 고침 (${parts.length}묶음)`);
+        return n > 0;
+    });
 }
