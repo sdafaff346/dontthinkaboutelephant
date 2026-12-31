@@ -27,6 +27,7 @@ async function runUndo() {
     const last = memory?.history?.pop();
     if (!last) return toastr.info('되돌릴 작업이 없습니다.');
     const previous = JSON.parse(last.snap);
+    delete previous.checkOk; // in steps from before v2.8.36
     const prevHidden = new Set(rangesToList(previous.hiddenRanges));
     // Hidden by us now = the recorded ranges plus any message still carrying our flag
     // (the ranges can drift from the flags after deletions or older versions).

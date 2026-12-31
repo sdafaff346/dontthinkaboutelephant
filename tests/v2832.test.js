@@ -5,7 +5,7 @@ const { load, makeChat, until } = require('./harness');
 
 const NAMES = `({ getSettings, getMemory, emptyMemory, emptyCastMember, applyLedgerOps, ledgerSnapshot, recordLiveTurn, onMessageDeleted, stampPositions, tagMessages,
     runCompress, runFillGaps, resummarizeNode, stepChapter, stepSaga, condenseSaga, condenseLedger, afterTurn, runFixJob, saveBackup, setBackupKeep, backupKey,
-    saveMustRemember, applyBackgroundResult, writeResultToChat, memoryFingerprint, messageHashes, bgSave, castBaseline: typeof castBaseline === 'function' ? castBaseline : null, refreshRecall })`;
+    saveMustRemember, applyBackgroundResult, writeResultToChat, memoryFingerprint, messageHashes, bgSave, refreshRecall })`;
 const EPISODE = `<episode>\ntitle: Dough\nwhen: Monday\nimportance: 3\nkeywords: dough, oven\nsummary: Rin kneads the dough while the oven warms up.\n</episode>\n<ledger>[]</ledger>\n<hooks>[]</hooks>`;
 
 function setup({ n = 40, settings = {}, chat = makeChat(n, i => `Bakery line number ${i}.`) } = {}) {
@@ -220,7 +220,7 @@ const tests = {
             data.hiddenRanges = [[0, 29]];
             data.ledger.scene = { time: 'evening', place: 'market', present: 'Rin', mood: '', at: 29 };
             data.cast[0].growth = [{ text: 'more open', at: 25 }];
-            const result = { chatId: 'c', label: 'Rin', at: 1, baseCursor: 9, baseFp: o.T.memoryFingerprint(o.m), baseCast: o.T.castBaseline?.(o.m), hashes: o.T.messageHashes(o.chat, 29), memory: data };
+            const result = { chatId: 'c', label: 'Rin', at: 1, baseCursor: 9, baseFp: o.T.memoryFingerprint(o.m), baseCast: structuredClone(o.m.cast), hashes: o.T.messageHashes(o.chat, 29), memory: data };
             // meanwhile
             const cur = o.m;
             cur.frame.notes = 'new note';
@@ -245,7 +245,7 @@ const tests = {
                 const next = structuredClone(data);
                 next.cursor = 35;
                 next.cast[0].calls = [{ to: 'Me', term: 'boss', first: 31, last: 31 }];
-                const r2 = { ...result, chatId: 'x', ref: { chatId: 'x', avatar: 'r.png', chName: 'Rin' }, lastFp: o.T.memoryFingerprint(data), baseCast: o.T.castBaseline(data), hashes: o.T.messageHashes(o.chat, 35), memory: next };
+                const r2 = { ...result, chatId: 'x', ref: { chatId: 'x', avatar: 'r.png', chName: 'Rin' }, lastFp: o.T.memoryFingerprint(data), baseCast: structuredClone(data.cast), hashes: o.T.messageHashes(o.chat, 35), memory: next };
                 assert.strictEqual(await o.T.writeResultToChat(r2), 'ok');
                 assert.strictEqual(after.cast.find(x => x.name === 'Rin').calls.length, 1);
                 after.cursor = 29;

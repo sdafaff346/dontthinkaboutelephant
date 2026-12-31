@@ -224,6 +224,7 @@ const defaultSettings = Object.freeze({
     autoBackupEvery: 10,
     backupKeep: 5,
     injectPreset: 'stable',
+    presetBefore: null, // what the chosen preset replaced, to put back with the next one
     indexAllMessages: true,
     voiceEnabled: true,
     voiceQuotes: 3,
@@ -505,10 +506,21 @@ function emptyMemory() {
 // call is enough. Calling both doubled every save, which hurts on big chats.
 async function persistChat() {
     const c = ctx();
-    const saved = c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    const chatId = c.getCurrentChatId?.() ?? null;
+    const saving = c.saveMetadata ? c.saveMetadata() : c.saveChat();
     try { queueUndoSave(c.chatMetadata?.[META_KEY]); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
-    notifyMemoryChanged();
+    // v2.8.36: told only once it is saved, and with the chat it was saved in.
+    const saved = await saving;
+    notifyMemoryChanged(chatId);
     return saved;
+}
+
+// For small changes that need not be written this instant.
+function saveMemorySoon() {
+    const c = ctx();
+    if (!c.saveMetadataDebounced) return persistChat();
+    c.saveMetadataDebounced();
+    notifyMemoryChanged(c.getCurrentChatId?.() ?? null);
 }
 
 // v2.7.9: scripts can listen instead of asking again and again. Sent through ST's event bus, so
@@ -562,12 +574,17 @@ const SAFE_MODE = (() => {
 })();
 
 // Many saves come in a burst (a compress saves after every step), so one notice per burst.
-function notifyMemoryChanged() {
-    if (memoryChangedTimer) clearTimeout(memoryChangedTimer);
-    memoryChangedTimer = setTimeout(() => {
+// The chat is the one that was saved: another may be open by the time the notice goes out.
+function notifyMemoryChanged(chatId) {
+    if (memoryChangedTimer) {
+        clearTimeout(memoryChangedTimer.id);
+        if (memoryChangedTimer.chatId !== chatId) emitElephantEvent(ELEPHANT_EVENTS.memoryChanged, { chatId: memoryChangedTimer.chatId });
+    }
+    const id = setTimeout(() => {
         memoryChangedTimer = null;
-        emitElephantEvent(ELEPHANT_EVENTS.memoryChanged);
+        emitElephantEvent(ELEPHANT_EVENTS.memoryChanged, { chatId });
     }, 400);
+    memoryChangedTimer = { id, chatId };
 }
 
 // ST popups clip long content on a phone unless scrolling is allowed; every popup here allows it.

@@ -784,7 +784,7 @@ async function applyReviewPicks(nodeId, picks) {
     node.waved = [...waved].slice(-30);
     const fixed = applyReviewFixes(memory, node, picks);
     const missed = [...picks.fix].filter(x => (node.review || []).includes(x)).length;
-    await ctx().saveMetadata();
+    await persistChat();
     refreshInjection();
     const left = node.review?.length || 0;
     const parts = [fixed ? `${fixed}곳을 고쳤어요` : '', before - left - fixed > 0 ? `${before - left - fixed}곳은 표시를 지웠어요` : '', missed ? `${missed}곳은 이미 바뀌어서 고치지 못했어요(그대로 남겨 둠)` : ''].filter(Boolean);

@@ -245,7 +245,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
             return;
         }
-        await ctx().saveMetadata();
+        await persistChat();
         toastr.success('다시 요약했어요.');
         notifyWorkDone('다시 요약이 끝났어요.');
         syncAfter();
@@ -523,11 +523,11 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             if (applied || memory.ledger.scene.at !== before.scene.at) recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
             if (applied) {
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
-                ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+                await saveMemorySoon();
                 refreshInjection();
                 updateStatus();
             } else if (linked) {
-                ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+                await saveMemorySoon();
                 refreshInjection();
             }
             if (linked) turnNotes.push(`같은 인물의 다른 이름 ${linked}개 연결`);

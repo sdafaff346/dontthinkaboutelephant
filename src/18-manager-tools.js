@@ -1377,7 +1377,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             if (facts[i]) {
                 pushHistory(memory, '핵심 사실 지우기');
                 facts.splice(i, 1);
-                ctx().saveMetadataDebounced?.();
+                saveMemorySoon();
                 refreshInjection();
                 tool.closest('.lm-canon')?.replaceWith(Object.assign(document.createElement('div'), { innerHTML: canonPanelHtml(memory) }).firstElementChild || document.createElement('div'));
             }

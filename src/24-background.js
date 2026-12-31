@@ -74,23 +74,20 @@ function memoryFingerprint(memory) {
     return String(hashString(JSON.stringify([
         m.cursor ?? -1,
         m.saga?.text || '',
-        (m.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
-        (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
+        (m.timeline || []).map(n => [n.id, n.title, n.text, n.when, n.importance, !!n.pinned]),
+        (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status, e.importance, !!e.pinned, e.knownBy || [], e.due || '']),
         (m.events || []).map(e => [e.id, e.text, e.importance]),
         (m.hooks || []).map(h => [h.id, h.text, h.status, h.importance]),
+        (m.canon?.facts || []).map(f => f?.text ?? f),
     ])));
 }
 
-// v2.8.32: a compress never touches these, and of the cast only what it learned from the story.
-// Putting its result in took back what the user had written there while it ran.
-const BG_UNTOUCHED = ['frame', 'wiki', 'wikiDedupeAt', 'qna', 'evalSet', 'audit', 'merged', 'recallMute', 'cutDeclined'];
+// Only for results stored by v2.8.32 to v2.8.35, which kept no more than these.
 const BG_CAST_FIELDS = ['name', 'core', 'speech', 'self', 'aliases', 'calls', 'endings', 'levels', 'lockSpeech', 'lockCore'];
 
-function castBaseline(memory) {
-    return structuredClone((memory?.cast || []).map(m => ({ id: m.id, ...Object.fromEntries(BG_CAST_FIELDS.map(k => [k, m[k]])) })));
-}
-
 function withMeanwhile(result, current) {
+    // A chat that was rewound meanwhile has another beginning: nothing to put side by side.
+    if (result.base && (current?.cursor ?? -1) === (result.base.cursor ?? -1)) return mergeMeanwhile(result, current).memory;
     const out = structuredClone(result.memory);
     if (!current) return out;
     for (const k of BG_UNTOUCHED) if (current[k] !== undefined) out[k] = structuredClone(current[k]);
@@ -216,20 +213,23 @@ function retagMessages(messages, oldMemory, newMemory) {
 async function writeResultToChat(result) {
     const ref = result.ref;
     if (!ref || ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    // v2.8.36: everything that takes time comes before the file is read, so that a message saved
+    // from another tab has next to no time to fall between the reading and the writing.
+    const lf = store();
+    let kept = null;
+    if (lf) {
+        try { kept = await lf.getItem(undoKey(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
+    }
     const { header, messages } = await readChatFile(ref);
     const oldMem = header.chat_metadata[META_KEY] || null;
     const cursor = result.memory.cursor;
     if ((oldMem?.cursor ?? -1) >= cursor) return 'behind';
     const same = messages.length > cursor && result.hashes.every((h, i) => hashString(String(messages[i]?.mes ?? '')) === h);
     if (!same) return 'changed';
-    const fp = memoryFingerprint(oldMem);
-    if (fp !== result.baseFp && fp !== result.lastFp) return 'edited';
+    if (bgConflict(result, oldMem, messages)) return 'edited';
     // v2.8.8: that chat's undo steps are in the browser (or still in a file saved before v2.8.8).
-    const lf = store();
     let history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
-    if (!history.length && lf) {
-        try { const kept = await lf.getItem(undoKey(ref.chatId)); if (Array.isArray(kept)) history = kept.slice(); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
-    }
+    if (!history.length && Array.isArray(kept)) history = kept.slice();
     if (oldMem && getSettings().maxUndo > 0) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
@@ -271,8 +271,9 @@ function bgSnapshot(job) {
         baseCursor: job.baseCursor,
         baseFp: job.baseFp,
         lastFp: job.lastFp,
-        baseCast: job.baseCast,
+        base: job.base,
         hashes: job.hashes.slice(0, memory.cursor + 1),
+        marks: job.marks.slice(0, memory.cursor + 1),
         memory: JSON.parse(JSON.stringify(data)),
     };
 }
@@ -290,7 +291,7 @@ async function bgKeep(job, { partial }) {
             job.lastFp = memoryFingerprint(result.memory);
             result.lastFp = job.lastFp;
             // The file now holds what this job learned; only what differs from it is the user's.
-            job.baseCast = result.baseCast = castBaseline(result.memory);
+            job.base = result.base = bgBaseline(result.memory);
             await bgSave(result);
         }
         // The last stretch was already written by the progress save a moment ago: that is done,
@@ -386,9 +387,10 @@ async function runBackgroundJob(entry) {
         ref, label: entry.label, settings: entry.settings, frame, win, errors,
         baseCursor: baseMemory.cursor ?? -1,
         baseFp: memoryFingerprint(baseMemory),
-        baseCast: castBaseline(baseMemory),
+        base: bgBaseline(baseMemory),
         lastFp: null,
         hashes: messageHashes(chat, end),
+        marks: messageMarks(chat, end),
         target: end,
         state: 'running',
         startedAt: Date.now(),
@@ -636,20 +638,24 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     const cursor = result.memory.cursor;
     if (cursor <= memory.cursor) { await drop(); return false; }
     // The messages it summarized must still be there, unchanged.
-    const same = chat.length > cursor && result.hashes.every((h, i) => hashString(String(chat[i]?.mes ?? '')) === h);
-    if (!same) {
+    const unchanged = () => chat.length > cursor && result.hashes.every((h, i) => hashString(String(chat[i]?.mes ?? '')) === h);
+    const refuse = async () => {
         await drop();
         toastr.warning('백그라운드로 요약한 뒤에 그 구간의 메시지가 바뀌거나 지워져서, 그 요약은 넣지 않았어요. 다시 압축해 주세요.', APP_NAME, { timeOut: 12000 });
         logActivity('compress', '백그라운드 압축 결과를 넣지 않았어요: 요약한 메시지가 그 뒤에 바뀌었어요', 'warn');
         return false;
-    }
-    const fp = memoryFingerprint(memory);
-    if (fp !== result.baseFp && fp !== result.lastFp) {
+    };
+    if (!unchanged()) return refuse();
+    const conflict = bgConflict(result, memory, chat);
+    if (conflict) {
         const ok = await lmConfirm('백그라운드 압축 결과',
-            `<p>백그라운드 압축이 도는 동안 이 채팅의 기억이 바뀌었어요. 결과를 넣으면 그 사이 바꾼 내용은 백그라운드 결과로 바뀌어요.</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
+            `<p>${BG_CONFLICT_TEXT[conflict]}</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
             { okButton: '결과 넣기', cancelButton: '버리기' });
         if (!ok) { await drop(); return false; }
         if (ctx().getCurrentChatId() !== chatId || busy) return false;
+        // The window can stay open for long: the messages and the memory are looked at again.
+        if (!unchanged()) return refuse();
+        if (cursor <= memory.cursor) { await drop(); return false; }
     }
     const before = memory.cursor;
     await restoreMemory(withMeanwhile(result, memory), `백그라운드 압축 #${before + 1}-#${cursor}`);

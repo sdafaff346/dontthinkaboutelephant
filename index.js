@@ -224,6 +224,7 @@ const defaultSettings = Object.freeze({
     autoBackupEvery: 10,
     backupKeep: 5,
     injectPreset: 'stable',
+    presetBefore: null, // what the chosen preset replaced, to put back with the next one
     indexAllMessages: true,
     voiceEnabled: true,
     voiceQuotes: 3,
@@ -505,10 +506,21 @@ function emptyMemory() {
 // call is enough. Calling both doubled every save, which hurts on big chats.
 async function persistChat() {
     const c = ctx();
-    const saved = c.saveMetadata ? c.saveMetadata() : c.saveChat();
+    const chatId = c.getCurrentChatId?.() ?? null;
+    const saving = c.saveMetadata ? c.saveMetadata() : c.saveChat();
     try { queueUndoSave(c.chatMetadata?.[META_KEY]); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
-    notifyMemoryChanged();
+    // v2.8.36: told only once it is saved, and with the chat it was saved in.
+    const saved = await saving;
+    notifyMemoryChanged(chatId);
     return saved;
+}
+
+// For small changes that need not be written this instant.
+function saveMemorySoon() {
+    const c = ctx();
+    if (!c.saveMetadataDebounced) return persistChat();
+    c.saveMetadataDebounced();
+    notifyMemoryChanged(c.getCurrentChatId?.() ?? null);
 }
 
 // v2.7.9: scripts can listen instead of asking again and again. Sent through ST's event bus, so
@@ -562,12 +574,17 @@ const SAFE_MODE = (() => {
 })();
 
 // Many saves come in a burst (a compress saves after every step), so one notice per burst.
-function notifyMemoryChanged() {
-    if (memoryChangedTimer) clearTimeout(memoryChangedTimer);
-    memoryChangedTimer = setTimeout(() => {
+// The chat is the one that was saved: another may be open by the time the notice goes out.
+function notifyMemoryChanged(chatId) {
+    if (memoryChangedTimer) {
+        clearTimeout(memoryChangedTimer.id);
+        if (memoryChangedTimer.chatId !== chatId) emitElephantEvent(ELEPHANT_EVENTS.memoryChanged, { chatId: memoryChangedTimer.chatId });
+    }
+    const id = setTimeout(() => {
         memoryChangedTimer = null;
-        emitElephantEvent(ELEPHANT_EVENTS.memoryChanged);
+        emitElephantEvent(ELEPHANT_EVENTS.memoryChanged, { chatId });
     }, 400);
+    memoryChangedTimer = { id, chatId };
 }
 
 // ST popups clip long content on a phone unless scrolling is allowed; every popup here allows it.
@@ -1143,7 +1160,7 @@ async function reconcileAfterDeletion() {
     memory.hiddenRanges = listToRanges(hidden);
     const rewound = rewindIfTailHidden(memory);
     if (restamped) await ctx().saveChat?.();
-    await ctx().saveMetadata();
+    await persistChat();
     // Background bookkeeping: the activity log and the timeline badges say it, no pop-up.
     if (removed || staled) logActivity('forget', `지운 메시지의 기억 ${removed}개를 지움 · 일부가 지워진 기억 ${staled}개에 다시 요약 표시`, staled ? 'warn' : 'ok');
     refreshInjection();
@@ -9520,7 +9537,7 @@ ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
         }
         if (!stillSameChat(chatId)) return;
         memory.castSeeded = true;
-        await ctx().saveMetadata();
+        await persistChat();
         refreshInjection();
         if (!speechDone && !quotesDone && !addressDone) {
             logActivity('compress', '원본에서 말투를 모았지만 새로 바뀐 게 없어요');
@@ -9649,7 +9666,7 @@ Base it only on the description. Keep names out of the label.`;
             }
         }
         if (!stillSameChat(chatId)) return;
-        await ctx().saveMetadata();
+        await persistChat();
         const msg = `변화 ${found}개 · 관계 이름 ${labeled}개`;
         logActivity('compress', `관계·변화 찾기: ${msg}`);
         if (found || labeled) toastr.success(msg, '관계·변화를 채웠어요');
@@ -9739,7 +9756,7 @@ async function cleanCharacterEntries() {
         const e = memory.ledger.entries.find(en => en.id === ch.id);
         if (e) e.value = ch.after;
     }
-    await ctx().saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     logActivity('compress', `인물 기록 ${changes.length}개 정리`);
@@ -9810,7 +9827,7 @@ async function maybeSeedCast(chatId) {
         const named = list.map(x => String(x?.name || '').trim().toLowerCase()).filter(Boolean);
         if (!ctx().groupId && card && named.length >= 2 && !named.includes(card)) memory.ensembleSeen = ctx().name2;
         const n = mergeCast(memory, list);
-        await ctx().saveMetadata();
+        await persistChat();
         logActivity('compress', `캐해 정리: ${list.map(x => x.name).join(', ')} (${n}명)`);
     } catch (err) {
         if (String(err?.message) === 'aborted') throw err;
@@ -10506,7 +10523,7 @@ function undoRemovedLiveTurns({ from = null, beyondOnly = false } = {}) {
     memory.liveTurns = memory.liveTurns.filter(t => !t.reverted || (from === null && !t.node && Array.isArray(t.ops)));
     if (redone) logActivity('check', `다시 보이는 답변의 자동 메모 ${redone}건을 다시 적용했어요`);
     if (restored || redone) {
-        ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : persistChat();
+        saveMemorySoon();
         refreshInjection();
         updateStatus();
     }
@@ -10692,7 +10709,8 @@ function addShifts(memory, changes, batch, episodeId) {
 }
 
 function snapshot(memory) {
-    const { history, archive, ...rest } = memory;
+    // Warnings waved off with "이건 괜찮아요" are not a step to undo (v2.8.36).
+    const { history, archive, checkOk, ...rest } = memory;
     return JSON.stringify(rest);
 }
 
@@ -11668,7 +11686,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
             toastr.warning('모델의 답이 나눠서 물어도 중간에 잘려서 지금 요약을 그대로 뒀어요. 설정 → 요약 → 고급 설정의 "응답 최대 토큰"을 늘린 뒤 다시 해 주세요.', APP_NAME, { timeOut: 12000 });
             return;
         }
-        await ctx().saveMetadata();
+        await persistChat();
         toastr.success('다시 요약했어요.');
         notifyWorkDone('다시 요약이 끝났어요.');
         syncAfter();
@@ -11946,11 +11964,11 @@ async function afterTurn(messageId, { recheck = false } = {}) {
             if (applied || memory.ledger.scene.at !== before.scene.at) recordLiveTurn(memory, msg, messageId, ops, before, unseen, memoFrom);
             if (applied) {
                 turnNotes.push(`상태 ${ops.length}건 갱신`);
-                ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+                await saveMemorySoon();
                 refreshInjection();
                 updateStatus();
             } else if (linked) {
-                ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+                await saveMemorySoon();
                 refreshInjection();
             }
             if (linked) turnNotes.push(`같은 인물의 다른 이름 ${linked}개 연결`);
@@ -12448,7 +12466,7 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
     }
     pushHistory(memory, label);
     const out = addMustRemember(memory, text, { key, at });
-    await ctx().saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     logActivity('compress', `꼭 기억할 것에 넣었어요 · ${out.entry.value.slice(0, 40)}`);
@@ -12483,7 +12501,7 @@ async function pinMessage(id) {
     pushHistory(memory, '기억에 새기기');
     addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
     memory.events.push({ id: newId(), from: id, to: id, episodeId: null, text, characters: msg.name ? [msg.name] : [], place: '', items: [], keywords: [], when: '', importance: 5 });
-    await c.saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     syncAfter();
@@ -12551,8 +12569,13 @@ function fileSafe(str) {
     return String(str || 'chat').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 80);
 }
 
+// v2.8.36: events, hooks and what was learned about people count as well. Character notes that
+// come from the card are in every new chat and are not a memory of the story yet.
 function hasContent(memory) {
-    return !!memory && (memory.timeline.length > 0 || memory.ledger.entries.length > 0 || !!memory.saga.text);
+    if (!memory) return false;
+    const learned = (m) => m && (m.growth?.length > 0 || m.lockCore || m.lockSpeech || (m.quotes || []).some(q => q && (q.pinned || q.at >= 0 || q.at === -2)) || m.calls?.length > 0);
+    return memory.timeline?.length > 0 || memory.ledger?.entries?.length > 0 || !!memory.saga?.text
+        || memory.events?.length > 0 || memory.hooks?.length > 0 || (memory.cast || []).some(learned);
 }
 
 // Replaces the current memory with a stored copy and brings hidden flags in line.
@@ -12585,6 +12608,32 @@ function backupKey(chatId = ctx().getCurrentChatId()) {
 // What was saved further along than this chat goes (a branch made earlier) is left out.
 const HOME_KEY = 'lm_home';
 
+// The last message a stored memory knows of. v2.8.36: not only how far it was compressed. The
+// memo and the events run ahead of that, and told a branch what had not happened in it.
+function memoryReach(m) {
+    const at = [m?.cursor, m?.memoAt, m?.saga?.coversTo, m?.ledger?.scene?.at];
+    for (const x of [...(m?.timeline || []), ...(m?.events || []), ...(m?.archive || []), ...(m?.saga?.parts || [])]) at.push(x?.to, x?.from);
+    for (const x of m?.shifts || []) at.push(x?.end);
+    for (const x of m?.hooks || []) at.push(x?.from, x?.resolvedAt);
+    for (const x of m?.ledger?.entries || []) at.push(x?.updatedAt);
+    for (const x of m?.liveTurns || []) if (!x?.reverted) at.push(x?.at);
+    for (const p of m?.cast || []) for (const x of [...(p?.quotes || []), ...(p?.growth || [])]) at.push(x?.at);
+    for (const r of m?.hiddenRanges || []) at.push(r?.[1]);
+    return at.reduce((top, n) => (Number.isInteger(n) && n > top ? n : top), -1);
+}
+
+// v2.8.36: a list in the browser store is read, changed and written back. Two of those at once
+// both started from the old list, and the first one's backup was gone.
+const storeQueues = new Map();
+
+function inStoreQueue(key, work) {
+    const run = (storeQueues.get(key) || Promise.resolve()).catch(() => {}).then(work);
+    storeQueues.set(key, run);
+    const done = () => { if (storeQueues.get(key) === run) storeQueues.delete(key); };
+    run.then(done, done);
+    return run;
+}
+
 async function followChatName() {
     const lf = store();
     const c = ctx();
@@ -12594,12 +12643,13 @@ async function followChatName() {
     const old = meta[HOME_KEY];
     if (old) {
         const length = c.chat.length;
-        const fits = (m) => !((m?.cursor ?? -1) >= length);
-        const kept = await lf.getItem(backupKey(old));
-        if (Array.isArray(kept) && !(await lf.getItem(backupKey(chatId)))?.length) {
+        const fits = (m) => memoryReach(m) < length;
+        await inStoreQueue(backupKey(chatId), async () => {
+            const kept = await lf.getItem(backupKey(old));
+            if (!Array.isArray(kept) || (await lf.getItem(backupKey(chatId)))?.length) return;
             const mine = kept.filter(b => fits(b?.data));
             if (mine.length) await lf.setItem(backupKey(chatId), mine);
-        }
+        });
         const steps = await lf.getItem(undoKey(old));
         if (Array.isArray(steps) && !(await lf.getItem(undoKey(chatId)))?.length) {
             const mine = steps.filter(x => { try { return fits(JSON.parse(x.snap)); } catch { return false; } });
@@ -12640,29 +12690,34 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     const where = backupKey();
     const { history, ...data } = memory;
     const copy = structuredClone(data);
-    const list = (await lf.getItem(where)) || [];
-    const kept = list.filter(b => b.keep).length;
-    // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
-    const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
-    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
-    if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
-    list.push(item);
-    await lf.setItem(where, trimBackups(list));
+    const saved = await inStoreQueue(where, async () => {
+        const list = (await lf.getItem(where)) || [];
+        const kept = list.filter(b => b.keep).length;
+        // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
+        const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
+        const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
+        if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
+        list.push(item);
+        await lf.setItem(where, trimBackups(list));
+        return item.keep ? 'kept' : true;
+    });
     followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
-    return item.keep ? 'kept' : true;
+    return saved;
 }
 
-async function setBackupKeep(at, keep) {
+async function setBackupKeep(at, keep, chatId = ctx().getCurrentChatId()) {
     const lf = store();
     if (!lf) return false;
-    const where = backupKey();
-    const list = (await lf.getItem(where)) || [];
-    const item = list.find(b => b.at === at);
-    if (!item) return false;
-    if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
-    if (keep) item.keep = true; else delete item.keep;
-    await lf.setItem(where, trimBackups(list));
-    return true;
+    const where = backupKey(chatId);
+    return inStoreQueue(where, async () => {
+        const list = (await lf.getItem(where)) || [];
+        const item = list.find(b => b.at === at);
+        if (!item) return false;
+        if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
+        if (keep) item.keep = true; else delete item.keep;
+        await lf.setItem(where, trimBackups(list));
+        return true;
+    });
 }
 
 async function maybeAutoBackup(count) {
@@ -12697,7 +12752,8 @@ async function openBackups() {
     const lf = store();
     if (!lf) return toastr.error('이 브라우저에서는 백업 저장소를 쓸 수 없어요.');
     const chatId = c.getCurrentChatId();
-    let list = (await lf.getItem(backupKey())) || [];
+    let list = (await lf.getItem(backupKey(chatId))) || [];
+    if (!stillSameChat(chatId)) return;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>백업</h3>
       <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_backup_now">${icon('save')}<span>지금 백업</span></button></div>
@@ -12705,7 +12761,7 @@ async function openBackups() {
       <div class="lm-results" id="lm_backup_list">${backupRowsHtml(list)}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
     const rerender = async () => {
-        list = (await lf.getItem(backupKey())) || [];
+        list = (await lf.getItem(backupKey(chatId))) || [];
         const box = wrap.querySelector('#lm_backup_list');
         if (box) box.innerHTML = backupRowsHtml(list);
     };
@@ -12718,6 +12774,8 @@ async function openBackups() {
             if (!getMemory(false)) return toastr.info('아직 백업할 기억이 없어요.');
             const raw = await lmInput('지금 백업', `이 백업의 이름을 적어 주세요 (예: 전체 압축 전). 비우면 "수동 백업"이에요. 자리가 있으면 계속 보관으로 저장해요 (${BACKUP_KEEP_MAX}개까지).`, '');
             if (raw == null || raw === false) return;
+            // The window belongs to the chat it was opened in.
+            if (!stillSameChat(chatId)) return toastr.warning('그 사이 채팅이 바뀌어서 백업하지 않았어요. 창을 닫고 다시 열어 주세요.', APP_NAME);
             const saved = await saveBackup(String(raw).trim() || '수동 백업', { keep: true });
             if (!saved) return toastr.error('백업하지 못했어요.');
             toastr.success(saved === 'kept' ? '백업했어요. 계속 보관으로 저장했어요.' : `백업했어요. 계속 보관 자리(${BACKUP_KEEP_MAX}개)가 다 차서 보통 백업으로 저장했어요.`);
@@ -12731,13 +12789,13 @@ async function openBackups() {
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
         } else if (keep) {
-            const result = await setBackupKeep(Number(keep.dataset.keep), keep.dataset.keepOn === '1');
+            const result = await setBackupKeep(Number(keep.dataset.keep), keep.dataset.keepOn === '1', chatId);
             if (result === 'full') return toastr.warning(`계속 보관은 ${BACKUP_KEEP_MAX}개까지예요. 다른 백업의 보관을 먼저 풀어 주세요.`);
             if (!result) return toastr.error('백업을 찾지 못했어요. 창을 다시 열어 주세요.');
             await rerender();
         } else if (download) {
             const item = list.find(b => b.at === Number(download.dataset.download));
-            if (item) downloadFile(`elephant-backup-${fileSafe(c.getCurrentChatId())}-${item.at}.json`, JSON.stringify(item.data, null, 2));
+            if (item) downloadFile(`elephant-backup-${fileSafe(chatId)}-${item.at}.json`, JSON.stringify(item.data, null, 2));
         }
     });
     await popup.show();
@@ -12798,8 +12856,10 @@ async function saveHandoff() {
     toastr.success('저장했어요. 이 캐릭터로 새 채팅을 열면 이어갈지 물어볼게요.', APP_NAME);
 }
 
-async function applyHandoff(data) {
-    const chatId = ctx().getCurrentChatId();
+// chatId: the chat it was asked for in. Reading the store takes a moment, and another chat may
+// be open by then (v2.8.36).
+async function applyHandoff(data, chatId) {
+    if (blockedAfterAsk(chatId)) return false;
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
     if (blockedAfterAsk(chatId)) return false;
@@ -12812,28 +12872,37 @@ async function loadHandoff() {
     const key = handoffKey();
     const lf = store();
     if (!key || !lf) return toastr.warning('캐릭터 채팅에서만 쓸 수 있어요.');
+    const chatId = ctx().getCurrentChatId();
     const data = await lf.getItem(key);
     if (!data) return toastr.info('저장된 이어가기 기억이 없어요. 이전 채팅의 기억장에서 "새 채팅으로 이어가기"를 먼저 눌러주세요.');
-    if (data.chatId === ctx().getCurrentChatId()) return toastr.info('기억을 저장한 바로 그 채팅이에요.');
-    return applyHandoff(data);
+    if (data.chatId === chatId) return toastr.info('기억을 저장한 바로 그 채팅이에요.');
+    return applyHandoff(data, chatId);
 }
 
+const handoffAsking = new Set();
+
 async function offerHandoff() {
+    const chatId = ctx().getCurrentChatId?.();
+    if (handoffAsking.has(chatId)) return;
     try {
         if (!hasChat() || hasContent(getMemory(false)) || ctx().chat.length > 4) return;
         if (externalTestRunning()) return noteExternalTest();
         const key = handoffKey();
         const lf = store();
         if (!key || !lf) return;
+        handoffAsking.add(chatId);
         const data = await lf.getItem(key);
-        const chatId = ctx().getCurrentChatId();
-        if (!data || data.chatId === chatId || data.offered?.includes(chatId)) return;
-        data.offered = [...(data.offered || []), chatId].slice(-50);
-        await lf.setItem(key, data);
+        if (!data || !stillSameChat(chatId) || data.chatId === chatId || data.offered?.includes(chatId)) return;
         const ok = await lmConfirm('이어가기', `${data.name || '이 캐릭터'}와의 이전 채팅 기억이 있어요 (${new Date(data.at).toLocaleDateString()} 저장). 이 새 채팅으로 이어갈까요?`);
-        if (ok && stillSameChat(chatId)) await applyHandoff(data);
+        // Noted once it was answered: a question that never got on screen is asked again. Read
+        // anew, because a newer memory may have been saved for the next chat meanwhile.
+        const now = await lf.getItem(key);
+        if (now?.at === data.at) await lf.setItem(key, { ...now, offered: [...(now.offered || []), chatId].slice(-50) });
+        if (ok) await applyHandoff(data, chatId);
     } catch (err) {
         console.warn(LOG_PREFIX, 'hand-off offer failed', err);
+    } finally {
+        handoffAsking.delete(chatId);
     }
 }
 
@@ -12985,10 +13054,22 @@ const INJECT_PRESETS = {
     light: { label: '토큰 절약형', desc: '리마인더를 끄고 회상 양을 줄여서 토큰을 아껴요.', values: { injectPosition: 'in_prompt', injectRole: 'system', anchorEnabled: false, recallTopK: 3, recallTokenBudget: 800, recallDepth: 2 } },
 };
 
+// Set by every preset, so nothing of the one before is left.
+const PRESET_ALWAYS = ['injectPosition', 'injectRole', 'anchorEnabled', 'recallDepth'];
+
 function applyPreset(name) {
     const preset = INJECT_PRESETS[name];
     if (!preset) return;
-    Object.assign(getSettings(), preset.values, { injectPreset: name });
+    const s = getSettings();
+    // v2.8.36: what only the preset before this one had set goes back to what it was. A value the
+    // user changed since then is theirs and stays.
+    const last = INJECT_PRESETS[s.injectPreset]?.values || {};
+    const before = s.presetBefore || {};
+    for (const key of Object.keys(last)) {
+        if (s[key] === last[key] && !PRESET_ALWAYS.includes(key)) s[key] = before[key] ?? defaultSettings[key];
+    }
+    s.presetBefore = Object.fromEntries(Object.keys(preset.values).filter(k => !PRESET_ALWAYS.includes(k)).map(k => [k, s[k]]));
+    Object.assign(s, preset.values, { injectPreset: name });
     ctx().saveSettingsDebounced();
     syncSettingInputs();
     refreshInjection();
@@ -13101,7 +13182,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
     const step = (text) => { try { onStep?.(text); } catch { /* display only */ } };
     const stopped = () => { if (signal?.aborted) throw new Error('aborted'); };
     const memory = getMemory(false);
-    if (!memory || (!hasContent(memory) && !memory.events?.length)) {
+    if (!hasContent(memory)) {
         return { answer: '아직 코끼리가 기억한 이야기가 없어요. 먼저 압축해 주세요.', sources: [] };
     }
     step('질문 읽는 중');
@@ -13180,7 +13261,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.35';
+const EXT_VERSION = '2.8.36';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -15333,7 +15414,7 @@ async function buildWiki({ pageId = '' } = {}) {
             for (const d of done) delete memory.wiki.skipped[normName(d.job.ent.name)];
             finished += done.length + skipped.size;
             memory.wiki.updatedAt = Date.now();
-            await ctx().saveMetadata();
+            await persistChat();
             label();
         };
         label();
@@ -15537,6 +15618,7 @@ async function runUndo() {
     const last = memory?.history?.pop();
     if (!last) return toastr.info('되돌릴 작업이 없습니다.');
     const previous = JSON.parse(last.snap);
+    delete previous.checkOk; // in steps from before v2.8.36
     const prevHidden = new Set(rangesToList(previous.hiddenRanges));
     // Hidden by us now = the recorded ranges plus any message still carrying our flag
     // (the ranges can drift from the flags after deletions or older versions).
@@ -19376,7 +19458,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             if (facts[i]) {
                 pushHistory(memory, '핵심 사실 지우기');
                 facts.splice(i, 1);
-                ctx().saveMetadataDebounced?.();
+                saveMemorySoon();
                 refreshInjection();
                 tool.closest('.lm-canon')?.replaceWith(Object.assign(document.createElement('div'), { innerHTML: canonPanelHtml(memory) }).firstElementChild || document.createElement('div'));
             }
@@ -20763,7 +20845,7 @@ async function applyReviewPicks(nodeId, picks) {
     node.waved = [...waved].slice(-30);
     const fixed = applyReviewFixes(memory, node, picks);
     const missed = [...picks.fix].filter(x => (node.review || []).includes(x)).length;
-    await ctx().saveMetadata();
+    await persistChat();
     refreshInjection();
     const left = node.review?.length || 0;
     const parts = [fixed ? `${fixed}곳을 고쳤어요` : '', before - left - fixed > 0 ? `${before - left - fixed}곳은 표시를 지웠어요` : '', missed ? `${missed}곳은 이미 바뀌어서 고치지 못했어요(그대로 남겨 둠)` : ''].filter(Boolean);
@@ -23072,7 +23154,7 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
         pushHistory(memory, label);
         change();
         memory.rev = (memory.rev || 0) + 1;
-        ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+        await saveMemorySoon();
         refreshInjection();
         updateStatus();
         data = lockerData(memory);
@@ -23853,7 +23935,7 @@ async function compareStyles() {
 
 // ---------------------------------------------------------------- merging memories ("기억 합치기")
 
-const MERGE_PARTS = { story: '줄거리·타임라인·사건', ledger: '기록부', cast: '캐릭터 캐해', hooks: '복선', wiki: '위키' };
+const MERGE_PARTS = { story: '줄거리·타임라인·사건·작품 설정', ledger: '기록부', cast: '캐릭터 캐해', hooks: '복선', wiki: '위키' };
 
 function normalizeMemory(data) {
     const base = emptyMemory();
@@ -23861,11 +23943,18 @@ function normalizeMemory(data) {
     m.saga = { ...base.saga, ...(m.saga || {}) };
     m.ledger = { ...base.ledger, ...(m.ledger || {}) };
     m.ledger.scene = { ...base.ledger.scene, ...(m.ledger.scene || {}) };
-    for (const key of ['timeline', 'events', 'shifts', 'archive', 'cast', 'hooks']) if (!Array.isArray(m[key])) m[key] = [];
-    if (!Array.isArray(m.ledger.entries)) m.ledger.entries = [];
-    m.cast = m.cast.filter(x => x && x.name).map(x => ({ ...emptyCastMember(x.name), ...x, quotes: Array.isArray(x.quotes) ? x.quotes : [], growth: Array.isArray(x.growth) ? x.growth : [] }));
+    // A file edited by hand can hold null or a bare word where an item belongs.
+    const items = (list) => (Array.isArray(list) ? list.filter(x => x && typeof x === 'object') : []);
+    const texts = (list) => items(list).map(x => ({ ...x, text: String(x.text ?? '') }));
+    m.saga.text = String(m.saga.text ?? '');
+    if (m.saga.parts !== undefined) m.saga.parts = texts(m.saga.parts);
+    for (const key of ['timeline', 'events', 'hooks']) m[key] = texts(m[key]);
+    for (const key of ['shifts', 'archive']) m[key] = items(m[key]);
+    m.ledger.entries = items(m.ledger.entries);
+    for (const e of m.ledger.entries) if (e.trail !== undefined) e.trail = items(e.trail);
+    m.cast = items(m.cast).filter(x => x.name).map(x => ({ ...emptyCastMember(x.name), ...x, quotes: texts(x.quotes), growth: texts(x.growth), ...(x.calls !== undefined ? { calls: items(x.calls) } : {}) }));
     m.wiki = { updatedAt: 0, pages: [], ...(m.wiki || {}) };
-    if (!Array.isArray(m.wiki.pages)) m.wiki.pages = [];
+    m.wiki.pages = items(m.wiki.pages);
     return m;
 }
 
@@ -23879,21 +23968,41 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
     const stats = { nodes: 0, events: 0, entries: 0, cast: 0, hooks: 0, wiki: 0 };
     if (want.has('story')) {
         const carried = [];
-        if (src.saga.text.trim()) {
-            carried.push({ id: newId(), tier: 'chapter', from: -1, to: -1, title: `Earlier chat${label ? ` (${label})` : ''}: the story so far`, when: '', text: src.saga.text.trim(), importance: 4, keywords: [], pinned: false, condensed: 0, msgCount: 0 });
+        const story = src.saga.text.trim();
+        // v2.8.36: merged once before. The same story is not added again, and one that has grown
+        // since takes the place of the old copy, unless the user has rewritten that.
+        const from = label || '-';
+        const old = target.timeline.find(n => n.carried?.from === from && hashString(n.text) === n.carried.sig);
+        if (story && !target.timeline.some(n => String(n.text || '').trim() === story)) {
+            const sig = hashString(story);
+            if (old) { Object.assign(old, { text: story, carried: { from, sig } }); stats.nodes++; }
+            else carried.push({ id: newId(), tier: 'chapter', from: -1, to: -1, title: `Earlier chat${label ? ` (${label})` : ''}: the story so far`, when: '', text: story, importance: 4, keywords: [], pinned: false, condensed: 0, msgCount: 0, carried: { from, sig } });
         }
-        const have = new Set(target.timeline.map(n => n.id));
-        for (const n of src.timeline) if (!have.has(n.id)) carried.push({ ...n, review: null });
+        // What the target does not have yet. Two different items under one id both stay.
+        const fresh = (list, have) => {
+            const known = new Set(have.map(x => x.id));
+            const seen = new Map();
+            const out = [];
+            for (const x of list) {
+                const body = JSON.stringify({ ...x, id: '' });
+                if (x.id ? known.has(x.id) : have.some(y => y.text !== undefined && y.text === x.text)) continue;
+                if (seen.has(body) && (!x.id || seen.get(body).has(x.id))) continue;
+                const id = !x.id || out.some(y => y.id === x.id) ? newId() : x.id;
+                seen.set(body, (seen.get(body) || new Set()).add(x.id));
+                out.push({ ...x, id });
+            }
+            return out;
+        };
+        for (const n of fresh(src.timeline, target.timeline)) carried.push({ ...n, review: null });
         // The other chat happened earlier: its memories go after earlier carried ones and before this chat's own.
         const firstOwn = target.timeline.findIndex(n => n.from !== -1);
         target.timeline.splice(firstOwn === -1 ? target.timeline.length : firstOwn, 0, ...carried);
-        stats.nodes = carried.length;
-        const evIds = new Set(target.events.map(e => e.id));
-        for (const e of src.events) if (!evIds.has(e.id)) { target.events.push(e); stats.events++; }
-        const shIds = new Set((target.shifts || []).map(x => x.id));
-        target.shifts = [...(src.shifts || []).filter(x => !shIds.has(x.id)), ...(target.shifts || [])];
-        const arIds = new Set(target.archive.map(a => a.id));
-        for (const a of src.archive) if (!arIds.has(a.id)) target.archive.push(a);
+        stats.nodes += carried.length;
+        const events = fresh(src.events, target.events);
+        target.events.push(...events);
+        stats.events = events.length;
+        target.shifts = [...fresh(src.shifts, target.shifts || []), ...(target.shifts || [])];
+        target.archive.push(...fresh(src.archive, target.archive));
     }
     if (want.has('ledger')) {
         // v2.8.30: "A <-> B" and "B <-> A" are one relationship, and an item is known under its
@@ -23923,13 +24032,26 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
                 stats.cast++;
                 continue;
             }
+            const was = JSON.stringify(mine);
             if (!mine.core && m.core) mine.core = m.core;
             if (!mine.speech && m.speech) mine.speech = m.speech;
+            if (!mine.self && m.self) mine.self = m.self;
+            // The other chat came first: its lines and changes go in front, in their own order.
             const seen = new Set(mine.quotes.map(q => normQuote(q.text)));
-            for (const q of m.quotes) if (!seen.has(normQuote(q.text))) { mine.quotes.push(fromOther(q)); seen.add(normQuote(q.text)); }
+            const quotes = m.quotes.filter(q => q.text && !seen.has(normQuote(q.text)) && seen.add(normQuote(q.text))).map(fromOther);
+            mine.quotes = [...quotes, ...mine.quotes];
             const grown = new Set(mine.growth.map(g => g.text));
-            for (const g of m.growth) if (!grown.has(g.text)) mine.growth.unshift(g);
-            stats.cast++;
+            mine.growth = [...m.growth.filter(g => g.text && !grown.has(g.text) && grown.add(g.text)), ...mine.growth];
+            // v2.8.36: other names and forms of address were left behind without a word.
+            const others = new Set(target.cast.filter(x => x !== mine).flatMap(x => memberNames(x)).map(normName));
+            const names = new Set(memberNames(mine).map(normName));
+            const aliases = memberNames(m).filter(n => normName(n) && !others.has(normName(n)) && !names.has(normName(n)) && names.add(normName(n)));
+            if (aliases.length) mine.aliases = [...(mine.aliases || []), ...aliases].slice(0, 8);
+            const calls = (m.calls || []).filter(x => x.to && x.term && !(mine.calls || []).some(y => normName(y.to) === normName(x.to) && normName(y.term) === normName(x.term)));
+            if (calls.length) mine.calls = [...calls, ...(mine.calls || [])];
+            const levels = (Array.isArray(m.levels) ? m.levels : []).filter(x => x?.to && !(mine.levels || []).some(y => normName(y.to) === normName(x.to)));
+            if (levels.length) mine.levels = [...(mine.levels || []), ...levels];
+            if (JSON.stringify(mine) !== was) stats.cast++;
         }
     }
     if (want.has('hooks')) {
@@ -23950,7 +24072,8 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
             stats.wiki++;
         }
     }
-    for (const [k, v] of Object.entries(src.frame || {})) {
+    // The work and its setting belong to the story: not wanted when only hooks were asked for.
+    if (want.has('story')) for (const [k, v] of Object.entries(src.frame || {})) {
         if (v && !target.frame[k] && k !== 'mode') target.frame[k] = v;
     }
     target.merged = [...(target.merged || []), { label, at: Date.now(), parts: [...want] }].slice(-30);
@@ -24003,7 +24126,7 @@ async function runMerge(source, label, parts) {
     const memory = getMemory(true);
     pushHistory(memory, `기억 합치기: ${label}`);
     const st = mergeMemory(memory, source, { parts, label });
-    await c.saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     syncAfter();
@@ -26449,6 +26572,185 @@ async function openDiagnostics() {
     if (typeof c.callGenericPopup === 'function') await c.callGenericPopup(themedPopup(html), c.POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, leftAlign: true });
     return text;
 }
+// ---------------------------------------------------------------- background result + what changed meanwhile
+// v2.8.36: a background compress works on a copy of the memory. The chat goes on meanwhile: the
+// user edits, the light memo writes. Only a short list of fields used to be brought over, so
+// anything else changed in that time was put back without a word. Now the memory the job started
+// from is kept with its result (result.base), and whatever differs from it is a change to keep.
+
+// A compress never touches these: the ones in the chat always stay.
+const BG_UNTOUCHED = ['frame', 'wiki', 'wikiDedupeAt', 'qna', 'evalSet', 'audit', 'merged', 'recallMute', 'cutDeclined', 'checkOk'];
+// Merged below, or bookkeeping of the job itself. Every other field follows the general rule:
+// changed in the chat = keep the chat's.
+const BG_HANDLED = new Set([...BG_UNTOUCHED, 'version', 'cursor', 'memoAt', 'hiddenRanges', 'saga', 'timeline', 'events', 'shifts', 'archive', 'hooks',
+    'cast', 'ledger', 'liveTurns', 'checkpoint', 'rev', 'usage', 'history', 'tagVersion', 'opsSinceBackup', 'castDedupeAt', 'castCompact']);
+
+const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+// The memory a job started from, without what is never compared.
+function bgBaseline(memory) {
+    const out = {};
+    for (const [k, v] of Object.entries(memory || {})) if (k !== 'history' && !BG_UNTOUCHED.includes(k)) out[k] = v;
+    return structuredClone(out);
+}
+
+// Lists without ids (quotes, growth, forms of address): what the user added, removed or changed
+// is put on what the job has.
+function mergeKeyedList(base, mine, now) {
+    const key = (x) => (x && typeof x === 'object' ? String(x.text ?? x.end ?? (x.to !== undefined ? `${x.to}|${x.term ?? ''}` : JSON.stringify(x))) : String(x));
+    const was = new Map((base || []).map(x => [key(x), x]));
+    const cur = new Map((mine || []).map(x => [key(x), x]));
+    const out = [];
+    for (const x of now || []) {
+        const k = key(x);
+        if (was.has(k) && !cur.has(k)) continue;
+        out.push(cur.has(k) && !sameValue(cur.get(k), was.get(k)) ? cur.get(k) : x);
+    }
+    const have = new Set(out.map(key));
+    for (const [k, x] of cur) if (!was.has(k) && !have.has(k)) out.push(x);
+    return out;
+}
+
+function mergeMeanwhileCast(base, mine, out) {
+    const was = new Map(base.map(m => [m.id, m]));
+    const cur = new Map(mine.map(m => [m.id, m]));
+    const put = (from, to, before) => {
+        for (const k of new Set([...Object.keys(before || {}), ...Object.keys(from)])) {
+            if (k === 'id' || sameValue(from[k], before?.[k])) continue;
+            to[k] = Array.isArray(from[k]) || Array.isArray(before?.[k]) ? mergeKeyedList(before?.[k], from[k], to[k]) : structuredClone(from[k]);
+        }
+    };
+    out.cast = (out.cast || []).filter(m => cur.has(m.id) || !was.has(m.id));
+    for (const [id, m] of cur) {
+        const there = out.cast.find(x => x.id === id);
+        if (there) { put(m, there, was.get(id)); continue; }
+        if (was.has(id)) continue; // the job folded this person into another
+        // New on both sides under one name: one person, with the words written in the chat.
+        const twin = castFind(out, m.name);
+        if (twin) put(m, twin, emptyCastMember(m.name));
+        else out.cast.push(structuredClone(m));
+    }
+}
+
+// Changed in the chat, and tidied away by the job: what the user wrote comes back.
+function editedButGone(base, mine, now) {
+    const was = new Map(base.map(x => [x.id, x]));
+    const there = new Set(now.map(x => x.id));
+    return mine.filter(x => was.has(x.id) && !there.has(x.id) && !sameValue(x, was.get(x.id)));
+}
+
+function mergeMeanwhileLedger(base, mine, out) {
+    const was = new Map(base.ledger.entries.map(e => [e.id, e]));
+    const cur = new Map(mine.ledger.entries.map(e => [e.id, e]));
+    const jobs = new Map(out.ledger.entries.map(e => [e.id, e]));
+    const entries = mergeEditedList(base.ledger.entries, mine.ledger.entries, out.ledger.entries).map(e => {
+        const now = cur.get(e.id);
+        // The memo read further than the job did: its state of the matter is the newer one.
+        if (!now || !was.has(e.id) || sameValue(now, was.get(e.id)) || !((now.updatedAt ?? -1) > (jobs.get(e.id)?.updatedAt ?? -1))) return e;
+        return { ...e, value: now.value, status: now.status, due: now.due, updatedAt: now.updatedAt };
+    });
+    // Written on both sides under one name: one of the two is enough.
+    const drop = new Set();
+    const name = (e) => `${e.cat}|${normName(e.cat === 'relation' ? relationKey(e.key) : e.key)}`;
+    const fresh = new Map(entries.filter(e => !was.has(e.id) && cur.has(e.id)).map(e => [name(e), e]));
+    for (const e of entries) {
+        const own = cur.has(e.id) ? null : fresh.get(name(e));
+        if (own && !was.has(e.id)) drop.add(own.pinned || (own.updatedAt ?? -1) >= (e.updatedAt ?? -1) ? e.id : own.id);
+    }
+    const scene = mine.ledger.scene;
+    out.ledger = {
+        ...out.ledger,
+        entries: [...entries.filter(e => !drop.has(e.id)), ...editedButGone(base.ledger.entries, mine.ledger.entries, out.ledger.entries)],
+        scene: (scene.at ?? -1) > (out.ledger.scene?.at ?? -1) ? structuredClone(scene) : mergeEditedFields(base.ledger.scene, scene, out.ledger.scene),
+    };
+}
+
+function mergeMeanwhileSaga(base, mine, out) {
+    const text = (m) => String(m.saga.text || '').trim();
+    if (text(base) === text(mine)) return true;
+    if (text(base) === text(out)) { out.saga = { ...structuredClone(mine.saga), coversTo: out.saga.coversTo }; return true; }
+    if (![base, mine, out].every(m => Array.isArray(m.saga.parts))) return false;
+    // A story so far that was rewritten as a whole comes back as one new part: it goes first.
+    const parts = mergeEditedList(base.saga.parts, mine.saga.parts, out.saga.parts).sort((a, b) => (a.from ?? -1) - (b.from ?? -1));
+    out.saga = { ...out.saga, parts, text: joinSagaParts(parts) };
+    return true;
+}
+
+// Edits to a memory the job has folded into a chapter have no place left. They are counted, so
+// that the user is asked instead of losing them.
+function editsWithoutPlace(base, mine, out) {
+    let n = 0;
+    for (const [list, fields] of [[(m) => m.timeline, ['title', 'text']], [(m) => m.events, ['text']]]) {
+        const was = new Map(list(base).map(x => [x.id, x]));
+        const there = new Set(list(out).map(x => x.id));
+        for (const x of list(mine)) if (was.has(x.id) && !there.has(x.id) && fields.some(k => (x[k] ?? '') !== (was.get(x.id)[k] ?? ''))) n++;
+    }
+    return n;
+}
+
+// { memory, lost }: the job's result with what changed in the chat since the job began.
+function mergeMeanwhile(result, current) {
+    const out = normalizeMemory(result.memory);
+    const base = normalizeMemory(result.base);
+    const mine = normalizeMemory(current);
+    let lost = editsWithoutPlace(base, mine, out);
+    const hooks = editedButGone(base.hooks, mine.hooks, out.hooks);
+    for (const k of ['timeline', 'events', 'shifts', 'archive', 'hooks']) out[k] = mergeEditedList(base[k], mine[k], out[k]);
+    out.hooks.push(...hooks);
+    mergeMeanwhileCast(base.cast, mine.cast, out);
+    mergeMeanwhileLedger(base, mine, out);
+    if (!mergeMeanwhileSaga(base, mine, out)) lost++;
+    // What came back is not kept in the archive as well.
+    const live = new Set([...out.timeline, ...out.ledger.entries].map(x => x.id));
+    out.archive = out.archive.filter(a => !live.has(a.id));
+    const turns = (m) => (Array.isArray(m.liveTurns) ? m.liveTurns : []);
+    const before = new Map(turns(base).map(t => [t.id, t]));
+    const now = new Map(turns(mine).map(t => [t.id, t]));
+    out.liveTurns = [...turns(out).map(t => (now.has(t.id) && !sameValue(now.get(t.id), before.get(t.id)) ? now.get(t.id) : t)),
+        ...turns(mine).filter(t => !before.has(t.id))].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+    const hidden = (m) => new Set(rangesToList(m.hiddenRanges || []));
+    const [hidBase, hidMine, hidOut] = [hidden(base), hidden(mine), hidden(out)];
+    for (const i of hidBase) if (!hidMine.has(i)) hidOut.delete(i);
+    for (const i of hidMine) if (!hidBase.has(i)) hidOut.add(i);
+    out.hiddenRanges = listToRanges([...hidOut].sort((a, b) => a - b));
+    out.memoAt = Math.max(out.memoAt ?? -1, mine.memoAt ?? -1);
+    out.rev = Math.max(out.rev || 0, mine.rev || 0) + 1;
+    delete out.castDedupeAt;
+    for (const k of new Set([...Object.keys(base), ...Object.keys(mine)])) {
+        if (!BG_HANDLED.has(k) && !sameValue(mine[k], base[k])) out[k] = mine[k];
+    }
+    for (const k of BG_UNTOUCHED) if (current?.[k] !== undefined) out[k] = structuredClone(current[k]);
+    return { memory: out, lost };
+}
+
+// Who said it and whether it was hidden by hand: a compress reads these too. Messages this
+// extension hid count as shown.
+function messageMarks(chat, upTo) {
+    const out = [];
+    for (let i = 0; i <= upTo && i < chat.length; i++) {
+        const m = chat[i];
+        out.push(hashString(`${m?.is_user ? 1 : 0}|${m?.name ?? ''}|${m?.is_system && !m.extra?.lm_hidden && m.extra?.type !== 'narrator' ? 1 : 0}`));
+    }
+    return out;
+}
+
+// Why the user has to be asked before a result goes in: '' when it can go in as it is.
+function bgConflict(result, current, chat) {
+    const from = (result.baseCursor ?? -1) + 1;
+    if ((result.marks || []).some((h, i, all) => i >= from && messageMarks([chat[i]], 0)[0] !== all[i])) return 'marks';
+    if (!result.base) { // stored by an older version
+        const fp = memoryFingerprint(current);
+        return fp !== result.baseFp && fp !== result.lastFp ? 'changed' : '';
+    }
+    if ((current?.cursor ?? -1) !== (result.base.cursor ?? -1)) return 'changed';
+    return mergeMeanwhile(result, current).lost ? 'lost' : '';
+}
+
+const BG_CONFLICT_TEXT = {
+    marks: '백그라운드 압축이 도는 동안, 요약한 메시지의 말한 사람이나 숨김 표시가 바뀌었어요. 결과는 바뀌기 전의 대화로 만든 요약이에요. 그 사이 기억에서 고친 내용은 그대로 남아요.',
+    changed: '백그라운드 압축이 도는 동안 이 채팅의 기억이 되감기거나 크게 바뀌었어요. 결과를 넣으면 그 사이 바꾼 내용은 백그라운드 결과로 바뀌어요.',
+    lost: '백그라운드 압축이 도는 동안 고친 기억 가운데 일부는, 그 사이 다른 기억으로 합쳐져서 넣을 자리가 없어요. 결과를 넣으면 나머지 고친 내용은 남고, 그 일부만 빠져요.',
+};
 // ---------------------------------------------------------------- compress in the background
 // "다른 채팅 하면서 이 채팅 요약": each job works on a copy of a chat inside a hidden frame that
 // runs a second copy of this script against that copy, so the user can keep chatting anywhere.
@@ -26525,23 +26827,20 @@ function memoryFingerprint(memory) {
     return String(hashString(JSON.stringify([
         m.cursor ?? -1,
         m.saga?.text || '',
-        (m.timeline || []).map(n => [n.id, n.title, n.text, n.when]),
-        (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status]),
+        (m.timeline || []).map(n => [n.id, n.title, n.text, n.when, n.importance, !!n.pinned]),
+        (m.ledger?.entries || []).map(e => [e.cat, e.key, e.value, e.status, e.importance, !!e.pinned, e.knownBy || [], e.due || '']),
         (m.events || []).map(e => [e.id, e.text, e.importance]),
         (m.hooks || []).map(h => [h.id, h.text, h.status, h.importance]),
+        (m.canon?.facts || []).map(f => f?.text ?? f),
     ])));
 }
 
-// v2.8.32: a compress never touches these, and of the cast only what it learned from the story.
-// Putting its result in took back what the user had written there while it ran.
-const BG_UNTOUCHED = ['frame', 'wiki', 'wikiDedupeAt', 'qna', 'evalSet', 'audit', 'merged', 'recallMute', 'cutDeclined'];
+// Only for results stored by v2.8.32 to v2.8.35, which kept no more than these.
 const BG_CAST_FIELDS = ['name', 'core', 'speech', 'self', 'aliases', 'calls', 'endings', 'levels', 'lockSpeech', 'lockCore'];
 
-function castBaseline(memory) {
-    return structuredClone((memory?.cast || []).map(m => ({ id: m.id, ...Object.fromEntries(BG_CAST_FIELDS.map(k => [k, m[k]])) })));
-}
-
 function withMeanwhile(result, current) {
+    // A chat that was rewound meanwhile has another beginning: nothing to put side by side.
+    if (result.base && (current?.cursor ?? -1) === (result.base.cursor ?? -1)) return mergeMeanwhile(result, current).memory;
     const out = structuredClone(result.memory);
     if (!current) return out;
     for (const k of BG_UNTOUCHED) if (current[k] !== undefined) out[k] = structuredClone(current[k]);
@@ -26667,20 +26966,23 @@ function retagMessages(messages, oldMemory, newMemory) {
 async function writeResultToChat(result) {
     const ref = result.ref;
     if (!ref || ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    // v2.8.36: everything that takes time comes before the file is read, so that a message saved
+    // from another tab has next to no time to fall between the reading and the writing.
+    const lf = store();
+    let kept = null;
+    if (lf) {
+        try { kept = await lf.getItem(undoKey(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
+    }
     const { header, messages } = await readChatFile(ref);
     const oldMem = header.chat_metadata[META_KEY] || null;
     const cursor = result.memory.cursor;
     if ((oldMem?.cursor ?? -1) >= cursor) return 'behind';
     const same = messages.length > cursor && result.hashes.every((h, i) => hashString(String(messages[i]?.mes ?? '')) === h);
     if (!same) return 'changed';
-    const fp = memoryFingerprint(oldMem);
-    if (fp !== result.baseFp && fp !== result.lastFp) return 'edited';
+    if (bgConflict(result, oldMem, messages)) return 'edited';
     // v2.8.8: that chat's undo steps are in the browser (or still in a file saved before v2.8.8).
-    const lf = store();
     let history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
-    if (!history.length && lf) {
-        try { const kept = await lf.getItem(undoKey(ref.chatId)); if (Array.isArray(kept)) history = kept.slice(); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
-    }
+    if (!history.length && Array.isArray(kept)) history = kept.slice();
     if (oldMem && getSettings().maxUndo > 0) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
@@ -26722,8 +27024,9 @@ function bgSnapshot(job) {
         baseCursor: job.baseCursor,
         baseFp: job.baseFp,
         lastFp: job.lastFp,
-        baseCast: job.baseCast,
+        base: job.base,
         hashes: job.hashes.slice(0, memory.cursor + 1),
+        marks: job.marks.slice(0, memory.cursor + 1),
         memory: JSON.parse(JSON.stringify(data)),
     };
 }
@@ -26741,7 +27044,7 @@ async function bgKeep(job, { partial }) {
             job.lastFp = memoryFingerprint(result.memory);
             result.lastFp = job.lastFp;
             // The file now holds what this job learned; only what differs from it is the user's.
-            job.baseCast = result.baseCast = castBaseline(result.memory);
+            job.base = result.base = bgBaseline(result.memory);
             await bgSave(result);
         }
         // The last stretch was already written by the progress save a moment ago: that is done,
@@ -26837,9 +27140,10 @@ async function runBackgroundJob(entry) {
         ref, label: entry.label, settings: entry.settings, frame, win, errors,
         baseCursor: baseMemory.cursor ?? -1,
         baseFp: memoryFingerprint(baseMemory),
-        baseCast: castBaseline(baseMemory),
+        base: bgBaseline(baseMemory),
         lastFp: null,
         hashes: messageHashes(chat, end),
+        marks: messageMarks(chat, end),
         target: end,
         state: 'running',
         startedAt: Date.now(),
@@ -27087,20 +27391,24 @@ async function applyBackgroundResult({ quiet = true } = {}) {
     const cursor = result.memory.cursor;
     if (cursor <= memory.cursor) { await drop(); return false; }
     // The messages it summarized must still be there, unchanged.
-    const same = chat.length > cursor && result.hashes.every((h, i) => hashString(String(chat[i]?.mes ?? '')) === h);
-    if (!same) {
+    const unchanged = () => chat.length > cursor && result.hashes.every((h, i) => hashString(String(chat[i]?.mes ?? '')) === h);
+    const refuse = async () => {
         await drop();
         toastr.warning('백그라운드로 요약한 뒤에 그 구간의 메시지가 바뀌거나 지워져서, 그 요약은 넣지 않았어요. 다시 압축해 주세요.', APP_NAME, { timeOut: 12000 });
         logActivity('compress', '백그라운드 압축 결과를 넣지 않았어요: 요약한 메시지가 그 뒤에 바뀌었어요', 'warn');
         return false;
-    }
-    const fp = memoryFingerprint(memory);
-    if (fp !== result.baseFp && fp !== result.lastFp) {
+    };
+    if (!unchanged()) return refuse();
+    const conflict = bgConflict(result, memory, chat);
+    if (conflict) {
         const ok = await lmConfirm('백그라운드 압축 결과',
-            `<p>백그라운드 압축이 도는 동안 이 채팅의 기억이 바뀌었어요. 결과를 넣으면 그 사이 바꾼 내용은 백그라운드 결과로 바뀌어요.</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
+            `<p>${BG_CONFLICT_TEXT[conflict]}</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
             { okButton: '결과 넣기', cancelButton: '버리기' });
         if (!ok) { await drop(); return false; }
         if (ctx().getCurrentChatId() !== chatId || busy) return false;
+        // The window can stay open for long: the messages and the memory are looked at again.
+        if (!unchanged()) return refuse();
+        if (cursor <= memory.cursor) { await drop(); return false; }
     }
     const before = memory.cursor;
     await restoreMemory(withMeanwhile(result, memory), `백그라운드 압축 #${before + 1}-#${cursor}`);

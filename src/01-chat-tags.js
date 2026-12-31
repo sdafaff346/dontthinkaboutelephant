@@ -416,7 +416,7 @@ async function reconcileAfterDeletion() {
     memory.hiddenRanges = listToRanges(hidden);
     const rewound = rewindIfTailHidden(memory);
     if (restamped) await ctx().saveChat?.();
-    await ctx().saveMetadata();
+    await persistChat();
     // Background bookkeeping: the activity log and the timeline badges say it, no pop-up.
     if (removed || staled) logActivity('forget', `지운 메시지의 기억 ${removed}개를 지움 · 일부가 지워진 기억 ${staled}개에 다시 요약 표시`, staled ? 'warn' : 'ok');
     refreshInjection();

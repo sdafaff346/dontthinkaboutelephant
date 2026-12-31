@@ -685,7 +685,7 @@ function undoRemovedLiveTurns({ from = null, beyondOnly = false } = {}) {
     memory.liveTurns = memory.liveTurns.filter(t => !t.reverted || (from === null && !t.node && Array.isArray(t.ops)));
     if (redone) logActivity('check', `다시 보이는 답변의 자동 메모 ${redone}건을 다시 적용했어요`);
     if (restored || redone) {
-        ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : persistChat();
+        saveMemorySoon();
         refreshInjection();
         updateStatus();
     }
@@ -871,7 +871,8 @@ function addShifts(memory, changes, batch, episodeId) {
 }
 
 function snapshot(memory) {
-    const { history, archive, ...rest } = memory;
+    // Warnings waved off with "이건 괜찮아요" are not a step to undo (v2.8.36).
+    const { history, archive, checkOk, ...rest } = memory;
     return JSON.stringify(rest);
 }
 

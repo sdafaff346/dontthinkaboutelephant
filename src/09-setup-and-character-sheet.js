@@ -466,7 +466,7 @@ ${sp.items.map(it => `[#${it.i}] ${it.text}`).join('\n\n')}
         }
         if (!stillSameChat(chatId)) return;
         memory.castSeeded = true;
-        await ctx().saveMetadata();
+        await persistChat();
         refreshInjection();
         if (!speechDone && !quotesDone && !addressDone) {
             logActivity('compress', '원본에서 말투를 모았지만 새로 바뀐 게 없어요');
@@ -595,7 +595,7 @@ Base it only on the description. Keep names out of the label.`;
             }
         }
         if (!stillSameChat(chatId)) return;
-        await ctx().saveMetadata();
+        await persistChat();
         const msg = `변화 ${found}개 · 관계 이름 ${labeled}개`;
         logActivity('compress', `관계·변화 찾기: ${msg}`);
         if (found || labeled) toastr.success(msg, '관계·변화를 채웠어요');
@@ -685,7 +685,7 @@ async function cleanCharacterEntries() {
         const e = memory.ledger.entries.find(en => en.id === ch.id);
         if (e) e.value = ch.after;
     }
-    await ctx().saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     logActivity('compress', `인물 기록 ${changes.length}개 정리`);
@@ -756,7 +756,7 @@ async function maybeSeedCast(chatId) {
         const named = list.map(x => String(x?.name || '').trim().toLowerCase()).filter(Boolean);
         if (!ctx().groupId && card && named.length >= 2 && !named.includes(card)) memory.ensembleSeen = ctx().name2;
         const n = mergeCast(memory, list);
-        await ctx().saveMetadata();
+        await persistChat();
         logActivity('compress', `캐해 정리: ${list.map(x => x.name).join(', ')} (${n}명)`);
     } catch (err) {
         if (String(err?.message) === 'aborted') throw err;

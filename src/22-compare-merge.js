@@ -171,7 +171,7 @@ async function compareStyles() {
 
 // ---------------------------------------------------------------- merging memories ("기억 합치기")
 
-const MERGE_PARTS = { story: '줄거리·타임라인·사건', ledger: '기록부', cast: '캐릭터 캐해', hooks: '복선', wiki: '위키' };
+const MERGE_PARTS = { story: '줄거리·타임라인·사건·작품 설정', ledger: '기록부', cast: '캐릭터 캐해', hooks: '복선', wiki: '위키' };
 
 function normalizeMemory(data) {
     const base = emptyMemory();
@@ -179,11 +179,18 @@ function normalizeMemory(data) {
     m.saga = { ...base.saga, ...(m.saga || {}) };
     m.ledger = { ...base.ledger, ...(m.ledger || {}) };
     m.ledger.scene = { ...base.ledger.scene, ...(m.ledger.scene || {}) };
-    for (const key of ['timeline', 'events', 'shifts', 'archive', 'cast', 'hooks']) if (!Array.isArray(m[key])) m[key] = [];
-    if (!Array.isArray(m.ledger.entries)) m.ledger.entries = [];
-    m.cast = m.cast.filter(x => x && x.name).map(x => ({ ...emptyCastMember(x.name), ...x, quotes: Array.isArray(x.quotes) ? x.quotes : [], growth: Array.isArray(x.growth) ? x.growth : [] }));
+    // A file edited by hand can hold null or a bare word where an item belongs.
+    const items = (list) => (Array.isArray(list) ? list.filter(x => x && typeof x === 'object') : []);
+    const texts = (list) => items(list).map(x => ({ ...x, text: String(x.text ?? '') }));
+    m.saga.text = String(m.saga.text ?? '');
+    if (m.saga.parts !== undefined) m.saga.parts = texts(m.saga.parts);
+    for (const key of ['timeline', 'events', 'hooks']) m[key] = texts(m[key]);
+    for (const key of ['shifts', 'archive']) m[key] = items(m[key]);
+    m.ledger.entries = items(m.ledger.entries);
+    for (const e of m.ledger.entries) if (e.trail !== undefined) e.trail = items(e.trail);
+    m.cast = items(m.cast).filter(x => x.name).map(x => ({ ...emptyCastMember(x.name), ...x, quotes: texts(x.quotes), growth: texts(x.growth), ...(x.calls !== undefined ? { calls: items(x.calls) } : {}) }));
     m.wiki = { updatedAt: 0, pages: [], ...(m.wiki || {}) };
-    if (!Array.isArray(m.wiki.pages)) m.wiki.pages = [];
+    m.wiki.pages = items(m.wiki.pages);
     return m;
 }
 
@@ -197,21 +204,41 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
     const stats = { nodes: 0, events: 0, entries: 0, cast: 0, hooks: 0, wiki: 0 };
     if (want.has('story')) {
         const carried = [];
-        if (src.saga.text.trim()) {
-            carried.push({ id: newId(), tier: 'chapter', from: -1, to: -1, title: `Earlier chat${label ? ` (${label})` : ''}: the story so far`, when: '', text: src.saga.text.trim(), importance: 4, keywords: [], pinned: false, condensed: 0, msgCount: 0 });
+        const story = src.saga.text.trim();
+        // v2.8.36: merged once before. The same story is not added again, and one that has grown
+        // since takes the place of the old copy, unless the user has rewritten that.
+        const from = label || '-';
+        const old = target.timeline.find(n => n.carried?.from === from && hashString(n.text) === n.carried.sig);
+        if (story && !target.timeline.some(n => String(n.text || '').trim() === story)) {
+            const sig = hashString(story);
+            if (old) { Object.assign(old, { text: story, carried: { from, sig } }); stats.nodes++; }
+            else carried.push({ id: newId(), tier: 'chapter', from: -1, to: -1, title: `Earlier chat${label ? ` (${label})` : ''}: the story so far`, when: '', text: story, importance: 4, keywords: [], pinned: false, condensed: 0, msgCount: 0, carried: { from, sig } });
         }
-        const have = new Set(target.timeline.map(n => n.id));
-        for (const n of src.timeline) if (!have.has(n.id)) carried.push({ ...n, review: null });
+        // What the target does not have yet. Two different items under one id both stay.
+        const fresh = (list, have) => {
+            const known = new Set(have.map(x => x.id));
+            const seen = new Map();
+            const out = [];
+            for (const x of list) {
+                const body = JSON.stringify({ ...x, id: '' });
+                if (x.id ? known.has(x.id) : have.some(y => y.text !== undefined && y.text === x.text)) continue;
+                if (seen.has(body) && (!x.id || seen.get(body).has(x.id))) continue;
+                const id = !x.id || out.some(y => y.id === x.id) ? newId() : x.id;
+                seen.set(body, (seen.get(body) || new Set()).add(x.id));
+                out.push({ ...x, id });
+            }
+            return out;
+        };
+        for (const n of fresh(src.timeline, target.timeline)) carried.push({ ...n, review: null });
         // The other chat happened earlier: its memories go after earlier carried ones and before this chat's own.
         const firstOwn = target.timeline.findIndex(n => n.from !== -1);
         target.timeline.splice(firstOwn === -1 ? target.timeline.length : firstOwn, 0, ...carried);
-        stats.nodes = carried.length;
-        const evIds = new Set(target.events.map(e => e.id));
-        for (const e of src.events) if (!evIds.has(e.id)) { target.events.push(e); stats.events++; }
-        const shIds = new Set((target.shifts || []).map(x => x.id));
-        target.shifts = [...(src.shifts || []).filter(x => !shIds.has(x.id)), ...(target.shifts || [])];
-        const arIds = new Set(target.archive.map(a => a.id));
-        for (const a of src.archive) if (!arIds.has(a.id)) target.archive.push(a);
+        stats.nodes += carried.length;
+        const events = fresh(src.events, target.events);
+        target.events.push(...events);
+        stats.events = events.length;
+        target.shifts = [...fresh(src.shifts, target.shifts || []), ...(target.shifts || [])];
+        target.archive.push(...fresh(src.archive, target.archive));
     }
     if (want.has('ledger')) {
         // v2.8.30: "A <-> B" and "B <-> A" are one relationship, and an item is known under its
@@ -241,13 +268,26 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
                 stats.cast++;
                 continue;
             }
+            const was = JSON.stringify(mine);
             if (!mine.core && m.core) mine.core = m.core;
             if (!mine.speech && m.speech) mine.speech = m.speech;
+            if (!mine.self && m.self) mine.self = m.self;
+            // The other chat came first: its lines and changes go in front, in their own order.
             const seen = new Set(mine.quotes.map(q => normQuote(q.text)));
-            for (const q of m.quotes) if (!seen.has(normQuote(q.text))) { mine.quotes.push(fromOther(q)); seen.add(normQuote(q.text)); }
+            const quotes = m.quotes.filter(q => q.text && !seen.has(normQuote(q.text)) && seen.add(normQuote(q.text))).map(fromOther);
+            mine.quotes = [...quotes, ...mine.quotes];
             const grown = new Set(mine.growth.map(g => g.text));
-            for (const g of m.growth) if (!grown.has(g.text)) mine.growth.unshift(g);
-            stats.cast++;
+            mine.growth = [...m.growth.filter(g => g.text && !grown.has(g.text) && grown.add(g.text)), ...mine.growth];
+            // v2.8.36: other names and forms of address were left behind without a word.
+            const others = new Set(target.cast.filter(x => x !== mine).flatMap(x => memberNames(x)).map(normName));
+            const names = new Set(memberNames(mine).map(normName));
+            const aliases = memberNames(m).filter(n => normName(n) && !others.has(normName(n)) && !names.has(normName(n)) && names.add(normName(n)));
+            if (aliases.length) mine.aliases = [...(mine.aliases || []), ...aliases].slice(0, 8);
+            const calls = (m.calls || []).filter(x => x.to && x.term && !(mine.calls || []).some(y => normName(y.to) === normName(x.to) && normName(y.term) === normName(x.term)));
+            if (calls.length) mine.calls = [...calls, ...(mine.calls || [])];
+            const levels = (Array.isArray(m.levels) ? m.levels : []).filter(x => x?.to && !(mine.levels || []).some(y => normName(y.to) === normName(x.to)));
+            if (levels.length) mine.levels = [...(mine.levels || []), ...levels];
+            if (JSON.stringify(mine) !== was) stats.cast++;
         }
     }
     if (want.has('hooks')) {
@@ -268,7 +308,8 @@ function mergeMemory(target, source, { parts = Object.keys(MERGE_PARTS), label =
             stats.wiki++;
         }
     }
-    for (const [k, v] of Object.entries(src.frame || {})) {
+    // The work and its setting belong to the story: not wanted when only hooks were asked for.
+    if (want.has('story')) for (const [k, v] of Object.entries(src.frame || {})) {
         if (v && !target.frame[k] && k !== 'mode') target.frame[k] = v;
     }
     target.merged = [...(target.merged || []), { label, at: Date.now(), parts: [...want] }].slice(-30);
@@ -321,7 +362,7 @@ async function runMerge(source, label, parts) {
     const memory = getMemory(true);
     pushHistory(memory, `기억 합치기: ${label}`);
     const st = mergeMemory(memory, source, { parts, label });
-    await c.saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     syncAfter();

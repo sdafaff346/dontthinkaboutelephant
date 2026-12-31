@@ -486,7 +486,7 @@ async function openLocker({ pair = null, person = null, tab = 'items', memory: g
         pushHistory(memory, label);
         change();
         memory.rev = (memory.rev || 0) + 1;
-        ctx().saveMetadataDebounced ? ctx().saveMetadataDebounced() : await persistChat();
+        await saveMemorySoon();
         refreshInjection();
         updateStatus();
         data = lockerData(memory);

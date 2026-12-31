@@ -120,7 +120,7 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
     }
     pushHistory(memory, label);
     const out = addMustRemember(memory, text, { key, at });
-    await ctx().saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     logActivity('compress', `꼭 기억할 것에 넣었어요 · ${out.entry.value.slice(0, 40)}`);
@@ -155,7 +155,7 @@ async function pinMessage(id) {
     pushHistory(memory, '기억에 새기기');
     addMustRemember(memory, text, { key: `${msg.name || '메시지'} #${id}`, at: id });
     memory.events.push({ id: newId(), from: id, to: id, episodeId: null, text, characters: msg.name ? [msg.name] : [], place: '', items: [], keywords: [], when: '', importance: 5 });
-    await c.saveMetadata();
+    await persistChat();
     refreshInjection();
     updateStatus();
     syncAfter();
@@ -223,8 +223,13 @@ function fileSafe(str) {
     return String(str || 'chat').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 80);
 }
 
+// v2.8.36: events, hooks and what was learned about people count as well. Character notes that
+// come from the card are in every new chat and are not a memory of the story yet.
 function hasContent(memory) {
-    return !!memory && (memory.timeline.length > 0 || memory.ledger.entries.length > 0 || !!memory.saga.text);
+    if (!memory) return false;
+    const learned = (m) => m && (m.growth?.length > 0 || m.lockCore || m.lockSpeech || (m.quotes || []).some(q => q && (q.pinned || q.at >= 0 || q.at === -2)) || m.calls?.length > 0);
+    return memory.timeline?.length > 0 || memory.ledger?.entries?.length > 0 || !!memory.saga?.text
+        || memory.events?.length > 0 || memory.hooks?.length > 0 || (memory.cast || []).some(learned);
 }
 
 // Replaces the current memory with a stored copy and brings hidden flags in line.
@@ -257,6 +262,32 @@ function backupKey(chatId = ctx().getCurrentChatId()) {
 // What was saved further along than this chat goes (a branch made earlier) is left out.
 const HOME_KEY = 'lm_home';
 
+// The last message a stored memory knows of. v2.8.36: not only how far it was compressed. The
+// memo and the events run ahead of that, and told a branch what had not happened in it.
+function memoryReach(m) {
+    const at = [m?.cursor, m?.memoAt, m?.saga?.coversTo, m?.ledger?.scene?.at];
+    for (const x of [...(m?.timeline || []), ...(m?.events || []), ...(m?.archive || []), ...(m?.saga?.parts || [])]) at.push(x?.to, x?.from);
+    for (const x of m?.shifts || []) at.push(x?.end);
+    for (const x of m?.hooks || []) at.push(x?.from, x?.resolvedAt);
+    for (const x of m?.ledger?.entries || []) at.push(x?.updatedAt);
+    for (const x of m?.liveTurns || []) if (!x?.reverted) at.push(x?.at);
+    for (const p of m?.cast || []) for (const x of [...(p?.quotes || []), ...(p?.growth || [])]) at.push(x?.at);
+    for (const r of m?.hiddenRanges || []) at.push(r?.[1]);
+    return at.reduce((top, n) => (Number.isInteger(n) && n > top ? n : top), -1);
+}
+
+// v2.8.36: a list in the browser store is read, changed and written back. Two of those at once
+// both started from the old list, and the first one's backup was gone.
+const storeQueues = new Map();
+
+function inStoreQueue(key, work) {
+    const run = (storeQueues.get(key) || Promise.resolve()).catch(() => {}).then(work);
+    storeQueues.set(key, run);
+    const done = () => { if (storeQueues.get(key) === run) storeQueues.delete(key); };
+    run.then(done, done);
+    return run;
+}
+
 async function followChatName() {
     const lf = store();
     const c = ctx();
@@ -266,12 +297,13 @@ async function followChatName() {
     const old = meta[HOME_KEY];
     if (old) {
         const length = c.chat.length;
-        const fits = (m) => !((m?.cursor ?? -1) >= length);
-        const kept = await lf.getItem(backupKey(old));
-        if (Array.isArray(kept) && !(await lf.getItem(backupKey(chatId)))?.length) {
+        const fits = (m) => memoryReach(m) < length;
+        await inStoreQueue(backupKey(chatId), async () => {
+            const kept = await lf.getItem(backupKey(old));
+            if (!Array.isArray(kept) || (await lf.getItem(backupKey(chatId)))?.length) return;
             const mine = kept.filter(b => fits(b?.data));
             if (mine.length) await lf.setItem(backupKey(chatId), mine);
-        }
+        });
         const steps = await lf.getItem(undoKey(old));
         if (Array.isArray(steps) && !(await lf.getItem(undoKey(chatId)))?.length) {
             const mine = steps.filter(x => { try { return fits(JSON.parse(x.snap)); } catch { return false; } });
@@ -312,29 +344,34 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     const where = backupKey();
     const { history, ...data } = memory;
     const copy = structuredClone(data);
-    const list = (await lf.getItem(where)) || [];
-    const kept = list.filter(b => b.keep).length;
-    // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
-    const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
-    const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
-    if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
-    list.push(item);
-    await lf.setItem(where, trimBackups(list));
+    const saved = await inStoreQueue(where, async () => {
+        const list = (await lf.getItem(where)) || [];
+        const kept = list.filter(b => b.keep).length;
+        // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
+        const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
+        const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
+        if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
+        list.push(item);
+        await lf.setItem(where, trimBackups(list));
+        return item.keep ? 'kept' : true;
+    });
     followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
-    return item.keep ? 'kept' : true;
+    return saved;
 }
 
-async function setBackupKeep(at, keep) {
+async function setBackupKeep(at, keep, chatId = ctx().getCurrentChatId()) {
     const lf = store();
     if (!lf) return false;
-    const where = backupKey();
-    const list = (await lf.getItem(where)) || [];
-    const item = list.find(b => b.at === at);
-    if (!item) return false;
-    if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
-    if (keep) item.keep = true; else delete item.keep;
-    await lf.setItem(where, trimBackups(list));
-    return true;
+    const where = backupKey(chatId);
+    return inStoreQueue(where, async () => {
+        const list = (await lf.getItem(where)) || [];
+        const item = list.find(b => b.at === at);
+        if (!item) return false;
+        if (keep && !item.keep && list.filter(b => b.keep).length >= BACKUP_KEEP_MAX) return 'full';
+        if (keep) item.keep = true; else delete item.keep;
+        await lf.setItem(where, trimBackups(list));
+        return true;
+    });
 }
 
 async function maybeAutoBackup(count) {
@@ -369,7 +406,8 @@ async function openBackups() {
     const lf = store();
     if (!lf) return toastr.error('이 브라우저에서는 백업 저장소를 쓸 수 없어요.');
     const chatId = c.getCurrentChatId();
-    let list = (await lf.getItem(backupKey())) || [];
+    let list = (await lf.getItem(backupKey(chatId))) || [];
+    if (!stillSameChat(chatId)) return;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>백업</h3>
       <button type="button" class="menu_button lm-btn lm-btn-quiet" id="lm_backup_now">${icon('save')}<span>지금 백업</span></button></div>
@@ -377,7 +415,7 @@ async function openBackups() {
       <div class="lm-results" id="lm_backup_list">${backupRowsHtml(list)}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
     const rerender = async () => {
-        list = (await lf.getItem(backupKey())) || [];
+        list = (await lf.getItem(backupKey(chatId))) || [];
         const box = wrap.querySelector('#lm_backup_list');
         if (box) box.innerHTML = backupRowsHtml(list);
     };
@@ -390,6 +428,8 @@ async function openBackups() {
             if (!getMemory(false)) return toastr.info('아직 백업할 기억이 없어요.');
             const raw = await lmInput('지금 백업', `이 백업의 이름을 적어 주세요 (예: 전체 압축 전). 비우면 "수동 백업"이에요. 자리가 있으면 계속 보관으로 저장해요 (${BACKUP_KEEP_MAX}개까지).`, '');
             if (raw == null || raw === false) return;
+            // The window belongs to the chat it was opened in.
+            if (!stillSameChat(chatId)) return toastr.warning('그 사이 채팅이 바뀌어서 백업하지 않았어요. 창을 닫고 다시 열어 주세요.', APP_NAME);
             const saved = await saveBackup(String(raw).trim() || '수동 백업', { keep: true });
             if (!saved) return toastr.error('백업하지 못했어요.');
             toastr.success(saved === 'kept' ? '백업했어요. 계속 보관으로 저장했어요.' : `백업했어요. 계속 보관 자리(${BACKUP_KEEP_MAX}개)가 다 차서 보통 백업으로 저장했어요.`);
@@ -403,13 +443,13 @@ async function openBackups() {
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
         } else if (keep) {
-            const result = await setBackupKeep(Number(keep.dataset.keep), keep.dataset.keepOn === '1');
+            const result = await setBackupKeep(Number(keep.dataset.keep), keep.dataset.keepOn === '1', chatId);
             if (result === 'full') return toastr.warning(`계속 보관은 ${BACKUP_KEEP_MAX}개까지예요. 다른 백업의 보관을 먼저 풀어 주세요.`);
             if (!result) return toastr.error('백업을 찾지 못했어요. 창을 다시 열어 주세요.');
             await rerender();
         } else if (download) {
             const item = list.find(b => b.at === Number(download.dataset.download));
-            if (item) downloadFile(`elephant-backup-${fileSafe(c.getCurrentChatId())}-${item.at}.json`, JSON.stringify(item.data, null, 2));
+            if (item) downloadFile(`elephant-backup-${fileSafe(chatId)}-${item.at}.json`, JSON.stringify(item.data, null, 2));
         }
     });
     await popup.show();
@@ -470,8 +510,10 @@ async function saveHandoff() {
     toastr.success('저장했어요. 이 캐릭터로 새 채팅을 열면 이어갈지 물어볼게요.', APP_NAME);
 }
 
-async function applyHandoff(data) {
-    const chatId = ctx().getCurrentChatId();
+// chatId: the chat it was asked for in. Reading the store takes a moment, and another chat may
+// be open by then (v2.8.36).
+async function applyHandoff(data, chatId) {
+    if (blockedAfterAsk(chatId)) return false;
     const current = getMemory(true);
     if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
     if (blockedAfterAsk(chatId)) return false;
@@ -484,28 +526,37 @@ async function loadHandoff() {
     const key = handoffKey();
     const lf = store();
     if (!key || !lf) return toastr.warning('캐릭터 채팅에서만 쓸 수 있어요.');
+    const chatId = ctx().getCurrentChatId();
     const data = await lf.getItem(key);
     if (!data) return toastr.info('저장된 이어가기 기억이 없어요. 이전 채팅의 기억장에서 "새 채팅으로 이어가기"를 먼저 눌러주세요.');
-    if (data.chatId === ctx().getCurrentChatId()) return toastr.info('기억을 저장한 바로 그 채팅이에요.');
-    return applyHandoff(data);
+    if (data.chatId === chatId) return toastr.info('기억을 저장한 바로 그 채팅이에요.');
+    return applyHandoff(data, chatId);
 }
 
+const handoffAsking = new Set();
+
 async function offerHandoff() {
+    const chatId = ctx().getCurrentChatId?.();
+    if (handoffAsking.has(chatId)) return;
     try {
         if (!hasChat() || hasContent(getMemory(false)) || ctx().chat.length > 4) return;
         if (externalTestRunning()) return noteExternalTest();
         const key = handoffKey();
         const lf = store();
         if (!key || !lf) return;
+        handoffAsking.add(chatId);
         const data = await lf.getItem(key);
-        const chatId = ctx().getCurrentChatId();
-        if (!data || data.chatId === chatId || data.offered?.includes(chatId)) return;
-        data.offered = [...(data.offered || []), chatId].slice(-50);
-        await lf.setItem(key, data);
+        if (!data || !stillSameChat(chatId) || data.chatId === chatId || data.offered?.includes(chatId)) return;
         const ok = await lmConfirm('이어가기', `${data.name || '이 캐릭터'}와의 이전 채팅 기억이 있어요 (${new Date(data.at).toLocaleDateString()} 저장). 이 새 채팅으로 이어갈까요?`);
-        if (ok && stillSameChat(chatId)) await applyHandoff(data);
+        // Noted once it was answered: a question that never got on screen is asked again. Read
+        // anew, because a newer memory may have been saved for the next chat meanwhile.
+        const now = await lf.getItem(key);
+        if (now?.at === data.at) await lf.setItem(key, { ...now, offered: [...(now.offered || []), chatId].slice(-50) });
+        if (ok) await applyHandoff(data, chatId);
     } catch (err) {
         console.warn(LOG_PREFIX, 'hand-off offer failed', err);
+    } finally {
+        handoffAsking.delete(chatId);
     }
 }
 
@@ -657,10 +708,22 @@ const INJECT_PRESETS = {
     light: { label: '토큰 절약형', desc: '리마인더를 끄고 회상 양을 줄여서 토큰을 아껴요.', values: { injectPosition: 'in_prompt', injectRole: 'system', anchorEnabled: false, recallTopK: 3, recallTokenBudget: 800, recallDepth: 2 } },
 };
 
+// Set by every preset, so nothing of the one before is left.
+const PRESET_ALWAYS = ['injectPosition', 'injectRole', 'anchorEnabled', 'recallDepth'];
+
 function applyPreset(name) {
     const preset = INJECT_PRESETS[name];
     if (!preset) return;
-    Object.assign(getSettings(), preset.values, { injectPreset: name });
+    const s = getSettings();
+    // v2.8.36: what only the preset before this one had set goes back to what it was. A value the
+    // user changed since then is theirs and stays.
+    const last = INJECT_PRESETS[s.injectPreset]?.values || {};
+    const before = s.presetBefore || {};
+    for (const key of Object.keys(last)) {
+        if (s[key] === last[key] && !PRESET_ALWAYS.includes(key)) s[key] = before[key] ?? defaultSettings[key];
+    }
+    s.presetBefore = Object.fromEntries(Object.keys(preset.values).filter(k => !PRESET_ALWAYS.includes(k)).map(k => [k, s[k]]));
+    Object.assign(s, preset.values, { injectPreset: name });
     ctx().saveSettingsDebounced();
     syncSettingInputs();
     refreshInjection();
@@ -773,7 +836,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
     const step = (text) => { try { onStep?.(text); } catch { /* display only */ } };
     const stopped = () => { if (signal?.aborted) throw new Error('aborted'); };
     const memory = getMemory(false);
-    if (!memory || (!hasContent(memory) && !memory.events?.length)) {
+    if (!hasContent(memory)) {
         return { answer: '아직 코끼리가 기억한 이야기가 없어요. 먼저 압축해 주세요.', sources: [] };
     }
     step('질문 읽는 중');

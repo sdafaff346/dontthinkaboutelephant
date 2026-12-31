@@ -733,7 +733,7 @@ async function buildWiki({ pageId = '' } = {}) {
             for (const d of done) delete memory.wiki.skipped[normName(d.job.ent.name)];
             finished += done.length + skipped.size;
             memory.wiki.updatedAt = Date.now();
-            await ctx().saveMetadata();
+            await persistChat();
             label();
         };
         label();
