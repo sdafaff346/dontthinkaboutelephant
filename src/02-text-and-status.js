@@ -861,7 +861,7 @@ function tagQrMessage(id, type) {
 async function openQrSorter() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const rows = [];
     c.chat.forEach((m, i) => {
         if (!m || m.extra?.type === 'comment') return;
@@ -946,7 +946,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     const memory = getMemory(false);
     if (!memory || !indices.length) return toastr.info('요약 구간 안에 빠져 있는 이야기 메시지가 없어요.', APP_NAME);
     const s = getSettings();
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const groups = groupStoryGaps(indices);
     if (ask) {
         const ok = await lmConfirm('이야기로 바꾼 메시지 넣기',
@@ -1115,7 +1115,7 @@ const messengerModeCache = { key: '', marks: [] };
 function messengerModeAt(index) {
     const meta = ctx().chatMetadata?.messenger35;
     if (!meta || !Array.isArray(meta.actions)) return '';
-    const key = `${ctx().getCurrentChatId?.() || ''}|${meta.actions.length}`;
+    const key = `${chatMark() || ''}|${meta.actions.length}`;
     if (messengerModeCache.key !== key) {
         messengerModeCache.key = key;
         messengerModeCache.marks = meta.actions
@@ -1276,6 +1276,14 @@ function completeObjects(text) {
     return out;
 }
 
+// v2.8.40: some models wrap the list they were asked for: {"events": [...]}. Only an object that
+// holds nothing but one list of records is unwrapped; anything else is a record of its own.
+function unwrapList(obj) {
+    const values = obj && typeof obj === 'object' ? Object.values(obj) : [];
+    const list = values.length === 1 && Array.isArray(values[0]) ? values[0] : null;
+    return list && list.every(x => x && typeof x === 'object' && !Array.isArray(x)) ? list : [obj];
+}
+
 function parseJsonLenient(str) {
     if (!str) return null;
     let s = str.replace(/```[a-zA-Z]*/g, '').trim();
@@ -1296,7 +1304,7 @@ function parseJsonLenient(str) {
     for (const attempt of attempts) {
         try {
             const parsed = JSON.parse(attempt);
-            return Array.isArray(parsed) ? parsed : [parsed];
+            return Array.isArray(parsed) ? parsed : unwrapList(parsed);
         } catch {
             // try next variant
         }

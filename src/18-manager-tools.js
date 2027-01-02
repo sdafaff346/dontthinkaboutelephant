@@ -40,7 +40,7 @@ async function runAlignLanguage() {
     if (!lang) return toastr.info('설정 → 요약 → "요약 언어"를 English 같은 한 언어로 정하면 쓸 수 있어요.', APP_NAME);
     const memory = getMemory(false);
     if (!memory || !hasContent(memory)) return toastr.info('맞출 기억이 아직 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const fields = foreignFields(memory, lang);
     const label = { en: '영어', ko: '한국어', ja: '일본어', zh: '중국어' }[getSettings().language] || lang;
     if (!fields.length) return toastr.success(`기억이 이미 모두 ${label}로 적혀 있어요.`, APP_NAME);
@@ -134,8 +134,8 @@ const KO_SAVED_MAX = 5;
 const koSavedKey = (chatId) => `lm_ko_saved:${chatId}`;
 const koScopeOf = (v) => v.scope || 'all';
 
-async function loadKoSaved(chatId = ctx().getCurrentChatId()) {
-    try { return (await store()?.getItem(koSavedKey(chatId))) || []; } catch { return []; }
+async function loadKoSaved(chatId = chatMark()) {
+    try { return (await readByMark(koSavedKey, chatId)) || []; } catch { return []; }
 }
 
 async function saveKoVersion(chatId, version) {
@@ -161,7 +161,7 @@ function koStamp(at) {
 
 // The read-only Korean window. With saved versions it gets a picker: which translation of this
 // part, made when, and whether the memory changed since.
-function showKoreanView(html, failed = 0, { versions = [], currentSig = '', chatId = ctx().getCurrentChatId(), onRetranslate = null, pickAt = null, scope = 'all' } = {}) {
+function showKoreanView(html, failed = 0, { versions = [], currentSig = '', chatId = chatMark(), onRetranslate = null, pickAt = null, scope = 'all' } = {}) {
     const c = ctx();
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-ko-view"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>한국어로 보기${scope !== 'all' ? ` <span class="lm-chip">${esc(KO_SCOPES[scope] || scope)}</span>` : ''}</h3></div>
@@ -342,7 +342,7 @@ function startKoreanJob(parts, chatId) {
             const at = Date.now();
             const versions = await saveKoVersion(chatId, { at, sig, html, failed, scope });
             logActivity('model', `한국어로 보기(${KO_SCOPES[scope]}): 번역 끝${failed ? ` (${failed}개 실패)` : ''}, ${koStamp(at)}에 저장`);
-            if (ctx().getCurrentChatId() !== chatId) {
+            if (!stillSameChat(chatId)) {
                 toastr.success('한국어 번역이 끝나서 저장했어요. 그 채팅에서 \'한국어로 보기\'를 누르면 바로 열려요.', APP_NAME, { timeOut: 8000 });
                 return;
             }
@@ -367,7 +367,7 @@ function retranslateKorean(scope = 'all') {
     if (koJob) return toastr.info(koProgressText(), APP_NAME);
     const parts = koreanViewParts(memory, scope);
     for (const t of parts.jobs) TRANSLATE_CACHE.delete(`Korean\u0000${t}`);
-    startKoreanJob(parts, ctx().getCurrentChatId());
+    startKoreanJob(parts, chatMark());
 }
 
 async function openKoreanView(memory, scope = 'all') {
@@ -376,7 +376,7 @@ async function openKoreanView(memory, scope = 'all') {
         return toastr.info(scope === 'all' ? '아직 한국어로 볼 기억이 없어요.' : `${KO_SCOPES[scope]}에 아직 내용이 없어요.`);
     }
     if (koJob) return toastr.info(koProgressText(), APP_NAME);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const parts = koreanViewParts(memory, scope);
     const sig = parts.sig;
     let versions = (await loadKoSaved(chatId));
@@ -430,7 +430,7 @@ function managerHtml(memory, lazy = null) {
         .map(a => `
 <article class="lm-result lm-arch lm-item" data-archive-id="${esc(a.id)}">
   <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : a.from < 0 ? '원본 삭제됨' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
-  <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span></p>
+  <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span>${a.knownBy?.length || a.due ? `<br><small class="lm-hint">${esc([a.knownBy?.length && `아는 사람: ${asList(a.knownBy).join(', ')}`, a.due && `기한: ${a.due}`].filter(Boolean).join(' · '))}</small>` : ''}</p>
   <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </article>`).join('');
     const frameModes = Object.entries(FRAME_MODES).map(([value, label]) => {
@@ -805,6 +805,11 @@ function archivedAsNode(a) {
 
 // What cutting at `cut` would do, without changing anything.
 function planCut(memory, cut) {
+    // v2.8.40: past the last summary only the notes made since then go; the summaries all stay.
+    if (cut > memory.cursor) {
+        return { cut, removedNodes: [], sagaGoes: false, looseNodes: memory.timeline.filter(n => n.from < 0), chosen: memory.timeline.filter(n => n.from >= 0).map(node => ({ node, kept: true })),
+            restored: 0, coveredTo: memory.cursor, resummarize: 0, notesOnly: true };
+    }
     const boundNodes = memory.timeline.filter(n => n.from >= 0);
     const looseNodes = memory.timeline.filter(n => n.from < 0);
     const sagaGoes = !!memory.saga.text && memory.saga.coversTo >= cut;
@@ -877,29 +882,42 @@ function cutMemoryAt(memory, cut) {
     }
     // Ledger entries only remember when they last changed. Take the value from an undo snapshot
     // made before the cut when there is one; otherwise an entry changed after the cut goes.
-    const older = memory.history
-        .map(hh => { try { return JSON.parse(hh.snap); } catch { return null; } })
-        .filter(m => m && m.cursor < cut && m.cursor >= 0)
-        .sort((a, b) => b.cursor - a.cursor)[0];
-    const olderEntries = new Map((older?.ledger?.entries || []).map(e => [e.id, e]));
+    // v2.8.40: a step knows more than its last summary (the memo runs ahead), so each record and
+    // the scene are judged by their own mark, and the newest state from before the cut is taken.
+    const older = memory.history.map(hh => { try { return JSON.parse(hh.snap); } catch { return null; } }).filter(Boolean);
+    const newestBefore = (list, mark) => list.filter(x => mark(x) < cut).sort((a, b) => mark(b) - mark(a))[0];
+    const olderEntries = new Map();
+    for (const e of older.flatMap(m => m.ledger?.entries || [])) {
+        const at = e?.updatedAt ?? -1;
+        if (at < cut && !((olderEntries.get(e.id)?.updatedAt ?? -2) >= at)) olderEntries.set(e.id, e);
+    }
+    const sceneAt = (m) => (Number.isInteger(m.ledger?.scene?.at) ? m.ledger.scene.at : m.cursor >= 0 ? m.cursor : Infinity);
+    const olderScene = newestBefore(older.filter(m => m.ledger?.scene), sceneAt)?.ledger.scene;
     let ledgerDropped = 0;
     memory.ledger.entries = memory.ledger.entries.flatMap(e => {
         if ((e.updatedAt ?? -1) < cut) return [e];
         const prev = olderEntries.get(e.id);
-        if (prev && (prev.updatedAt ?? -1) < cut) return [prev];
+        if (prev) return [prev];
         ledgerDropped++;
         return [];
     });
     const at = memory.ledger.scene.at;
-    if (!(Number.isInteger(at) && at >= 0 && at < cut)) memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(older?.ledger?.scene || {}) };
+    if (!(Number.isInteger(at) && at >= 0 && at < cut)) memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(olderScene || {}) };
     for (const m of memory.cast || []) {
         m.growth = (m.growth || []).filter(g => (g.at ?? -1) < cut);
         m.quotes = (m.quotes || []).filter(q => (q.at ?? -1) < cut);
+        cutCalls(m, cut);
     }
     cutFollow(memory, cut);
+    cutPicks(cut);
+    if (memory.evalSet?.questions) memory.evalSet.questions = memory.evalSet.questions.filter(q => !(q?.to >= cut));
     const validIds = new Set([...newIds, ...memory.archive.filter(a => a.ownerId).map(a => a.id), ...(memory.saga.text ? [SAGA_OWNER] : [])]);
     memory.canon.facts = memory.canon.facts.filter(f => (f.cites || []).some(id => validIds.has(id)) && !(f.cites || []).some(id => removedIds.has(id)));
     memory.checkpoint = null;
+    if (plan.notesOnly) {
+        memory.rev = (memory.rev || 0) + 1;
+        return { ...plan, ledgerDropped, shown: 0 };
+    }
 
     // Messages: tags follow the kept summaries; originals no summary covers any more are shown.
     for (const msg of chat) if (msg?.extra) delete msg.extra.lm_owner;
@@ -919,12 +937,20 @@ function cutMemoryAt(memory, cut) {
     return { ...plan, ledgerDropped, shown: unhide.length };
 }
 
+// Forms of address first heard at message #cut or later.
+function cutCalls(member, cut) {
+    if (!Array.isArray(member.calls)) return;
+    member.calls = member.calls.filter(c => c && (c.manual || !(c.first >= cut)));
+    for (const c of member.calls) if (!c.manual && c.last >= cut) c.last = cut - 1;
+}
+
 function cutSummaryText(memory, plan) {
     const lines = [];
     if (plan.removedNodes.length || plan.sagaGoes) lines.push(`#${plan.cut}부터의 이야기가 담긴 요약 ${plan.removedNodes.length + (plan.sagaGoes ? 1 : 0)}개를 지워요${plan.sagaGoes ? " ('지금까지의 이야기' 포함)" : ''}.`);
     if (plan.restored) lines.push(`챕터나 '지금까지의 이야기'로 합쳐졌던 요약 ${plan.restored}개는 보관함에서 꺼내 되살려요.`);
     lines.push(plan.coveredTo >= 0 ? `남는 기억: #0~#${plan.coveredTo}.` : '남는 요약이 없어요.');
     if (plan.resummarize > 0) lines.push(`#${plan.coveredTo + 1}~#${plan.cut - 1} (${plan.resummarize}개)는 원본을 다시 보이게 하고, 다음 압축 때 다시 요약해요.`);
+    if (memory.follow?.mode === 'chat' && memory.follow.to >= plan.cut) lines.push('성격 기준으로 고른 구간이 잘려서 "지금처럼"으로 돌아가요.');
     lines.push('그 뒤에 생긴 사건·복선·캐릭터 변화·핵심 사실도 함께 빠져요. 위키는 뒤 내용이 섞여 있을 수 있어서, 끝나고 다시 만들기를 권해요.');
     return lines;
 }
@@ -932,8 +958,8 @@ function cutSummaryText(memory, plan) {
 async function runCutMemory({ cut = null, asked = false } = {}) {
     if (busy) return toastr.warning('작업 중입니다.');
     const memory = getMemory(false);
-    if (!memory || !hasContent(memory)) return toastr.info('지울 기억이 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    if (!memory || !hasAnything(memory)) return toastr.info('지울 기억이 없어요.');
+    const chatId = chatMark();
     const { chat } = ctx();
     if (cut === null) {
         const suggested = foreignTailCut(memory);
@@ -945,7 +971,8 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
         if (!/^#?\d+$/.test(typed)) return toastr.warning('메시지 번호를 숫자로 적어 주세요.');
         cut = Number(typed.replace('#', '')) + 1;
     }
-    if (cut > memory.cursor) return toastr.info(`기억은 #${memory.cursor}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
+    const reach = memoryReach(memory);
+    if (cut > reach) return toastr.info(`기억은 #${reach}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
     const plan = planCut(memory, cut);
     if (!asked) {
         const ok = await lmConfirm(`#${cut - 1}까지의 기억만 남기기`, cutSummaryText(memory, plan).join('<br>') + '<br><br>되돌리기로 되돌릴 수 있어요. 진행할까요?');
@@ -969,7 +996,7 @@ async function checkBranchMemory() {
     if (cut < 0 || busy) return;
     const key = `${cut}:${memory.cursor}`;
     if (memory.cutDeclined === key) return;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const plan = planCut(memory, cut);
     const ok = await lmConfirm('채팅보다 앞서 있는 기억',
         `이 채팅의 메시지로는 #${cut - 1}까지만 요약이 확인되는데, 기억은 #${memory.cursor}까지 요약돼 있어요. 분기한 채팅이라 원래 채팅의 뒷이야기가 따라왔거나, 요약된 메시지가 지워진 것 같아요.<br><br>${cutSummaryText(memory, plan).join('<br>')}<br><br>#${cut - 1}까지의 기억만 남길까요? 나중에 기억장 → 더보기 → '이 지점 이후 기억 지우기'로도 할 수 있어요.`,
@@ -1007,7 +1034,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     if (busy) return toastr.warning('작업이 끝난 뒤에 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = getMemory(true);
     const root = document.createElement('div');
     const t0 = performance.now();
@@ -1576,8 +1603,9 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             const data = JSON.parse(await file.text());
             if (data?.type === 'dont-think-of-elephant-settings') {
                 if (!await lmConfirm('설정 가져오기', '파일의 설정으로 이 확장의 설정을 바꿀까요?')) return;
-                applyImportedSettings(data);
+                const skipped = applyImportedSettings(data);
                 toastr.success('설정을 가져왔어요.');
+                if (skipped.length) toastr.warning(`값이 이상한 설정 ${skipped.length}개는 지금 값을 그대로 뒀어요: ${esc(skipped.slice(0, 5).join(', '))}${skipped.length > 5 ? ' …' : ''}`, APP_NAME, { timeOut: 12000 });
                 return;
             }
             if (!data || !Array.isArray(data.timeline) || !data.ledger) throw new Error('코끼리를 생각하지마 기억 파일이 아니에요.');

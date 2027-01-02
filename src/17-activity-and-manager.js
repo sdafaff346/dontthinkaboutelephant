@@ -9,7 +9,7 @@ const ACT_LABELS = {
 function logActivity(kind, text, level = 'ok') {
     let chatId = null;
     try {
-        chatId = hasChat() ? ctx().getCurrentChatId() : null;
+        chatId = hasChat() ? chatMark() : null;
     } catch {
         chatId = null;
     }
@@ -82,7 +82,7 @@ function estimateCorpusSize(memory) {
 }
 
 function corpusCount(memory) {
-    const key = `${ctx().getCurrentChatId()}|${ctx().chat.length}|${memory.cursor}|${memory.events.length}|${memory.archive.length}|${getSettings().indexAllMessages}`;
+    const key = `${chatMark()}|${ctx().chat.length}|${memory.cursor}|${memory.events.length}|${memory.archive.length}|${getSettings().indexAllMessages}`;
     if (corpusCountCache.key !== key) {
         corpusCountCache.key = key;
         corpusCountCache.count = estimateCorpusSize(memory);
@@ -114,7 +114,7 @@ function renderLive() {
     const rows = [];
 
     if (bgJob?.state === 'running' || bgJob?.state === 'stopping') {
-        const here = bgJob.ref.chatId === ctx().getCurrentChatId();
+        const here = stillSameChat(refMark(bgJob.ref));
         const waiting = bgQueue.length ? ` · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}` : '';
         rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${waiting}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝난 구간은 바로 그 채팅에 저장돼요</span>`));
     } else if (bgWaitingTab && bgQueue.length) {
@@ -146,18 +146,18 @@ function renderLive() {
         const ix = activity.last.index;
         const autoNote = s.autoIndex ? '' : ' · 자동 색인 꺼짐';
         if (syncing) rows.push(liveRow('busy', '색인', `맞추는 중 · ${scope}`, null, 'autoIndex'));
-        else if (s.vectorEnabled && !s.autoIndex && !(syncState.error && syncState.chatId === ctx().getCurrentChatId())) {
-            rows.push(liveRow('off', '색인', syncState.chatId === ctx().getCurrentChatId()
+        else if (s.vectorEnabled && !s.autoIndex && !(syncState.error && syncState.chatId === chatMark())) {
+            rows.push(liveRow('off', '색인', syncState.chatId === chatMark()
                 ? `자동 색인 꺼짐 · 벡터 ${syncState.indexed.toLocaleString()}개로 검색 중`
                 : `자동 색인 꺼짐 · 회상 탭의 전체 색인 버튼으로 색인해요`, ix?.t, 'autoIndex'));
         }
         else if (!s.vectorEnabled) rows.push(liveRow('on', '색인', `키워드 검색 ${count.toLocaleString()}개 · ${scope}`));
         else if (localEmbedBlock()) rows.push(liveRow('off', '색인', `키워드 검색 ${count.toLocaleString()}개 · ${scope}<span class="lm-live-sub">${esc(LOCAL_BLOCK_TEXT[localEmbedBlock()])}</span>`));
-        else if (syncState.error && syncState.chatId === ctx().getCurrentChatId()) {
+        else if (syncState.error && syncState.chatId === chatMark()) {
             const wait = vectorCooling() ? ` · ${Math.max(1, Math.round((vectorHealth.coolUntil - Date.now()) / 60000))}분 뒤 다시 시도` : '';
             rows.push(liveRow('err', '색인', `벡터 오류 · 키워드 검색으로 대체 중${s.autoIndex ? wait : autoNote}<span class="lm-live-sub">${esc(syncState.error)}</span><button type="button" class="lm-link-btn lm-live-fix" data-lm-embed-test>${icon('plug')}임베딩 테스트</button>`, null, 'autoIndex'));
         }
-        else if (syncState.chatId !== ctx().getCurrentChatId()) rows.push(liveRow('idle', '색인', `확인 전 · 대상 ${count.toLocaleString()}개 · ${scope}`, null, 'autoIndex'));
+        else if (syncState.chatId !== chatMark()) rows.push(liveRow('idle', '색인', `확인 전 · 대상 ${count.toLocaleString()}개 · ${scope}`, null, 'autoIndex'));
         else rows.push(liveRow('on', '색인', `벡터 ${syncState.indexed.toLocaleString()}개 · ${scope}`, ix?.t, 'autoIndex'));
     }
 
@@ -195,7 +195,7 @@ function renderLive() {
 
 async function openActivityLog() {
     const c = ctx();
-    const chatId = hasChat() ? c.getCurrentChatId() : null;
+    const chatId = hasChat() ? chatMark() : null;
     const list = activity.log.filter(e => !e.chatId || e.chatId === chatId);
     const body = list.length
         ? list.map(e => `<li class="lm-log-item lm-live-${e.level === 'ok' ? 'on' : e.level}">
@@ -312,7 +312,7 @@ const RECALL_KIND_KO = { event: '사건', archive: '보관', raw: '원본 대사
 // The last reply's memory, layer by layer, with what recall picked and why.
 function lastInjectionHtml() {
     const li = lastInjection;
-    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const chatId = chatMark();
     if (!li || li.chatId !== chatId) {
         return `<section class="lm-peek lm-last-inj"><header><b>지난 답변에 넣은 기억</b></header><p class="lm-hint">이 채팅에서 아직 답변을 받지 않았어요. 답변을 한 번 받으면 무엇을 넣었는지 여기에 보여줘요.</p>${cacheCheckHtml()}</section>`;
     }
@@ -472,7 +472,7 @@ function updateStatus() {
         badge.textContent = shown > 999 ? '999+' : String(shown);
         badge.title = gapMsgs ? `미요약 ${count}개 + 빈 구간 ${gapMsgs}개` : `미요약 ${count}개`;
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     if (s.remindAt > 0 && !chatOff() && count >= s.remindAt && remindedFor !== chatId && !busy) {
         remindedFor = chatId;
         toastr.info(`미요약 메시지가 ${count}개 쌓였어요. 패널에서 압축을 눌러 코끼리에게 기억시켜 주세요.`, APP_NAME);

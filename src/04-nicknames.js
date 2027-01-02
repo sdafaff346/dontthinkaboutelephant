@@ -39,7 +39,7 @@ function nicknameTexts(speaker, upTo) {
     const c = ctx();
     const chat = c.chat || [];
     const end = Math.min(upTo, chat.length - 1);
-    const key = `${c.getCurrentChatId?.() || ''}|${end}|${chat.length}`;
+    const key = `${chatMark() || ''}|${end}|${chat.length}`;
     if (nickTextCache.key !== key) { nickTextCache.key = key; nickTextCache.texts = new Map(); }
     const who = normName(speaker);
     if (nickTextCache.texts.has(who)) return nickTextCache.texts.get(who);
@@ -85,7 +85,7 @@ function nicknameCounts(entry, memory) {
     if (!speaker) return null;
     const upTo = Number.isInteger(memory.cursor) ? memory.cursor : -1;
     if (upTo < 0) return null;
-    const key = `${ctx().getCurrentChatId?.() || ''}|${upTo}|${(ctx().chat || []).length}|${speaker}|${hashString(entry.value)}`;
+    const key = `${chatMark() || ''}|${upTo}|${(ctx().chat || []).length}|${speaker}|${hashString(entry.value)}`;
     if (nickCountCache.has(key)) return nickCountCache.get(key);
     const texts = nicknameTexts(speaker, upTo);
     const items = run.items.map((x, i) => ({ ...x, i, n: countTerm(texts, x.term) }));

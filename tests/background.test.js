@@ -94,7 +94,7 @@ const { load, makeChat } = require('./harness');
     assert.strictEqual(await T.writeResultToChat(r2), 'ok');
     // v2.8.8: the undo step goes to the browser store, not into the chat file.
     assert.ok(!('history' in files.get('other')[0].chat_metadata.long_memory), 'no undo steps in the file');
-    assert.strictEqual((await h.sandbox.SillyTavern.libs.localforage.getItem(T.undoKey('other')))?.length, 1, 'undo step for the earlier state');
+    assert.strictEqual((await h.sandbox.SillyTavern.libs.localforage.getItem(T.undoKey('other\u0001rin.png')))?.length, 1, 'undo step for the earlier state');
 
     // edited by hand meanwhile: left for the user to decide when the chat is opened
     const f = files.get('other');

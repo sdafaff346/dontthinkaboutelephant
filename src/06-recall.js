@@ -1,29 +1,3 @@
-// ---------------------------------------------------------------- archive
-
-function archiveNode(memory, node, kind = 'timeline', ownerId = null) {
-    if (!node?.text) return;
-    if (memory.archive.some(a => a.id === node.id)) return;
-    memory.archive.push({
-        id: node.id,
-        ownerId,
-        kind,
-        title: node.title,
-        text: node.text,
-        keywords: node.keywords || [],
-        importance: node.importance || 3,
-        from: node.from,
-        to: node.to,
-        ...(node.tier ? { tier: node.tier } : {}),
-        ...(node.when ? { when: node.when } : {}),
-    });
-    const max = getSettings().archiveMax;
-    if (memory.archive.length > max) {
-        memory.archive.sort((a, b) => (a.importance - b.importance) || ((a.from ?? 0) - (b.from ?? 0)));
-        memory.archive.splice(0, memory.archive.length - max);
-        memory.archive.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
-    }
-}
-
 // ---------------------------------------------------------------- recall corpus
 // Retrieval units: extracted events, archived (compacted) notes and the original
 // text of summarized messages. Each unit has a stable numeric hash.
@@ -91,7 +65,7 @@ function buildCorpus(memory) {
         // would break the list sent to the AI.
         if (!e || typeof e.text !== 'string' || !e.text.trim()) continue;
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: eventDisplay(e), importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', id: e.id, text, display: eventDisplay(e), importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
     }
     // Summaries in the timeline. With layered memory the older ones are not in the always-on
     // block, so recall brings them back when the scene is about them; the ones in the block are
@@ -104,7 +78,7 @@ function buildCorpus(memory) {
     for (const a of memory.archive || []) {
         if (!a || a.rewound || typeof a.text !== 'string' || !a.text.trim()) continue;
         const text = `${a.title}: ${a.text}${asList(a.keywords).length ? ` | Keywords: ${asList(a.keywords).join(', ')}` : ''}`;
-        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: asList(a.keywords) });
+        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', id: a.id, text, display: `${a.title}: ${a.text}${entryLimits(a)}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: asList(a.keywords) });
     }
     const { chat } = ctx();
     const allMode = s.indexAllMessages;
@@ -452,8 +426,23 @@ function vectorHint(body, status) {
     }
 }
 
+// v2.8.40: an index is a chat's own. One made before is kept under the bare chat name and goes on
+// being used, so nobody pays for indexing again. When it turns out to hold nothing of this chat
+// (it is new here, or another character's chat of the same name), the chat starts its own.
+const INDEX_KEY = 'lm_index';
+
 function collectionId() {
-    return `longmem_${hashString(String(ctx().getCurrentChatId()))}`;
+    const mark = chatMark();
+    return `longmem_${hashString(String(ctx().chatMetadata?.[INDEX_KEY] === mark ? mark : chatName(mark)))}`;
+}
+
+function ownCollection(corpus, saved) {
+    const c = ctx();
+    const mark = chatMark();
+    if (!mark || chatName(mark) === mark || c.chatMetadata[INDEX_KEY] === mark || !corpus.length || corpus.some(x => saved.has(x.hash))) return false;
+    c.chatMetadata[INDEX_KEY] = mark;
+    c.saveMetadataDebounced?.();
+    return true;
 }
 
 // ST's vector settings default to "Local (Transformers)" even for people who never turned
@@ -1189,15 +1178,20 @@ async function syncVectors({ notify = false, full = false } = {}) {
     const memory = full ? getMemory(true) : getMemory(false);
     if (!memory) return;
     syncStop = false;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     syncing = true;
     let inserted = 0;
     let pendingTotal = 0;
     try {
         const corpus = buildCorpus(memory);
-        const id = collectionId();
-        const base = vectorBody({ collectionId: id });
-        const saved = new Set((await vectorRequest('list', base, null, { retries: 1 })).map(Number));
+        let base = vectorBody({ collectionId: collectionId() });
+        const list = async () => new Set((await vectorRequest('list', base, null, { retries: 1 })).map(Number));
+        let saved = await list();
+        if (!stillSameChat(chatId)) return;
+        if (ownCollection(corpus, saved)) {
+            base = vectorBody({ collectionId: collectionId() });
+            saved = await list();
+        }
         const wanted = new Set(corpus.map(x => x.hash));
         const toInsert = corpus.filter(x => !saved.has(x.hash));
         const toDelete = [...saved].filter(h => !wanted.has(h));
@@ -1484,7 +1478,7 @@ const RECALL_COOLDOWN_TURNS = 3;
 let recallRecent = { chatId: null, turns: [] };
 
 function recallTurns() {
-    const id = ctx().getCurrentChatId?.() ?? null;
+    const id = chatMark();
     if (recallRecent.chatId !== id) recallRecent = { chatId: id, turns: [] };
     return recallRecent.turns;
 }
@@ -1895,7 +1889,14 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) { why?.skip.set(r.item.hash, '바로 옆 원본 대사가 이미 뽑힘'); continue; }
         if (forTurn && r.item.kind === 'archive' && saidInBlock(r.item)) { why?.skip.set(r.item.hash, '기억 블록에 이미 같은 내용이 있음'); continue; }
         if (nearDuplicate(r.item, picked)) { why?.skip.set(r.item.hash, '이미 뽑힌 회상과 거의 같은 내용'); continue; }
-        const cost = estTokens(r.item.display);
+        let cost = estTokens(r.item.display);
+        // v2.8.40: the first one went in whole, however long it was.
+        if (!count && cost > maxTokens) {
+            const limits = r.item.display.match(/ \((?:known only by|due): [^()]*\)$/)?.[0] || '';
+            const body = r.item.display.slice(0, r.item.display.length - limits.length);
+            r.item = { ...r.item, display: endAtSentence(body.slice(0, Math.max(80, Math.floor(body.length * maxTokens / cost)))) + limits };
+            cost = estTokens(r.item.display);
+        }
         if (count && tokens + cost > maxTokens) { why?.skip.set(r.item.hash, `토큰 예산(${maxTokens}) 넘음`); continue; }
         picked.push(r);
         count++;

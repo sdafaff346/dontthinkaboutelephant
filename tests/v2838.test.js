@@ -100,10 +100,11 @@ const tests = {
         const o = setup();
         const f = () => o.m.follow && [o.m.follow.from, o.m.follow.to];
         o.m.follow = { ...plain(chatFollow), from: 10, to: 30 };
+        o.T.cutFollow(o.m, 31);
+        assert.deepStrictEqual(f(), [10, 30]);
+        // v2.8.40: the notes were read from the whole part, so they do not outlive half of it.
         o.T.cutFollow(o.m, 20);
-        assert.deepStrictEqual(f(), [10, 19]);
-        o.T.cutFollow(o.m, 5);
-        assert.ok(!o.m.follow, 'this branch never had that part');
+        assert.ok(!o.m.follow, 'this branch never had all of that part');
         o.m.follow = plain(chatFollow);
         const next = o.T.carryOver(o.m);
         assert.strictEqual(next.follow.notes[0].lines[0], EARLY);

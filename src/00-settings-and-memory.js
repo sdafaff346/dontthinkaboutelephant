@@ -367,7 +367,7 @@ const mediumCache = { key: '', value: 'inperson' };
 // call words, and how long the messages are.
 function detectMedium() {
     const { chat } = ctx();
-    const chatId = ctx().getCurrentChatId?.() || '';
+    const chatId = chatMark();
     const key = `${chatId}|${Math.floor((chat?.length || 0) / 25)}`;
     if (mediumCache.key === key) return mediumCache.value;
     const m35 = ctx().chatMetadata?.messenger35;
@@ -603,6 +603,39 @@ function lmInput(header, text, value = '', options = {}) {
 
 // v2.8.27: a question window can stay open for minutes. Meanwhile auto-compress (or another job)
 // may have started, or the chat may have been switched. Ask again right before the work begins.
+// v2.8.40: two characters can each have a chat of the same name (renamed, imported). The name alone
+// then mixed up their backups and let work begun in one go on in the other. The mark of a chat is
+// its name and whose chat it is: the character's card file, or the group.
+const MARK_SEP = '\u0001';
+
+function chatOwner(c = ctx()) {
+    if (c.groupId) return `g_${c.groupId}`;
+    return String(c.characters?.[c.characterId]?.avatar || '');
+}
+
+function chatMark(name = ctx().getCurrentChatId?.(), owner = chatOwner()) {
+    if (name === undefined || name === null || name === '') return null;
+    return owner ? `${name}${MARK_SEP}${owner}` : String(name);
+}
+
+const chatName = (mark) => (mark === undefined || mark === null ? null : String(mark).split(MARK_SEP)[0]);
+
+// What the browser keeps for a chat; else what an older version kept under its bare name.
+async function readByMark(keyOf, mark) {
+    const own = await store()?.getItem(keyOf(mark));
+    return own ?? (chatName(mark) === mark ? null : await store()?.getItem(keyOf(chatName(mark))));
+}
+
+// Is this the same story? Summaries, records and events carry random ids, so one they share
+// settles it. null: nothing to go by.
+function sameStory(a, b) {
+    const ids = (m) => new Set([m?.timeline, m?.archive, m?.events, m?.hooks, m?.ledger?.entries].flatMap(l => (Array.isArray(l) ? l : [])).map(x => x?.id).filter(Boolean));
+    const mine = ids(a);
+    const theirs = ids(b);
+    if (!mine.size || !theirs.size) return null;
+    return [...theirs].some(id => mine.has(id));
+}
+
 function blockedAfterAsk(chatId) {
     if (busy) { toastr.warning('창이 열려 있는 동안 다른 작업이 시작됐어요. 끝난 뒤에 다시 해 주세요.', APP_NAME); return true; }
     if (!stillSameChat(chatId)) { toastr.warning('그 사이 채팅이 바뀌어서 하지 않았어요.', APP_NAME); return true; }

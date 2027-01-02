@@ -55,16 +55,35 @@ function bgStallMs(settings = getSettings()) {
     return Math.max(10 * 60 * 1000, perCall * 1.5);
 }
 
+// The mark (chatMark) of the chat a job is for.
+function refMark(ref) {
+    return chatMark(ref?.chatId, ref?.groupId ? `g_${ref.groupId}` : String(ref?.avatar || ''));
+}
+
+// A finished result waiting for a chat, also one an older version kept under the bare name.
+async function bgLoad(mark) {
+    const own = await store()?.getItem(bgKey(mark));
+    if (own || chatName(mark) === mark) return own || null;
+    const old = await store()?.getItem(bgKey(chatName(mark)));
+    return old && refMark(old.ref) === mark ? old : null;
+}
+
+async function bgDrop(mark) {
+    const old = chatName(mark) === mark ? null : await store()?.getItem(bgKey(chatName(mark)));
+    await store()?.removeItem(bgKey(mark));
+    if (old && refMark(old.ref) === mark) await store()?.removeItem(bgKey(chatName(mark)));
+}
+
 function bgKey(chatId) {
     return `lm_bg_${hashString(String(chatId))}`;
 }
 
-function bgRunningFor(chatId = ctx().getCurrentChatId?.()) {
-    return !!bgJob && (bgJob.state === 'running' || bgJob.state === 'stopping') && bgJob.ref.chatId === chatId;
+function bgRunningFor(chatId = chatMark()) {
+    return !!bgJob && (bgJob.state === 'running' || bgJob.state === 'stopping') && refMark(bgJob.ref) === chatId;
 }
 
-function bgQueuedFor(chatId = ctx().getCurrentChatId?.()) {
-    return bgQueue.some(q => q.ref.chatId === chatId);
+function bgQueuedFor(chatId = chatMark()) {
+    return bgQueue.some(q => refMark(q.ref) === chatId);
 }
 
 // What a compress or an edit in the memory book changes. (Character notes are left out: opening
@@ -212,13 +231,15 @@ function retagMessages(messages, oldMemory, newMemory) {
 // 'edited' (the memory there was changed by hand meanwhile: asked about when it is opened).
 async function writeResultToChat(result) {
     const ref = result.ref;
-    if (!ref || ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    if (!ref || stillSameChat(refMark(ref))) return 'open';
     // v2.8.36: everything that takes time comes before the file is read, so that a message saved
     // from another tab has next to no time to fall between the reading and the writing.
     const lf = store();
+    const mark = refMark(ref);
     let kept = null;
+    let older = null; // kept under the bare chat name by an older version
     if (lf) {
-        try { kept = await lf.getItem(undoKey(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
+        try { kept = await lf.getItem(undoKey(mark)); if (!kept && mark !== chatName(mark)) older = await lf.getItem(undoKey(chatName(mark))); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
     }
     const { header, messages } = await readChatFile(ref);
     const oldMem = header.chat_metadata[META_KEY] || null;
@@ -229,7 +250,7 @@ async function writeResultToChat(result) {
     if (bgConflict(result, oldMem, messages)) return 'edited';
     // v2.8.8: that chat's undo steps are in the browser (or still in a file saved before v2.8.8).
     let history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
-    if (!history.length && Array.isArray(kept)) history = kept.slice();
+    if (!history.length) history = Array.isArray(kept) ? kept.slice() : ownSteps(older, oldMem);
     if (oldMem && getSettings().maxUndo > 0) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
@@ -239,16 +260,16 @@ async function writeResultToChat(result) {
     retagMessages(messages, oldMem, newMem);
     header.chat_metadata[META_KEY] = newMem;
     // The chat may have been opened while the file was being read.
-    if (ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    if (stillSameChat(refMark(ref))) return 'open';
     await writeChatFile(ref, header, messages);
     if (lf) {
-        try { await storeUndo(lf, ref.chatId, history); undoSaved.delete(String(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not stored', err); }
+        try { await storeUndo(lf, mark, history); undoSaved.delete(mark); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not stored', err); }
     }
     return 'ok';
 }
 
 async function bgSave(result) {
-    try { await store()?.setItem(bgKey(result.chatId), result); } catch (err) { console.warn(LOG_PREFIX, 'background result not stored', err); }
+    try { await store()?.setItem(bgKey(refMark(result.ref) ?? result.chatId), result); } catch (err) { console.warn(LOG_PREFIX, 'background result not stored', err); }
 }
 
 async function bgSaveQueue() {
@@ -308,7 +329,7 @@ async function bgKeep(job, { partial }) {
 // that are not saved yet); any other chat is read from its file.
 async function runBackgroundJob(entry) {
     const ref = entry.ref;
-    const isOpen = ctx().getCurrentChatId?.() === ref.chatId;
+    const isOpen = stillSameChat(refMark(ref));
     let chat;
     let meta;
     if (isOpen) {
@@ -464,7 +485,7 @@ async function startBackgroundCompress({ asked = false } = {}) {
     if (!SELF_URL) return toastr.warning('이 브라우저에서는 백그라운드 압축을 시작할 수 없어요. 보통 압축을 써 주세요.');
     const ref = currentChatRef();
     if (!ref) return toastr.warning('이 채팅은 백그라운드로 압축할 수 없어요. 보통 압축을 써 주세요.');
-    if (bgRunningFor(ref.chatId) || bgQueuedFor(ref.chatId)) return toastr.info('이 채팅은 이미 백그라운드 압축 중이거나 줄에 있어요.', APP_NAME);
+    if (bgRunningFor(refMark(ref)) || bgQueuedFor(refMark(ref))) return toastr.info('이 채팅은 이미 백그라운드 압축 중이거나 줄에 있어요.', APP_NAME);
     const { start, end, count } = unsummarizedRange();
     const batches = count > 0 ? planBatches(start, end) : [];
     if (!batches.length) return toastr.info(`압축할 메시지가 없습니다. (최근 ${getSettings().keepRecent}개는 원본 유지)`);
@@ -533,12 +554,12 @@ async function bgPump() {
 
 async function bgFinish({ job, result, outcome, stopped, errors }) {
     const label = job.label;
-    const chatId = job.ref.chatId;
+    const chatId = refMark(job.ref);
     const advanced = !!result && result.memory.cursor > job.baseCursor;
     const lastErr = errors.length ? errors[errors.length - 1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120) : '';
     if (!advanced) {
         bgNotice = { label, text: stopped ? '중지했어요. 끝난 구간이 없어요' : `끝내지 못했어요${lastErr ? ` · ${lastErr}` : ''}`, level: stopped ? 'warn' : 'err', at: Date.now() };
-        try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
+        try { await bgDrop(chatId); } catch { /* nothing stored */ }
         logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
         if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
         if (!stopped) notifyWorkDone(`${label} · 백그라운드 압축을 ${bgNotice.text}`);
@@ -546,24 +567,24 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
     }
     const reached = result.memory.cursor;
     const tail = reached >= job.target ? '' : stopped ? ' (중지해서 여기까지만)' : ` (#${reached}까지만 끝났어요${lastErr ? `: ${lastErr}` : ''})`;
-    if (ctx().getCurrentChatId?.() === chatId) {
+    if (stillSameChat(chatId)) {
         // Another job may be running in this chat right now; try again a few times.
         let applied = await applyBackgroundResult({ quiet: false });
-        for (let k = 0; k < 6 && !applied && ctx().getCurrentChatId?.() === chatId && busy; k++) {
+        for (let k = 0; k < 6 && !applied && stillSameChat(chatId) && busy; k++) {
             await sleep(5000);
             applied = await applyBackgroundResult({ quiet: false });
         }
-        if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
+        if (!applied && await bgLoad(chatId)) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
         else bgNotice = { label, text: `요약이 끝나서 기억에 넣었어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
         notifyWorkDone(`${label} · ${bgNotice.text}`);
         return;
     }
     if (outcome === 'ok') {
-        try { await store()?.removeItem(bgKey(chatId)); } catch { /* fine */ }
+        try { await bgDrop(chatId); } catch { /* fine */ }
         bgNotice = { label, text: `요약이 끝나서 그 채팅에 저장했어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
         toastr.success(`${esc(label)} 채팅 요약이 끝나서 그 채팅에 저장했어요${esc(tail)}.`, APP_NAME, { timeOut: 10000 });
     } else if (outcome === 'changed') {
-        try { await store()?.removeItem(bgKey(chatId)); } catch { /* fine */ }
+        try { await bgDrop(chatId); } catch { /* fine */ }
         bgNotice = { label, text: '요약하는 동안 그 채팅의 메시지가 바뀌어서 저장하지 않았어요. 다시 압축해 주세요', level: 'warn', at: Date.now() };
         toastr.warning(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 12000 });
     } else {
@@ -600,10 +621,10 @@ async function resumeBackgroundQueue() {
     // Results finished before the tab closed go in first.
     for (const e of list) {
         try {
-            const r = await store()?.getItem(bgKey(e.ref.chatId));
-            if (r?.ref && ctx().getCurrentChatId?.() !== e.ref.chatId) {
+            const r = await bgLoad(refMark(e.ref));
+            if (r?.ref && !stillSameChat(refMark(e.ref))) {
                 const outcome = await writeResultToChat(r).catch(() => 'later');
-                if (outcome === 'ok' || outcome === 'behind' || outcome === 'changed') await store()?.removeItem(bgKey(e.ref.chatId));
+                if (outcome === 'ok' || outcome === 'behind' || outcome === 'changed') await bgDrop(refMark(e.ref));
             }
         } catch { /* try again later */ }
     }
@@ -626,13 +647,13 @@ async function resumeBackgroundQueue() {
 async function applyBackgroundResult({ quiet = true } = {}) {
     const lf = store();
     if (!lf || !hasChat() || globalThis.__LM_DETACHED__) return false;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     if (bgRunningFor(chatId)) return false;
     let result = null;
-    try { result = await lf.getItem(bgKey(chatId)); } catch { return false; }
-    if (!result || result.chatId !== chatId || !result.memory) return false;
-    if (ctx().getCurrentChatId() !== chatId || busy) return false;
-    const drop = async () => { try { await lf.removeItem(bgKey(chatId)); } catch { /* fine */ } };
+    try { result = await bgLoad(chatId); } catch { return false; }
+    if (!result || result.chatId !== chatName(chatId) || !result.memory) return false;
+    if (!stillSameChat(chatId) || busy) return false;
+    const drop = async () => { try { await bgDrop(chatId); } catch { /* fine */ } };
     const memory = getMemory(true);
     const { chat } = ctx();
     const cursor = result.memory.cursor;
@@ -652,7 +673,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
             `<p>${BG_CONFLICT_TEXT[conflict]}</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
             { okButton: '결과 넣기', cancelButton: '버리기' });
         if (!ok) { await drop(); return false; }
-        if (ctx().getCurrentChatId() !== chatId || busy) return false;
+        if (!stillSameChat(chatId) || busy) return false;
         // The window can stay open for long: the messages and the memory are looked at again.
         if (!unchanged()) return refuse();
         if (cursor <= memory.cursor) { await drop(); return false; }

@@ -397,7 +397,7 @@ async function harvestVoices() {
     const speakers = speakerSamples();
     if (!speakers.length) return toastr.info('말투를 모을 만큼 대사가 쌓인 캐릭터가 없어요.');
     const memory = getMemory(true);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const existing = speakers.map(sp => castFind(memory, sp.name)).filter(m => m && m.speech && !m.lockSpeech);
     let overwrite = false;
     if (existing.length) {
@@ -503,7 +503,7 @@ async function runFindShifts() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const memory = getMemory(true);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const episodes = shiftlessEpisodes(memory);
     const relations = unlabeledRelations(memory);
     if (!episodes.length && !relations.length) return toastr.info('찾을 게 없어요. 모든 기억에 관계·변화가 이미 정리돼 있어요.', '관계·변화 찾기');
@@ -648,7 +648,7 @@ async function cleanCharacterEntries() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const memory = getMemory(true);
     if (!characterEntries(memory).length) return toastr.info('기록부에 정리할 인물 항목이 없어요. (고정한 항목은 건드리지 않아요)');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const c = ctx();
     busy = true;
     abortController = new AbortController();

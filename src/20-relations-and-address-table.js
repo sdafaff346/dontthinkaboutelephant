@@ -1078,11 +1078,11 @@ function needsTranslation(memory) {
 const relKoMem = new Map();
 const relKoKey = (chatId) => `lm_relko_${chatId}`;
 
-async function loadRelKo(chatId = ctx().getCurrentChatId()) {
+async function loadRelKo(chatId = chatMark()) {
     const id = String(chatId ?? '');
     if (relKoMem.has(id)) return relKoMem.get(id);
     let saved = null;
-    if (id) { try { saved = await store()?.getItem(relKoKey(id)); } catch { /* no storage */ } }
+    if (id) { try { saved = await readByMark(relKoKey, id); } catch { /* no storage */ } }
     const dict = { on: !!saved?.on, names: { ...(saved?.names || {}) }, texts: { ...(saved?.texts || {}) } };
     relKoMem.set(id, dict);
     return dict;
@@ -1199,7 +1199,7 @@ function bindRelationKorean(root, memory, chart) {
     if (!btn || !memory) return;
     const more = root.querySelector('.lm-relko-more');
     const label = btn.querySelector('span');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const graph = relationGraph(memory);
     let dict = null;
     const show = (on) => {

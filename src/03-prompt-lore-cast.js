@@ -382,7 +382,7 @@ function unlinkedNames(memory) {
     const here = new Set(sceneNames(memory));
     const me = normName(ctx().name1 || '');
     const known = memory.cast.filter(m => m.core || m.speech);
-    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/&]/).map(x => x.trim())
+    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/&\n]/).map(x => x.trim())
         .filter(x => x && x.length <= 30 && nameScript(x) && normName(x) !== me && !known.some(m => memberNames(m).some(n => normName(n) === normName(x) || sameCharacterName(n, x))));
     if (!names.length) return none;
     const cast = known.filter(m => !memberNames(m).some(n => here.has(normName(n)) || normName(n) === me)

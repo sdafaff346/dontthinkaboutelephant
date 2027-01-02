@@ -125,12 +125,12 @@ Reply with only:
     return notes.slice(0, 6);
 }
 
-// The story is cut back to before message #cut.
+// The story is cut back to before message #cut. v2.8.40: notes read from a part that reaches past
+// it go as a whole: nobody can tell which sentence came from the messages that are gone.
 function cutFollow(memory, cut) {
     const f = memory.follow;
     if (f?.mode !== 'chat' || !(f.from >= 0)) return;
-    if (f.from >= cut) memory.follow = null;
-    else if (f.to >= cut) f.to = cut - 1;
+    if (f.to >= cut) memory.follow = null;
 }
 
 // A new chat keeps the choice, but its message numbers mean nothing there. Changes that came
@@ -202,7 +202,7 @@ async function chooseFollow() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = getMemory(true);
     const body = document.createElement('div');
     body.innerHTML = followDialogHtml(memory, cardCharacters().length > 0);

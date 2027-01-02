@@ -21,6 +21,9 @@ function fitToChat(memory) {
     }
 }
 
+const UNDO_KEEPS = new Set(['history', 'archive', 'checkOk', 'usage', 'trimmedAt', 'opsSinceBackup', 'tagVersion', 'eventRangesFixed', 'castDedupeAt', 'wikiDedupeAt', 'castCompact',
+    'verifyV252', 'whenV282', 'whenV2826', 'ensembleSeen', 'sagaCondenseFailed', 'sagaMergeFailed', 'hiddenRanges', 'evalSet', 'readings']);
+
 async function runUndo() {
     if (busy) return toastr.warning('작업 중에는 되돌릴 수 없습니다.');
     const memory = getMemory(false);
@@ -48,8 +51,10 @@ async function runUndo() {
     setHidden(toHide, true);
     setHidden(toUnhide, false);
     for (const i of toUnhide) { const m = ctx().chat[i]; if (m?.extra) delete m.extra.lm_hidden; }
-    for (const key of Object.keys(previous)) memory[key] = previous[key];
-    if (!('memoAt' in previous)) delete memory.memoAt;
+    // v2.8.40: what was added since and is not in the step goes too (a new "never recall" list
+    // stayed). Left alone: what a step leaves out on purpose, and bookkeeping.
+    for (const key of Object.keys(memory)) if (!(key in previous) && !UNDO_KEEPS.has(key)) delete memory[key];
+    for (const key of Object.keys(previous)) if (key !== 'usage' && key !== 'trimmedAt') memory[key] = previous[key];
     memory.hiddenRanges = listToRanges([...prevHidden].sort((a, b) => a - b));
     fitToChat(memory);
     retagFromRanges(memory);
@@ -72,7 +77,7 @@ const RESET_PARTS = [
     { id: 'canon', label: '핵심 사실', count: m => m.canon?.facts?.length || 0 },
     { id: 'ledger', label: '기록부', desc: '물건·관계·상태 같은 현재 상태와 지금 장면', count: m => m.ledger.entries.length + (Object.values(m.ledger.scene || {}).some(Boolean) ? 1 : 0) },
     { id: 'hooks', label: '복선', count: m => (m.hooks || []).length },
-    { id: 'cast', label: '캐릭터 노트', desc: '성격·말투 메모와 모아 둔 대사', count: m => (m.cast || []).length },
+    { id: 'cast', label: '캐릭터 노트', desc: '성격·말투 메모, 모아 둔 대사, 성격 기준', count: m => (m.cast || []).length || (m.follow ? 1 : 0) },
     { id: 'wiki', label: '위키', count: m => m.wiki?.pages?.length || 0 },
     { id: 'qna', label: '질문 기록', count: m => (m.qna || []).length },
     { id: 'archive', label: '보관함', desc: '지운 요약·기록을 모아 둔 곳. 되돌리기로 살릴 수 없어요', count: m => m.archive.length },
@@ -129,7 +134,7 @@ async function runReset({ only = null } = {}) {
     const memory = getMemory(false);
     if (!memory) return toastr.info('기억이 없습니다.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const hiddenCount = rangesToList(memory.hiddenRanges).length;
     const body = document.createElement('div');
     body.innerHTML = `<div class="lm-root lm-reset">

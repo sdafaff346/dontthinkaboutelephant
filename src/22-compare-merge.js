@@ -85,7 +85,7 @@ async function compareStyles() {
     const options = { [CURRENT_STYLE]: currentLabel, ...Object.fromEntries(Object.entries(styles).map(([id, st]) => [id, st.label])) };
     const other = Object.keys(styles).find(id => id !== s.promptStyle) || 'default';
     const est = estimateCompress([sample.batch]);
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const pick = document.createElement('div');
     pick.innerHTML = `
 <div class="lm-root lm-cmp-setup">
@@ -377,7 +377,7 @@ async function openMerge() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     if (busy) return toastr.warning('작업이 끝난 뒤에 해 주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const root = document.createElement('div');
     root.innerHTML = `
 <div class="lm-root lm-merge">
@@ -407,7 +407,7 @@ async function openMerge() {
             const lf = store();
             const key = handoffKey();
             const hand = key && lf ? await lf.getItem(key) : null;
-            if (hand?.memory && hand.chatId !== chatId) sources.push({ kind: 'handoff', label: `${hand.name || '이 캐릭터'}의 이어가기 기억`, last: hand.at, memory: hand.memory });
+            if (hand?.memory && hand.chatId !== chatName(chatId)) sources.push({ kind: 'handoff', label: `${hand.name || '이 캐릭터'}의 이어가기 기억`, last: hand.at, memory: hand.memory });
             sources.push(...await mergeSources());
         } catch (err) {
             console.warn(LOG_PREFIX, 'merge sources failed', err);

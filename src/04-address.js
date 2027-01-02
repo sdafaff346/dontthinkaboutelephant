@@ -450,7 +450,7 @@ function presentNames(memory) {
     const inner = [];
     const names = String(memory.ledger.scene?.present || '').replace(/[(（]([^()（）]*)[)）]/g, (_, x) => { inner.push(normName(x)); return ' '; });
     const cast = new Set((memory.cast || []).flatMap(memberNames).map(normName));
-    return [...new Set([...names.split(/[,，、;；/&]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
+    return [...new Set([...names.split(/[,，、;；/&\n]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
 }
 
 // Whose voice and feelings the next reply needs. The card's one character writes it, also when

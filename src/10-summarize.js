@@ -396,6 +396,10 @@ function findLedgerEntry(entries, cat, key) {
     return entries.find(e => e.cat === cat && (same(e.key, key) || (cat === 'item' && (e.aliases || []).some(a => same(a, key)))));
 }
 
+const NOBODY_RE = /^\s*(?:\[\s*\]|none|nobody|no one|no-one|없음|아무도 없음)\s*[.。]?\s*$/i;
+// The same person named twice (also in another spelling of the same name) is one person.
+const uniqueNames = (list) => list.filter((n, i) => list.findIndex(x => normName(x) === normName(n)) === i);
+
 function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     let applied = 0;
@@ -410,7 +414,14 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
             if (Number.isInteger(atIndex) && (memory.ledger.scene.at ?? -1) > atIndex) continue;
             let moved = false;
             for (const field of ['time', 'place', 'present', 'mood']) {
-                const v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
+                let v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
+                // v2.8.40: an empty list of people means that nobody is there. The ones who had
+                // left stayed in the scene.
+                if (field === 'present' && (Array.isArray(op[field]) ? !v.trim() : NOBODY_RE.test(String(v ?? '')))) {
+                    if (memory.ledger.scene.present) { memory.ledger.scene.present = ''; moved = true; }
+                    continue;
+                }
+                if (field === 'present' && typeof v === 'string') v = v.trim().replace(/\s*\n+\s*/g, ', ');
                 if (typeof v === 'string' && v.trim() && memory.ledger.scene[field] !== v.trim()) {
                     memory.ledger.scene[field] = v.trim();
                     moved = true;
@@ -434,14 +445,14 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         // v2.8.26: who found out, without rewriting the secret.
         if (kind === 'learn') {
             const known = existing?.knownBy || [];
-            const fresh = toList(op.who ?? op.knownBy).filter(n => !known.some(k => normName(k) === normName(n)));
+            const fresh = uniqueNames(toList(op.who ?? op.knownBy)).filter(n => !known.some(k => normName(k) === normName(n)));
             if (!known.length || !fresh.length || existing.pinned) continue;
             existing.knownBy = [...known, ...fresh];
             if (!newer) existing.updatedAt = atIndex;
             applied++;
             continue;
         }
-        const knownBy = Array.isArray(op.knownBy) ? toList(op.knownBy) : null;
+        const knownBy = Array.isArray(op.knownBy) ? uniqueNames(toList(op.knownBy)) : null;
         const due = typeof op.due === 'string' ? op.due.trim().slice(0, 80) : null;
         const rel = relationTag(cat, op);
         if (kind === 'set') {
@@ -453,7 +464,7 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
                 if (blind) {
                     existing.value = mergeLedgerValue(existing.value, value);
                     existing.importance = Math.max(existing.importance || 1, clampInt(op.importance, 1, 5, existing.importance));
-                    if (knownBy) existing.knownBy = [...new Set([...(existing.knownBy || []), ...knownBy])];
+                    if (knownBy) existing.knownBy = uniqueNames([...(existing.knownBy || []), ...knownBy]);
                     if (due) existing.due = due;
                     if (rel.label && !existing.label) existing.label = rel.label;
                     if (rel.tone && !existing.tone) existing.tone = rel.tone;
@@ -491,7 +502,7 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
             existing.updatedAt = atIndex;
             applied++;
         } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual && !unseen?.has(ledgerKey(existing.cat, existing.key))) {
-            archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
+            archiveEntry(memory, existing);
             entries.splice(entries.indexOf(existing), 1);
             applied++;
         }
@@ -734,7 +745,7 @@ function noteHiddenSkipped(indices, { auto = false } = {}) {
     if (!indices.length) return;
     const list = `#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}`;
     logActivity('compress', `숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 넣으려면 설정 → 요약 → '숨긴 메시지도 요약하기'`, 'warn');
-    const chatId = ctx().getCurrentChatId?.() ?? '';
+    const chatId = chatMark();
     if (auto && hiddenNoticed.has(chatId)) return;
     hiddenNoticed.add(chatId);
     toastr.warning(`다른 확장이나 /hide로 숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 이 메시지는 나중에 다시 보이게 해도 기억에 들어가지 않아요. 같이 요약하려면 설정 → 요약 → '숨긴 메시지도 요약하기'를 켜 주세요.`, APP_NAME, { timeOut: 15000, extendedTimeOut: 8000 });
@@ -782,19 +793,39 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
 
 // v2.8.32: a summary takes a while, and messages can be deleted meanwhile. The numbers of the
 // stretch then point at other messages: those were marked as summarized and hidden unread.
+// v2.8.40: an edit, another speaker or a message hidden by the user counts as well. The summary
+// was written from the old text, and the new text was hidden under it without being read.
+const asRead = (m) => ({ msg: m, mes: m?.mes, name: m?.name, user: !!m?.is_user, hidden: !!m?.is_system });
+
 function rememberMessages(batch) {
     const { chat } = ctx();
-    Object.defineProperty(batch, 'read', { value: batch.indices.map(i => ({ msg: chat[i], mes: chat[i]?.mes })), enumerable: false, configurable: true });
+    Object.defineProperty(batch, 'read', { value: batch.indices.map(i => asRead(chat[i])), enumerable: false, configurable: true });
     return batch;
 }
 
 function batchMoved(batch) {
     const { chat } = ctx();
-    return !!batch.read?.some((x, k) => { const now = chat[batch.indices[k]]; return !now || (now !== x.msg && now.mes !== x.mes); });
+    return !!batch.read?.some((x, k) => {
+        const now = chat[batch.indices[k]];
+        if (!now) return true;
+        const is = asRead(now);
+        return ['mes', 'name', 'user', 'hidden'].some(f => is[f] !== x[f]);
+    });
+}
+
+// A stretch that has not been sent yet and only had its text edited is read again. False when
+// messages moved or one of them is not to be summarized any more.
+function rereadBatch(batch) {
+    const { chat } = ctx();
+    if (!batch.read?.every((x, k) => { const now = chat[batch.indices[k]]; return now && now === x.msg && !!now.is_system === x.hidden && !summaryBodyEmpty(now); })) return false;
+    batch.lines = batch.indices.map(i => messageLine(chat[i], i, { thoughts: true }));
+    batch.tokens = estTokens(batch.lines.join('\n'));
+    rememberMessages(batch);
+    return true;
 }
 
 function noteBatchMoved() {
-    toastr.info('요약하는 동안 메시지가 지워져서 번호가 바뀌었어요. 엉뚱한 메시지를 숨기지 않게 이번 요약은 넣지 않았어요. 한 번 더 누르면 새 번호로 다시 해요.', APP_NAME, { timeOut: 9000 });
+    toastr.info('요약하는 동안 그 구간의 메시지가 바뀌거나 지워졌어요. 옛 내용으로 요약되지 않게 이번 요약은 넣지 않았어요. 한 번 더 누르면 지금 내용으로 다시 해요.', APP_NAME, { timeOut: 9000 });
 }
 
 function toList(value) {
@@ -938,27 +969,50 @@ function attachUndo(memory) {
     if (d && !d.enumerable) return;
     const fromFile = Array.isArray(memory.history) ? memory.history : [];
     Object.defineProperty(memory, 'history', { value: fromFile, writable: true, configurable: true, enumerable: false });
-    const chatId = ctx().getCurrentChatId?.();
-    if (chatId === undefined || chatId === null || chatId === '') return;
-    undoChat.set(memory, String(chatId));
+    const chatId = chatMark();
+    if (!chatId) return;
+    undoChat.set(memory, chatId);
     // v2.8.30: the name these steps and the backups are kept under, for a later rename.
     const c = ctx();
     if (c.chatMetadata && !c.chatMetadata[HOME_KEY]) {
-        c.chatMetadata[HOME_KEY] = String(chatId);
+        c.chatMetadata[HOME_KEY] = chatName(chatId);
+        c.chatMetadata[HOME_OWNER_KEY] = chatOwner();
         c.saveMetadataDebounced?.();
     }
     // A chat saved before v2.8.8: its steps move to the browser and leave the file on its next save.
     if (fromFile.length) { queueUndoSave(memory); return; }
     const lf = store();
     if (!lf) return;
-    lf.getItem(undoKey(chatId)).then(list => {
+    readUndo(lf, chatId, memory).then(list => {
         if (!Array.isArray(list) || !list.length) return;
         const h = memory.history;
         const known = new Set(h.map(x => x?.at));
         h.unshift(...list.filter(x => x && typeof x.snap === 'string' && !known.has(x.at)));
         while (h.length > Math.max(getSettings().maxUndo, 0)) h.shift();
-        undoSaved.set(String(chatId), undoSig(h));
+        undoSaved.set(chatId, undoSig(h));
     }).catch(err => console.warn(LOG_PREFIX, 'undo steps not loaded', err));
+}
+
+// The steps of an older list that belong to this memory. A step from before the first summary has
+// nothing to go by and comes along when others do.
+function ownSteps(list, memory) {
+    const known = (Array.isArray(list) ? list : []).filter(x => x && typeof x.snap === 'string')
+        .map(x => { try { return [x, sameStory(JSON.parse(x.snap), memory)]; } catch { return [x, false]; } });
+    return known.some(([, same]) => same) ? known.filter(([, same]) => same !== false).map(([x]) => x) : [];
+}
+
+async function readUndo(lf, chatId, memory) {
+    const list = await lf.getItem(undoKey(chatId));
+    const oldKey = undoKey(chatName(chatId));
+    if (Array.isArray(list) || oldKey === undoKey(chatId)) return list;
+    // v2.8.40: kept under the bare chat name before. Only this story's steps move over.
+    const old = await lf.getItem(oldKey);
+    const mine = ownSteps(old, memory);
+    if (!mine.length) return null;
+    await storeUndo(lf, chatId, mine);
+    const rest = old.filter(x => !mine.includes(x));
+    if (rest.length) await lf.setItem(oldKey, rest); else await lf.removeItem(oldKey);
+    return mine;
 }
 
 // The steps themselves were rewritten: the short signature cannot tell, so store them again.
@@ -997,14 +1051,16 @@ async function storeUndo(lf, chatId, list) {
     const key = undoKey(chatId);
     if (list.length) await lf.setItem(key, list.slice());
     else await lf.removeItem(key);
-    const index = ((await lf.getItem(UNDO_INDEX_KEY)) || []).filter(k => typeof k === 'string' && k !== key);
-    if (list.length) index.push(key);
-    while (index.length > UNDO_CHATS_MAX) {
-        const gone = index.shift();
-        await lf.removeItem(gone);
-        for (const id of [...undoSaved.keys()]) if (undoKey(id) === gone) undoSaved.delete(id);
-    }
-    await lf.setItem(UNDO_INDEX_KEY, index);
+    await inStoreQueue(UNDO_INDEX_KEY, async () => {
+        const index = ((await lf.getItem(UNDO_INDEX_KEY)) || []).filter(k => typeof k === 'string' && k !== key);
+        if (list.length) index.push(key);
+        while (index.length > UNDO_CHATS_MAX) {
+            const gone = index.shift();
+            await lf.removeItem(gone);
+            for (const id of [...undoSaved.keys()]) if (undoKey(id) === gone) undoSaved.delete(id);
+        }
+        await lf.setItem(UNDO_INDEX_KEY, index);
+    });
 }
 
 // v2.8.30: the reply stopped in the middle of the summary (the output limit). `kept` is what came.
@@ -1204,8 +1260,11 @@ function unsummarizedRange() {
     return { start, end, count: Math.max(0, end - start + 1) };
 }
 
-function stillSameChat(chatId) {
-    return ctx().getCurrentChatId() === chatId;
+// `chat` is what chatMark() gave when the work began. By name when either owner is not known.
+function stillSameChat(chat) {
+    const here = chatMark();
+    const owned = (x) => String(x ?? '').includes(MARK_SEP);
+    return here === chat || (!(owned(chat) && owned(here)) && chatName(here) === chatName(chat));
 }
 
 // v2.7.0: the range for "여기까지 요약" (#cursor+1 ~ #upTo), whatever the keep-recent setting says.
@@ -1240,7 +1299,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     if (!auto && !skipGaps) {
         const gaps = summaryGaps(getMemory(false));
         if (gaps.length) {
-            const gapChat = ctx().getCurrentChatId();
+            const gapChat = chatMark();
             const fill = await lmConfirm('요약이 빠진 구간',
                 `중간에 요약이 빠진 구간이 있어요: ${gapLabel(gaps)}. 기억을 지웠을 때 생겨요.<br><br>이 구간을 먼저 다시 요약할까요?`,
                 { okButton: '빈 구간 먼저 요약', cancelButton: '뒤쪽만 압축' });
@@ -1282,7 +1341,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (!batches.length) return toastr.info('요약할 내용이 없습니다.');
     }
     if ((!all && !picked) || auto) batches = batches.slice(0, 1);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const cursorAtAsk = getMemory(false)?.cursor ?? -1;
     // The stretch was worked out before the question window opened.
     const outdated = () => {
@@ -1369,7 +1428,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             const memory = getMemory(true);
             let cursorNow = memory.cursor;
             const changed = (batch) => memory.cursor !== cursorNow || batchMoved(batch);
-            if (wave.some(batchMoved)) { moved = true; break; }
+            if (wave.some(b => batchMoved(b) && !rereadBatch(b))) { moved = true; break; }
             const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
             const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
             // Fact sheet keys and hooks the earlier answers of this wave changed: the later

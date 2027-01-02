@@ -69,27 +69,29 @@ function taskProfile(task) {
 
 async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '', usage = '' } = {}) {
     const s = getSettings();
+    const home = getMemory(false); // the chat that asked: another one may be open when the answer comes
     // Calls that write memory notes end with the summary-language reminder.
     const primary = profileId === undefined ? taskProfile(task) : profileId;
     const reminder = writesMemory ? [cjkNote(userText, primary), languageReminder(writesMemory === 'ledger' ? 'ledger' : 'all')].filter(Boolean).join('\n') : '';
     if (reminder) userText = `${userText}\n\n${reminder}`;
     try {
         const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
-        noteUsage(usage || task, systemText.length + userText.length, String(out || '').length);
+        noteUsage(home, usage || task, systemText.length + userText.length, String(out || '').length);
         return out;
     } catch (err) {
         const fallback = s.fallbackProfileId;
         if (noFallback || !fallback || fallback === primary || !isBlockError(err) || abortController?.signal.aborted || signal?.aborted) throw err;
         logActivity('model', `${profileName(primary)}이(가) 거부해서 ${profileName(fallback)}(으)로 다시 보냈어요`, 'warn');
-        return callModelOnce(systemText, userText, { retries, expectTag, profileId: fallback, signal });
+        const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: fallback, signal });
+        noteUsage(home, usage || task, systemText.length + userText.length, String(out || '').length);
+        return out;
     }
 }
 
 // How much this chat's memory work has asked of the model. Characters / 3 is a rough token count
 // that holds for English and Korean alike within a factor that is fine for "is it a lot?".
-function noteUsage(task, inChars, outChars) {
+function noteUsage(memory, task, inChars, outChars) {
     try {
-        const memory = getMemory(false);
         if (!memory) return;
         const u = memory.usage || (memory.usage = { since: Date.now(), calls: 0, inTok: 0, outTok: 0, byTask: {} });
         const k = MODEL_TASKS[task] || USAGE_ONLY[task] ? task : 'other';

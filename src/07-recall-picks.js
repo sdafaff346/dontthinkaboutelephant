@@ -12,7 +12,7 @@ const PICK_CHARS_MAX = 20000;
 const PICKS_BY_NUMBER_MAX = 10;
 // Generation types that redo or extend the reply the picks already went into.
 const PICKS_KEEP_TYPES = new Set(['swipe', 'regenerate', 'continue', 'impersonate']);
-// Set when picks went into a prompt, so only that reply marks them used.
+// Set when picks went into a prompt, so only that reply marks them used: { chat, keys }.
 let picksSentFor = null;
 
 function recallPicks() {
@@ -22,7 +22,7 @@ function recallPicks() {
     const p = meta[PICKS_KEY];
     if (!p || typeof p !== 'object' || !Array.isArray(p.items)) return { items: [], usedAt: null };
     return {
-        items: p.items.filter(x => x && typeof x.display === 'string' && x.display.trim()).slice(0, PICKS_MAX),
+        items: p.items.filter(x => x && typeof x.display === 'string' && x.display.trim()).slice(0, PICKS_MAX).map(x => ({ ...x, key: pickKey(x) })),
         usedAt: Number.isInteger(p.usedAt) ? p.usedAt : null,
     };
 }
@@ -46,20 +46,86 @@ function picksWaiting() {
     return p && p.usedAt === null ? p.items.length : 0;
 }
 
+// v2.8.40: an original message is one pick, whichever piece of it was found; a note is known by
+// its id, so it stays the same pick after its wording was changed.
 function pickKey(item) {
+    if (item.kind === 'raw' && item.from >= 0) return `raw:${item.from}:${item.to ?? item.from}`;
+    const id = item.id ?? item.nodeId;
+    if (id) return `${item.kind}:${id}`;
     return `${item.kind}:${item.from ?? ''}:${item.to ?? ''}:${hashString(String(item.display || ''))}`;
 }
 
 // v2.8.30: the numbers of waiting picks move with a deletion, like every other stored number.
 function movePicks(map) {
     const p = recallPicks();
-    if (!map.size || !p?.items.length) return;
-    const at = (n) => (Number.isInteger(n) && n >= 0 ? map.point(n) : n);
-    const items = p.items.map(x => {
-        const moved = { ...x, from: at(x.from), to: at(x.to) };
-        return { ...moved, key: pickKey(moved) };
+    if (!p?.items.length) return;
+    const at = (n) => (map.size && Number.isInteger(n) && n >= 0 ? map.point(n) : n);
+    const items = p.items.flatMap(x => {
+        let moved = { ...x, from: at(x.from), to: at(x.to) };
+        // v2.8.40: a picked message that was deleted itself goes; its number is another one's now.
+        if (x.kind === 'raw' && x.from >= 0 && x.to - x.from <= PICKS_BY_NUMBER_MAX) {
+            moved = findPickedText(x, moved.from);
+            if (!moved) return [];
+        }
+        return [{ ...moved, key: pickKey(moved) }];
     });
-    savePicks({ items, usedAt: p.usedAt === null ? null : at(p.usedAt) }, { now: false });
+    const usedAt = p.usedAt === null ? null : at(p.usedAt);
+    if (JSON.stringify([items, usedAt]) !== JSON.stringify([p.items, p.usedAt])) savePicks({ items, usedAt }, { now: false });
+}
+
+// Where the picked message is now: first near the number it should have, then anywhere.
+function findPickedText(item, near) {
+    const body = (text) => String(text).replace(/^\[#\d+\]\s*/gm, '').trim();
+    const size = item.to - item.from;
+    const want = body(item.display);
+    const last = (ctx().chat?.length || 0) - 1 - size;
+    const order = Array.from({ length: Math.max(0, last + 1) }, (_, i) => i).sort((a, b) => Math.abs(a - near) - Math.abs(b - near));
+    const from = order.find(i => want && body(fullRawText(i, i + size)).includes(want));
+    return from === undefined ? null : { ...item, from, to: from + size, display: fullRawText(from, from + size) };
+}
+
+// v2.8.40: a pick kept the words it had when it was chosen. What it says now, or null when that
+// message or note is gone.
+function freshPick(item) {
+    const put = (display) => (String(display || '').trim() ? { ...item, display: String(display).slice(0, PICK_CHARS_MAX) } : null);
+    if (item.kind === 'raw') {
+        if (!(item.from >= 0)) return item;
+        if (item.to >= (ctx().chat?.length || 0)) return null;
+        return item.to - item.from > PICKS_BY_NUMBER_MAX ? item : put(fullRawText(item.from, item.to));
+    }
+    const memory = getMemory(false);
+    if (!item.id || !memory) return item;
+    const named = (x) => `${x.title}: ${x.text}`;
+    if (item.kind === 'event') {
+        const e = memory.events.find(x => x?.id === item.id);
+        return e ? put(eventDisplay(e)) : null;
+    }
+    // A summary folded into a chapter goes on in the archive under the same id.
+    const node = memory.timeline.find(x => x?.id === item.id);
+    if (node) return put(named(node));
+    const kept = memory.archive.find(x => x?.id === item.id && !x.rewound);
+    if (kept) return put(named(kept) + entryLimits(kept));
+    const back = memory.ledger.entries.find(x => x?.id === item.id);
+    return back ? put(`${CATEGORY_EN[back.cat] || back.cat}: ${back.key}: ${back.value}${entryLimits(back)}`) : null;
+}
+
+// Brings the waiting picks up to date (after an edit, before they are sent).
+function refreshPicks() {
+    const p = recallPicks();
+    if (!p?.items.length) return p;
+    const items = p.items.map(freshPick).filter(Boolean);
+    if (JSON.stringify(items.map(x => x.display)) === JSON.stringify(p.items.map(x => x.display))) return p;
+    if (items.length < p.items.length) logActivity('recall', `직접 고른 기억 ${p.items.length - items.length}개는 원본이 지워져서 예약에서 뺐어요`);
+    const next = { items, usedAt: items.length ? p.usedAt : null };
+    savePicks(next, { now: false });
+    return next;
+}
+
+// The memory is cut back to before message #cut: what was picked from after it goes as well.
+function cutPicks(cut) {
+    const p = recallPicks();
+    const items = p?.items.filter(x => !((x.to ?? x.from) >= cut)) || [];
+    if (p && items.length < p.items.length) savePicks({ items, usedAt: items.length ? p.usedAt : null }, { now: false });
 }
 
 function isPicked(item) {
@@ -88,6 +154,7 @@ function togglePick(item) {
     p.items.push({
         key,
         kind: ['event', 'archive', 'raw', 'node'].includes(item.kind) ? item.kind : 'event',
+        ...(item.id ?? item.nodeId ? { id: item.id ?? item.nodeId } : {}),
         from,
         to,
         when: String(item.when || '').slice(0, 80),
@@ -158,34 +225,44 @@ function fitPicks(items, budget = PICKS_BUDGET) {
 // The picks for this generation. A new reply after the one that used them releases them.
 function picksForTurn(type) {
     picksSentFor = null;
-    const p = recallPicks();
+    const p = refreshPicks();
     if (!p || !p.items.length) return [];
     if (p.usedAt !== null && !PICKS_KEEP_TYPES.has(type)) {
         savePicks({ items: [], usedAt: null }, { now: false });
         logActivity('recall', `직접 고른 기억 ${p.items.length}개는 지난 답변에 넣었으니 예약을 풀었어요`);
         return [];
     }
-    if (type !== 'impersonate') picksSentFor = ctx().getCurrentChatId?.() ?? null;
+    if (type !== 'impersonate') picksSentFor = { chat: chatMark(), keys: p.items.map(x => x.key) };
     return fitPicks(p.items);
 }
 
 // What the next new reply would get (for the preview): used picks will be released by then.
 function pendingPicks() {
     const p = recallPicks();
-    return p && p.usedAt === null ? fitPicks(p.items) : [];
+    return p && p.usedAt === null ? fitPicks(p.items.map(freshPick).filter(Boolean)) : [];
 }
 
 // A reply arrived: the picks it was given are now used.
 function notePicksUsed(id, type) {
-    if (!picksSentFor || picksSentFor !== (ctx().getCurrentChatId?.() ?? null)) return;
+    if (!picksSentFor || !stillSameChat(picksSentFor.chat)) return;
     if (['quiet', 'impersonate', 'first_message'].includes(type)) return;
     const msg = ctx().chat?.[id];
     if (!msg || msg.is_user || !String(msg.mes ?? '').trim()) return;
+    const { keys } = picksSentFor;
     picksSentFor = null;
     const p = recallPicks();
     if (!p || !p.items.length || p.usedAt !== null) return;
-    savePicks({ items: p.items, usedAt: id }, { now: false });
-    toastr.info(`직접 고른 기억 ${p.items.length}개를 이번 답변에 넣었어요. 이 답변을 스와이프·재생성하면 다시 넣고, 다음 메시지를 보내면 예약이 풀려요.`, APP_NAME, { timeOut: 7000 });
+    const sent = p.items.filter(x => keys.includes(x.key));
+    // v2.8.40: picked while this reply was being written: it has not been sent, so it waits.
+    const waiting = p.items.filter(x => !keys.includes(x.key));
+    if (waiting.length) {
+        savePicks({ items: waiting, usedAt: null }, { now: false });
+        if (sent.length) toastr.info(`먼저 고른 기억 ${sent.length}개를 이번 답변에 넣었어요. 답변을 쓰는 동안 고른 ${waiting.length}개는 다음 답변에 넣을게요.`, APP_NAME, { timeOut: 7000 });
+        return;
+    }
+    if (!sent.length) return;
+    savePicks({ items: sent, usedAt: id }, { now: false });
+    toastr.info(`직접 고른 기억 ${sent.length}개를 이번 답변에 넣었어요. 이 답변을 스와이프·재생성하면 다시 넣고, 다음 메시지를 보내면 예약이 풀려요.`, APP_NAME, { timeOut: 7000 });
 }
 
 function recallLine(item) {
@@ -210,9 +287,12 @@ function picksText(items) {
 // Drops automatic results that are the same memory as a pick.
 function withoutPicked(results, items) {
     if (!items?.length) return results;
-    const keys = new Set(items.map(x => x.key));
-    const spans = items.map(x => `${x.kind}:${x.from}:${x.to}`);
-    return results.filter(r => !keys.has(pickKey(r.item)) && !spans.includes(`${r.item.kind}:${r.item.from}:${r.item.to}`));
+    const keys = new Set(items.map(x => pickKey(x)));
+    // v2.8.40: by place only for original messages and for picks saved without an id. Everything
+    // from an earlier chat has the same place (-1), and picking one kept all the others out.
+    const spans = items.filter(x => x.from >= 0 && !x.id);
+    const inside = (r) => spans.some(x => x.kind === r.kind && (x.kind === 'raw' ? r.from >= x.from && r.to <= x.to : r.from === x.from && r.to === x.to));
+    return results.filter(r => !keys.has(pickKey(r.item)) && !inside(r.item));
 }
 
 // ---------------------------------------------------------------- picker window
@@ -222,6 +302,7 @@ async function openRecallPicker(query = '') {
     const c = ctx();
     let results = [];
     let note = '';
+    let asked = 0;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-pick-root">
       <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>다음 답변에 회상 넣기</h3></div>
@@ -253,8 +334,10 @@ async function openRecallPicker(query = '') {
                 return `<article class="lm-result${on ? ' lm-picked' : ''}"><header>${head(item)}${item.when ? `<span class="lm-hint lm-pick-when">${esc(item.when)}</span>` : ''}</header><p>${esc(item.display)}</p><div class="lm-card-foot"><button type="button" class="menu_button lm-pick-toggle" data-k="${k}" aria-pressed="${on}">${icon(on ? 'check' : 'plus')}<span>${on ? '넣기로 함 (누르면 취소)' : '다음 답변에 넣기'}</span></button></div></article>`;
             }).join('');
     };
+    const opened = chatMark();
     const search = async () => {
         const q = input.value.trim();
+        const run = ++asked; // a slow search must not write over the results of a later one
         if (!q) { results = []; note = ''; render(); return; }
         // v2.8.9: "#11" or "#10~#12" shows those original messages, whole, without searching.
         const numbered = numberedPicks(q);
@@ -270,9 +353,11 @@ async function openRecallPicker(query = '') {
         render();
         try {
             const out = await hybridRecall(memory, q, { topK: 12, budget: 12000 });
+            if (run !== asked || !stillSameChat(opened)) return;
             results = out.results;
             note = results.length ? '' : '떠올린 장면이 없어요. 다른 단어로 찾아보세요.';
         } catch (err) {
+            if (run !== asked) return;
             results = [];
             note = `검색하지 못했어요: ${errorDetail(err)}`;
         }

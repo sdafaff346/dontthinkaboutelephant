@@ -631,7 +631,7 @@ async function buildWiki({ pageId = '' } = {}) {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(false);
     if (!hasContent(memory)) return toastr.info('위키로 정리할 기억이 아직 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const plan = planWiki(memory);
     let only = null;
     if (pageId) {

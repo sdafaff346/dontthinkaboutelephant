@@ -519,7 +519,7 @@ async function runUnhideAll({ scope = null } = {}) {
     if (busy) return toastr.warning('작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = getMemory(false);
     const ours = new Set();
     c.chat.forEach((m, i) => { if (m?.is_system && m.extra?.lm_hidden) ours.add(i); });
@@ -632,6 +632,7 @@ function onMessageEdited(id) {
     runDeferredSync();
     const edited = ctx().chat[Number(id)];
     if (edited && heldChecks.get(edited)?.state === 'editing') finishFlaggedEdit(edited);
+    try { refreshPicks(); } catch (err) { console.warn(LOG_PREFIX, 'picks', err); }
     const memory = getMemory(false);
     if (!memory) return;
     const owner = ctx().chat[Number(id)]?.extra?.lm_owner;

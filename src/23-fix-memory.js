@@ -747,7 +747,7 @@ function applyFixes(memory, fixes) {
             // Written straight to the entry: the summary's own path leaves pinned ones and notes
             // alone, and the user has just said yes to this change.
             if (f.kind === 'delete') {
-                archiveNode(memory, { id: t.id, title: `${CATEGORY_EN[t.cat] || t.cat}: ${t.key}`, text: t.value, keywords: [t.key], importance: t.importance, from: t.updatedAt, to: t.updatedAt }, 'ledger');
+                archiveEntry(memory, t);
                 entries.splice(entries.indexOf(t), 1);
             } else if (f.kind === 'close') {
                 t.status = 'closed';

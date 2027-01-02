@@ -37,7 +37,7 @@ function maybeAutoCompress() {
     if (!memoryOn() || !s.autoCompress || busy || !hasChat() || autoTimer) return;
     if (externalTestRunning()) return noteExternalTest();
     if (unsummarizedRange().count < s.autoCompressAt) return;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     let tries = 0;
     const attempt = () => {
         autoTimer = null;
@@ -286,7 +286,7 @@ function trimLedger(memory, share = 0.4, { deep = false, deepest = false, last =
     let moved = 0;
     for (const e of candidates) {
         if (estTokens(ledgerText(memory.ledger)) <= limit) break;
-        archiveNode(memory, { id: e.id, title: `${CATEGORY_EN[e.cat] || e.cat}: ${e.key}`, text: e.value, keywords: [e.key], importance: e.importance, from: e.updatedAt, to: e.updatedAt }, 'ledger');
+        archiveEntry(memory, e);
         memory.ledger.entries = memory.ledger.entries.filter(x => x !== e);
         moved++;
     }
@@ -499,7 +499,7 @@ function pruneLedger(memory) {
         const stale = memory.cursor - (e.updatedAt ?? memory.cursor) > s.staleAfter;
         const drop = (e.status === 'closed' && e.importance <= 2) || (e.importance <= 1 && stale);
         if (drop) {
-            archiveNode(memory, { id: e.id, title: `${CATEGORY_EN[e.cat] || e.cat}: ${e.key}`, text: e.value, keywords: [e.key], importance: e.importance, from: e.updatedAt, to: e.updatedAt }, 'ledger');
+            archiveEntry(memory, e);
         }
         return !drop;
     });
@@ -607,7 +607,7 @@ async function runCompact() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(false);
     if (!memory || (!memory.timeline.length && !memory.ledger.entries.length)) return toastr.info('정리할 기억이 없습니다.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);

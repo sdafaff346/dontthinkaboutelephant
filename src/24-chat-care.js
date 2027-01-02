@@ -15,7 +15,7 @@ function memoryOn() {
 
 async function setChatOff(off) {
     if (!hasChat()) { toastr.info('채팅을 먼저 열어 주세요.', APP_NAME); return false; }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const hidden = (ctx().chat || []).filter(m => m?.is_system && m.extra?.lm_hidden).length;
     if (off && hidden) {
         const ok = await lmConfirm('이 채팅에서만 끄기',
@@ -70,24 +70,40 @@ function memorySize(memory) {
         cursor: memory?.cursor ?? -1,
         nodes: memory?.timeline?.length || 0,
         entries: memory?.ledger?.entries?.length || 0,
-        chars: memory ? String(memory.saga?.text || '').length + len(memory.timeline) + len(memory.ledger?.entries) + len(memory.archive) : 0,
+        // v2.8.40: these could all vanish without a word as long as the summaries were there.
+        events: memory?.events?.length || 0,
+        cast: memory?.cast?.length || 0,
+        pages: memory?.wiki?.pages?.length || 0,
+        chars: memory ? String(memory.saga?.text || '').length + len(memory.timeline) + len(memory.ledger?.entries) + len(memory.archive)
+            + len(memory.events) + len(memory.wiki?.pages) + (memory.cast || []).reduce((n, m) => n + String(m?.core || '').length + String(m?.speech || '').length + len(m?.quotes) + len(m?.growth), 0) : 0,
     };
+}
+
+const SIZE_PARTS = { nodes: '요약', entries: '기록', events: '사건', cast: '캐릭터', pages: '위키' };
+
+// "요약 5개 → 1개, 사건 30개 → 0개": only what became less.
+function shrunkText(was, now) {
+    return Object.entries(SIZE_PARTS).filter(([k]) => (was[k] || 0) > (now[k] || 0)).map(([k, label]) => `${label} ${was[k]}개 → ${now[k] || 0}개`).join(', ')
+        || `요약 ${was.nodes}개 → ${now.nodes}개`;
 }
 
 function memoryShrank(was, now) {
     if (!was || !(was.chars > 0)) return false;
     if (!now.chars) return was.nodes > 0 || was.chars >= 300;
-    return was.chars >= 3000 && now.chars < was.chars * 0.5;
+    if (was.chars >= 3000 && now.chars < was.chars * 0.5) return true;
+    return (was.events >= 10 && !now.events) || (was.cast >= 2 && !now.cast) || (was.pages >= 2 && !now.pages);
 }
 
 async function storeMemorySize(chatId, size) {
     const lf = store();
     if (!lf) return;
-    const all = (await lf.getItem(SIZES_KEY)) || {};
-    all[hashString(String(chatId))] = { ...size, at: Date.now() };
-    const keys = Object.keys(all);
-    if (keys.length > SIZES_MAX) keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - SIZES_MAX).forEach(k => delete all[k]);
-    await lf.setItem(SIZES_KEY, all);
+    await inStoreQueue(SIZES_KEY, async () => {
+        const all = (await lf.getItem(SIZES_KEY)) || {};
+        all[hashString(String(chatId))] = { ...size, at: Date.now() };
+        const keys = Object.keys(all);
+        if (keys.length > SIZES_MAX) keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - SIZES_MAX).forEach(k => delete all[k]);
+        await lf.setItem(SIZES_KEY, all);
+    });
 }
 
 // Called before every save and after every job. What was taken out while the chat was open is the
@@ -95,7 +111,7 @@ async function storeMemorySize(chatId, size) {
 // device, or this one when the page closed early, does not take it for a loss. An old copy of the
 // file cannot carry a mark newer than the one seen here.
 function noteMemorySize() {
-    const chatId = ctx()?.getCurrentChatId?.();
+    const chatId = chatMark();
     if (!chatId || sizeReadyFor !== chatId) return false;
     const memory = getMemory(false);
     const size = memorySize(memory);
@@ -118,10 +134,10 @@ async function checkMemoryLoss() {
     sizeReadyFor = null;
     const run = ++lossRun;
     const lf = store();
-    const chatId = ctx()?.getCurrentChatId?.();
+    const chatId = chatMark();
     if (!lf || !chatId || !hasChat()) return false;
     const was = ((await lf.getItem(SIZES_KEY)) || {})[hashString(String(chatId))];
-    const list = (await lf.getItem(backupKey(chatId))) || [];
+    const list = await readBackups(chatId);
     // Start-up reports the same chat twice; only the last look counts.
     if (run !== lossRun || !stillSameChat(chatId)) return false;
     const memory = getMemory(false);
@@ -132,11 +148,11 @@ async function checkMemoryLoss() {
     sizeReadyFor = chatId;
     noteMemorySize();
     if (!lost) return false;
-    logActivity('error', `기억이 갑자기 줄었어요: 요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개`, 'warn');
+    logActivity('error', `기억이 갑자기 줄었어요: ${shrunkText(was, now)}`, 'warn');
     // v2.8.39: a short notice instead of a window in the way, and it can be turned off.
     if (getSettings().lossNotice) {
         const useful = list.filter(b => memorySize(b?.data).chars > now.chars).length;
-        toastr.warning(`요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개. ${useful ? `여기를 누르면 백업 ${useful}개를 볼 수 있어요.` : '이 브라우저에는 더 큰 백업이 없어요.'} 직접 지웠다면 그냥 두세요.`,
+        toastr.warning(`${shrunkText(was, now)}. ${useful ? `여기를 누르면 백업 ${useful}개를 볼 수 있어요.` : '이 브라우저에는 더 큰 백업이 없어요.'} 직접 지웠다면 그냥 두세요.`,
             '기억이 줄었어요', { timeOut: 12000, ...(useful ? { onclick: () => { if (stillSameChat(chatId)) openBackups(); } } : {}) });
     }
     return true;
@@ -263,7 +279,7 @@ async function resummarizeAllStale() {
     if (busy) { toastr.warning('이미 작업 중입니다.'); return 0; }
     if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return 0; }
     if (bgRunningFor()) { toastr.info('이 채팅은 지금 백그라운드에서 압축하고 있어요. 끝난 뒤에 해 주세요.', APP_NAME); return 0; }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const targets = staleTargets(getMemory(false));
     const left = staleLeftText(targets);
     if (!targets.ready.length) {

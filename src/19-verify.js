@@ -528,7 +528,7 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
         toastr.info(scope === 'flagged' ? '확인할 곳이 남은 요약이 없어요.' : scope === 'unchecked' ? '아직 검수하지 않은 요약이 없어요.' : '검수할 요약이 없어요. 원본 메시지가 남아 있는 에피소드와, 합친 에피소드가 보관된 챕터만 검수할 수 있어요.');
         return 0;
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);

@@ -367,7 +367,7 @@ const mediumCache = { key: '', value: 'inperson' };
 // call words, and how long the messages are.
 function detectMedium() {
     const { chat } = ctx();
-    const chatId = ctx().getCurrentChatId?.() || '';
+    const chatId = chatMark();
     const key = `${chatId}|${Math.floor((chat?.length || 0) / 25)}`;
     if (mediumCache.key === key) return mediumCache.value;
     const m35 = ctx().chatMetadata?.messenger35;
@@ -603,6 +603,39 @@ function lmInput(header, text, value = '', options = {}) {
 
 // v2.8.27: a question window can stay open for minutes. Meanwhile auto-compress (or another job)
 // may have started, or the chat may have been switched. Ask again right before the work begins.
+// v2.8.40: two characters can each have a chat of the same name (renamed, imported). The name alone
+// then mixed up their backups and let work begun in one go on in the other. The mark of a chat is
+// its name and whose chat it is: the character's card file, or the group.
+const MARK_SEP = '\u0001';
+
+function chatOwner(c = ctx()) {
+    if (c.groupId) return `g_${c.groupId}`;
+    return String(c.characters?.[c.characterId]?.avatar || '');
+}
+
+function chatMark(name = ctx().getCurrentChatId?.(), owner = chatOwner()) {
+    if (name === undefined || name === null || name === '') return null;
+    return owner ? `${name}${MARK_SEP}${owner}` : String(name);
+}
+
+const chatName = (mark) => (mark === undefined || mark === null ? null : String(mark).split(MARK_SEP)[0]);
+
+// What the browser keeps for a chat; else what an older version kept under its bare name.
+async function readByMark(keyOf, mark) {
+    const own = await store()?.getItem(keyOf(mark));
+    return own ?? (chatName(mark) === mark ? null : await store()?.getItem(keyOf(chatName(mark))));
+}
+
+// Is this the same story? Summaries, records and events carry random ids, so one they share
+// settles it. null: nothing to go by.
+function sameStory(a, b) {
+    const ids = (m) => new Set([m?.timeline, m?.archive, m?.events, m?.hooks, m?.ledger?.entries].flatMap(l => (Array.isArray(l) ? l : [])).map(x => x?.id).filter(Boolean));
+    const mine = ids(a);
+    const theirs = ids(b);
+    if (!mine.size || !theirs.size) return null;
+    return [...theirs].some(id => mine.has(id));
+}
+
 function blockedAfterAsk(chatId) {
     if (busy) { toastr.warning('창이 열려 있는 동안 다른 작업이 시작됐어요. 끝난 뒤에 다시 해 주세요.', APP_NAME); return true; }
     if (!stillSameChat(chatId)) { toastr.warning('그 사이 채팅이 바뀌어서 하지 않았어요.', APP_NAME); return true; }
@@ -1268,7 +1301,7 @@ async function runUnhideAll({ scope = null } = {}) {
     if (busy) return toastr.warning('작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = getMemory(false);
     const ours = new Set();
     c.chat.forEach((m, i) => { if (m?.is_system && m.extra?.lm_hidden) ours.add(i); });
@@ -1381,6 +1414,7 @@ function onMessageEdited(id) {
     runDeferredSync();
     const edited = ctx().chat[Number(id)];
     if (edited && heldChecks.get(edited)?.state === 'editing') finishFlaggedEdit(edited);
+    try { refreshPicks(); } catch (err) { console.warn(LOG_PREFIX, 'picks', err); }
     const memory = getMemory(false);
     if (!memory) return;
     const owner = ctx().chat[Number(id)]?.extra?.lm_owner;
@@ -2264,7 +2298,7 @@ function tagQrMessage(id, type) {
 async function openQrSorter() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const rows = [];
     c.chat.forEach((m, i) => {
         if (!m || m.extra?.type === 'comment') return;
@@ -2349,7 +2383,7 @@ async function runAbsorbStoryQrs(indices = storyQrGaps(), { ask = true } = {}) {
     const memory = getMemory(false);
     if (!memory || !indices.length) return toastr.info('요약 구간 안에 빠져 있는 이야기 메시지가 없어요.', APP_NAME);
     const s = getSettings();
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const groups = groupStoryGaps(indices);
     if (ask) {
         const ok = await lmConfirm('이야기로 바꾼 메시지 넣기',
@@ -2518,7 +2552,7 @@ const messengerModeCache = { key: '', marks: [] };
 function messengerModeAt(index) {
     const meta = ctx().chatMetadata?.messenger35;
     if (!meta || !Array.isArray(meta.actions)) return '';
-    const key = `${ctx().getCurrentChatId?.() || ''}|${meta.actions.length}`;
+    const key = `${chatMark() || ''}|${meta.actions.length}`;
     if (messengerModeCache.key !== key) {
         messengerModeCache.key = key;
         messengerModeCache.marks = meta.actions
@@ -2679,6 +2713,14 @@ function completeObjects(text) {
     return out;
 }
 
+// v2.8.40: some models wrap the list they were asked for: {"events": [...]}. Only an object that
+// holds nothing but one list of records is unwrapped; anything else is a record of its own.
+function unwrapList(obj) {
+    const values = obj && typeof obj === 'object' ? Object.values(obj) : [];
+    const list = values.length === 1 && Array.isArray(values[0]) ? values[0] : null;
+    return list && list.every(x => x && typeof x === 'object' && !Array.isArray(x)) ? list : [obj];
+}
+
 function parseJsonLenient(str) {
     if (!str) return null;
     let s = str.replace(/```[a-zA-Z]*/g, '').trim();
@@ -2699,7 +2741,7 @@ function parseJsonLenient(str) {
     for (const attempt of attempts) {
         try {
             const parsed = JSON.parse(attempt);
-            return Array.isArray(parsed) ? parsed : [parsed];
+            return Array.isArray(parsed) ? parsed : unwrapList(parsed);
         } catch {
             // try next variant
         }
@@ -3117,7 +3159,7 @@ function unlinkedNames(memory) {
     const here = new Set(sceneNames(memory));
     const me = normName(ctx().name1 || '');
     const known = memory.cast.filter(m => m.core || m.speech);
-    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/&]/).map(x => x.trim())
+    const names = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/&\n]/).map(x => x.trim())
         .filter(x => x && x.length <= 30 && nameScript(x) && normName(x) !== me && !known.some(m => memberNames(m).some(n => normName(n) === normName(x) || sameCharacterName(n, x))));
     if (!names.length) return none;
     const cast = known.filter(m => !memberNames(m).some(n => here.has(normName(n)) || normName(n) === me)
@@ -3683,7 +3725,7 @@ function presentNames(memory) {
     const inner = [];
     const names = String(memory.ledger.scene?.present || '').replace(/[(（]([^()（）]*)[)）]/g, (_, x) => { inner.push(normName(x)); return ' '; });
     const cast = new Set((memory.cast || []).flatMap(memberNames).map(normName));
-    return [...new Set([...names.split(/[,，、;；/&]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
+    return [...new Set([...names.split(/[,，、;；/&\n]| and | 와 | 과 /).map(normName), ...inner.filter(x => cast.has(x))].filter(Boolean))];
 }
 
 // Whose voice and feelings the next reply needs. The card's one character writes it, also when
@@ -3972,7 +4014,7 @@ function nicknameTexts(speaker, upTo) {
     const c = ctx();
     const chat = c.chat || [];
     const end = Math.min(upTo, chat.length - 1);
-    const key = `${c.getCurrentChatId?.() || ''}|${end}|${chat.length}`;
+    const key = `${chatMark() || ''}|${end}|${chat.length}`;
     if (nickTextCache.key !== key) { nickTextCache.key = key; nickTextCache.texts = new Map(); }
     const who = normName(speaker);
     if (nickTextCache.texts.has(who)) return nickTextCache.texts.get(who);
@@ -4018,7 +4060,7 @@ function nicknameCounts(entry, memory) {
     if (!speaker) return null;
     const upTo = Number.isInteger(memory.cursor) ? memory.cursor : -1;
     if (upTo < 0) return null;
-    const key = `${ctx().getCurrentChatId?.() || ''}|${upTo}|${(ctx().chat || []).length}|${speaker}|${hashString(entry.value)}`;
+    const key = `${chatMark() || ''}|${upTo}|${(ctx().chat || []).length}|${speaker}|${hashString(entry.value)}`;
     if (nickCountCache.has(key)) return nickCountCache.get(key);
     const texts = nicknameTexts(speaker, upTo);
     const items = run.items.map((x, i) => ({ ...x, i, n: countTerm(texts, x.term) }));
@@ -4573,7 +4615,7 @@ async function runCanonPick() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(false);
     if (!memory || canonIndex(memory).length < 2) return toastr.info('요약이 두 개 이상 쌓이면 고를 수 있어요.', APP_NAME);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -4853,7 +4895,7 @@ function freshnessLine(memory) {
 function secretsText(memory) {
     // Names stay as written for the prompt. Notes in brackets go first: "Miru (tired, by the
     // door)" is one person, and where she stands has nothing to do with what she knows.
-    const present = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/]+/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const present = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/\n]+/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
         .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
@@ -4991,6 +5033,8 @@ function archiveNode(memory, node, kind = 'timeline', ownerId = null) {
         to: node.to,
         ...(node.tier ? { tier: node.tier } : {}),
         ...(node.when ? { when: node.when } : {}),
+        ...(node.knownBy?.length ? { knownBy: [...node.knownBy] } : {}),
+        ...(node.due ? { due: node.due } : {}),
     });
     const max = getSettings().archiveMax;
     if (memory.archive.length > max) {
@@ -4998,6 +5042,24 @@ function archiveNode(memory, node, kind = 'timeline', ownerId = null) {
         memory.archive.splice(0, memory.archive.length - max);
         memory.archive.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
     }
+}
+
+// A record of the fact sheet. v2.8.40: who knows a secret and when something is due go along.
+// Without them recall told a secret as if everyone knew it.
+function archiveEntry(memory, e) {
+    archiveNode(memory, {
+        id: e.id, title: `${CATEGORY_EN[e.cat] || e.cat}: ${e.key}`, text: e.value, keywords: [e.key], importance: e.importance,
+        from: e.updatedAt, to: e.updatedAt, knownBy: asList(e.knownBy), due: String(e.due || '').trim(),
+    }, 'ledger');
+}
+
+// " (known only by: ...; due: ...)". Only shown, not searched, so nothing has to be indexed again.
+function entryLimits(e) {
+    const bits = [
+        asList(e.knownBy).length && !/known only by/i.test(String(e.value ?? e.text ?? '')) && `known only by: ${asList(e.knownBy).join(', ')}`,
+        String(e.due || '').trim() && `due: ${String(e.due).trim()}`,
+    ].filter(Boolean);
+    return bits.length ? ` (${bits.join('; ')})` : '';
 }
 
 // ---------------------------------------------------------------- recall corpus
@@ -5067,7 +5129,7 @@ function buildCorpus(memory) {
         // would break the list sent to the AI.
         if (!e || typeof e.text !== 'string' || !e.text.trim()) continue;
         const text = eventEmbedText(e);
-        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', text, display: eventDisplay(e), importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
+        items.push({ hash: hashString(`ev|${e.id}|${text}`), kind: 'event', id: e.id, text, display: eventDisplay(e), importance: e.importance || 3, from: e.from, to: e.to, when: e.when || '', keywords: [...asList(e.keywords), ...asList(e.items), ...(e.place ? [String(e.place)] : [])], tags: asList(e.tags), characters: asList(e.characters) });
     }
     // Summaries in the timeline. With layered memory the older ones are not in the always-on
     // block, so recall brings them back when the scene is about them; the ones in the block are
@@ -5080,7 +5142,7 @@ function buildCorpus(memory) {
     for (const a of memory.archive || []) {
         if (!a || a.rewound || typeof a.text !== 'string' || !a.text.trim()) continue;
         const text = `${a.title}: ${a.text}${asList(a.keywords).length ? ` | Keywords: ${asList(a.keywords).join(', ')}` : ''}`;
-        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', text, display: `${a.title}: ${a.text}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: asList(a.keywords) });
+        items.push({ hash: hashString(`ar|${a.id}|${text}`), kind: 'archive', id: a.id, text, display: `${a.title}: ${a.text}${entryLimits(a)}`, importance: a.importance || 3, from: a.from, to: a.to, keywords: asList(a.keywords) });
     }
     const { chat } = ctx();
     const allMode = s.indexAllMessages;
@@ -5428,8 +5490,23 @@ function vectorHint(body, status) {
     }
 }
 
+// v2.8.40: an index is a chat's own. One made before is kept under the bare chat name and goes on
+// being used, so nobody pays for indexing again. When it turns out to hold nothing of this chat
+// (it is new here, or another character's chat of the same name), the chat starts its own.
+const INDEX_KEY = 'lm_index';
+
 function collectionId() {
-    return `longmem_${hashString(String(ctx().getCurrentChatId()))}`;
+    const mark = chatMark();
+    return `longmem_${hashString(String(ctx().chatMetadata?.[INDEX_KEY] === mark ? mark : chatName(mark)))}`;
+}
+
+function ownCollection(corpus, saved) {
+    const c = ctx();
+    const mark = chatMark();
+    if (!mark || chatName(mark) === mark || c.chatMetadata[INDEX_KEY] === mark || !corpus.length || corpus.some(x => saved.has(x.hash))) return false;
+    c.chatMetadata[INDEX_KEY] = mark;
+    c.saveMetadataDebounced?.();
+    return true;
 }
 
 // ST's vector settings default to "Local (Transformers)" even for people who never turned
@@ -6165,15 +6242,20 @@ async function syncVectors({ notify = false, full = false } = {}) {
     const memory = full ? getMemory(true) : getMemory(false);
     if (!memory) return;
     syncStop = false;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     syncing = true;
     let inserted = 0;
     let pendingTotal = 0;
     try {
         const corpus = buildCorpus(memory);
-        const id = collectionId();
-        const base = vectorBody({ collectionId: id });
-        const saved = new Set((await vectorRequest('list', base, null, { retries: 1 })).map(Number));
+        let base = vectorBody({ collectionId: collectionId() });
+        const list = async () => new Set((await vectorRequest('list', base, null, { retries: 1 })).map(Number));
+        let saved = await list();
+        if (!stillSameChat(chatId)) return;
+        if (ownCollection(corpus, saved)) {
+            base = vectorBody({ collectionId: collectionId() });
+            saved = await list();
+        }
         const wanted = new Set(corpus.map(x => x.hash));
         const toInsert = corpus.filter(x => !saved.has(x.hash));
         const toDelete = [...saved].filter(h => !wanted.has(h));
@@ -6460,7 +6542,7 @@ const RECALL_COOLDOWN_TURNS = 3;
 let recallRecent = { chatId: null, turns: [] };
 
 function recallTurns() {
-    const id = ctx().getCurrentChatId?.() ?? null;
+    const id = chatMark();
     if (recallRecent.chatId !== id) recallRecent = { chatId: id, turns: [] };
     return recallRecent.turns;
 }
@@ -6871,7 +6953,14 @@ async function hybridRecall(memory, query, { useDense = true, topK = null, budge
         if (r.item.kind === 'raw' && usedRaw.some(([a, b]) => r.item.from <= b + 1 && r.item.to >= a - 1)) { why?.skip.set(r.item.hash, '바로 옆 원본 대사가 이미 뽑힘'); continue; }
         if (forTurn && r.item.kind === 'archive' && saidInBlock(r.item)) { why?.skip.set(r.item.hash, '기억 블록에 이미 같은 내용이 있음'); continue; }
         if (nearDuplicate(r.item, picked)) { why?.skip.set(r.item.hash, '이미 뽑힌 회상과 거의 같은 내용'); continue; }
-        const cost = estTokens(r.item.display);
+        let cost = estTokens(r.item.display);
+        // v2.8.40: the first one went in whole, however long it was.
+        if (!count && cost > maxTokens) {
+            const limits = r.item.display.match(/ \((?:known only by|due): [^()]*\)$/)?.[0] || '';
+            const body = r.item.display.slice(0, r.item.display.length - limits.length);
+            r.item = { ...r.item, display: endAtSentence(body.slice(0, Math.max(80, Math.floor(body.length * maxTokens / cost)))) + limits };
+            cost = estTokens(r.item.display);
+        }
         if (count && tokens + cost > maxTokens) { why?.skip.set(r.item.hash, `토큰 예산(${maxTokens}) 넘음`); continue; }
         picked.push(r);
         count++;
@@ -7326,7 +7415,7 @@ let repeatAi = null; // { chatId, at, picks, running }
 async function openRepeatFinder() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const found = findRepeatedPhrases({ top: 30 });
     const current = new Set(bannedList().list.map(w => w.toLowerCase()));
     const wrap = document.createElement('div');
@@ -7604,13 +7693,30 @@ const RECALL_REUSE_TYPES = new Set(['swipe', 'regenerate']);
 
 function recallReuseKey(memory, base, noInput) {
     const s = getSettings();
-    return [ctx().getCurrentChatId?.() ?? '', noInput ? 1 : 0, fnv1a(base), memoryFingerprint(memory), String(memory.recallMute || ''),
-        s.recallTopK, s.recallRawDialogue ? 1 : 0, s.queryExpansion ? 1 : 0, s.vectorEnabled ? 1 : 0, rerankReady()].join('|');
+    return [chatMark() ?? '', noInput ? 1 : 0, fnv1a(base), memoryFingerprint(memory), String(memory.recallMute || ''),
+        rerankReady(), fnv1a(JSON.stringify([
+            // v2.8.40: every setting and every part of the memory that decides what is found.
+            Object.keys(s).filter(k => /^(recall|relevant|rerank|raw|vector|index|query|event|embed|archive)/i.test(k)).sort().map(k => [k, s[k]]),
+            (memory.archive || []).map(a => [a?.id, a?.text, a?.rewound, a?.knownBy, a?.due]),
+            (memory.events || []).map(e => [e?.id, e?.meaning, e?.from, e?.to]),
+        ]))].join('|');
+}
+
+// v2.8.32: the chat was switched while the search ran: these memories are another story's.
+// v2.8.40: or the extension was turned off, and the memories went in all the same.
+function recallStopped(chatId) {
+    const switched = !stillSameChat(chatId);
+    if (!switched && memoryOn()) return false;
+    lastRecallResults = [];
+    lastRecallInfo = { reminisce: '', named: [] };
+    picksSentFor = null;
+    if (!switched) placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, getSettings().recallDepth);
+    return true;
 }
 
 async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
-    const chatId = ctx().getCurrentChatId?.();
+    const chatId = chatMark();
     lastRecallResults = [];
     lastRecallInfo = { reminisce: '', named: [] };
     // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
@@ -7654,6 +7760,9 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
+        // v2.8.40: another chat or a switch turned off meanwhile: this search counts for nothing.
+        if (recallStopped(chatId)) return '';
+        if (!s.recallEnabled) outcome = { results: [], queries: 1 };
         const { dense, queries, reminisce = '', named = [] } = outcome;
         lastRecallReuse = reuseKey && !late ? { key: reuseKey, outcome } : null;
         const results = withoutPicked(outcome.results, picks);
@@ -7674,8 +7783,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         lastRecallResults = [...picks.map(item => ({ item, score: 0, why: '', picked: true })), ...lastRecallResults];
         logActivity('recall', `직접 고른 기억 ${picks.length}개를 먼저 넣음`);
     }
-    // v2.8.32: the chat was switched while the search ran: these memories are another story's.
-    if (ctx().getCurrentChatId?.() !== chatId) { lastRecallResults = []; return ''; }
+    if (recallStopped(chatId)) return '';
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
     return text;
@@ -7779,7 +7887,7 @@ function noteCacheGeneration(type) {
     if (!memoryOn() || !CACHE_TYPES.has(t)) { cacheCheck.pending = null; return; }
     if (ctx().mainApi && ctx().mainApi !== 'openai') {
         cacheCheck.pending = null;
-        cacheCheck.result = { chatId: ctx().getCurrentChatId?.() ?? null, at: Date.now(), kind: 'text' };
+        cacheCheck.result = { chatId: chatMark(), at: Date.now(), kind: 'text' };
         return;
     }
     cacheCheck.pending = { type: t, at: Date.now() };
@@ -7795,7 +7903,7 @@ function onCachePromptReady(data) {
     if (!data || data.dryRun || !Array.isArray(data.chat) || ownRawCalls > 0) return;
     if (!pending || Date.now() - pending.at > 120000) return;
     const s = getSettings();
-    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const chatId = chatMark();
     const model = cacheModelKey();
     const mainText = s.injectMode === 'macro' ? '' : macroTexts.main;
     const mainHash = mainText ? fnv1a(mainText) : 0;
@@ -7827,7 +7935,7 @@ function onCachePromptReady(data) {
 }
 
 function cacheCheckHtml() {
-    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const chatId = chatMark();
     const r = cacheCheck.result && cacheCheck.result.chatId === chatId ? cacheCheck.result : null;
     const line = (text, level = '') => `<p class="lm-hint lm-cache-check${level ? ` lm-cache-${level}` : ''}"><b>캐시 진단(추정)</b> ${text}</p>`;
     if (!r) return line('아직 비교할 지난 요청이 없어요');
@@ -7854,7 +7962,7 @@ const PICK_CHARS_MAX = 20000;
 const PICKS_BY_NUMBER_MAX = 10;
 // Generation types that redo or extend the reply the picks already went into.
 const PICKS_KEEP_TYPES = new Set(['swipe', 'regenerate', 'continue', 'impersonate']);
-// Set when picks went into a prompt, so only that reply marks them used.
+// Set when picks went into a prompt, so only that reply marks them used: { chat, keys }.
 let picksSentFor = null;
 
 function recallPicks() {
@@ -7864,7 +7972,7 @@ function recallPicks() {
     const p = meta[PICKS_KEY];
     if (!p || typeof p !== 'object' || !Array.isArray(p.items)) return { items: [], usedAt: null };
     return {
-        items: p.items.filter(x => x && typeof x.display === 'string' && x.display.trim()).slice(0, PICKS_MAX),
+        items: p.items.filter(x => x && typeof x.display === 'string' && x.display.trim()).slice(0, PICKS_MAX).map(x => ({ ...x, key: pickKey(x) })),
         usedAt: Number.isInteger(p.usedAt) ? p.usedAt : null,
     };
 }
@@ -7888,20 +7996,86 @@ function picksWaiting() {
     return p && p.usedAt === null ? p.items.length : 0;
 }
 
+// v2.8.40: an original message is one pick, whichever piece of it was found; a note is known by
+// its id, so it stays the same pick after its wording was changed.
 function pickKey(item) {
+    if (item.kind === 'raw' && item.from >= 0) return `raw:${item.from}:${item.to ?? item.from}`;
+    const id = item.id ?? item.nodeId;
+    if (id) return `${item.kind}:${id}`;
     return `${item.kind}:${item.from ?? ''}:${item.to ?? ''}:${hashString(String(item.display || ''))}`;
 }
 
 // v2.8.30: the numbers of waiting picks move with a deletion, like every other stored number.
 function movePicks(map) {
     const p = recallPicks();
-    if (!map.size || !p?.items.length) return;
-    const at = (n) => (Number.isInteger(n) && n >= 0 ? map.point(n) : n);
-    const items = p.items.map(x => {
-        const moved = { ...x, from: at(x.from), to: at(x.to) };
-        return { ...moved, key: pickKey(moved) };
+    if (!p?.items.length) return;
+    const at = (n) => (map.size && Number.isInteger(n) && n >= 0 ? map.point(n) : n);
+    const items = p.items.flatMap(x => {
+        let moved = { ...x, from: at(x.from), to: at(x.to) };
+        // v2.8.40: a picked message that was deleted itself goes; its number is another one's now.
+        if (x.kind === 'raw' && x.from >= 0 && x.to - x.from <= PICKS_BY_NUMBER_MAX) {
+            moved = findPickedText(x, moved.from);
+            if (!moved) return [];
+        }
+        return [{ ...moved, key: pickKey(moved) }];
     });
-    savePicks({ items, usedAt: p.usedAt === null ? null : at(p.usedAt) }, { now: false });
+    const usedAt = p.usedAt === null ? null : at(p.usedAt);
+    if (JSON.stringify([items, usedAt]) !== JSON.stringify([p.items, p.usedAt])) savePicks({ items, usedAt }, { now: false });
+}
+
+// Where the picked message is now: first near the number it should have, then anywhere.
+function findPickedText(item, near) {
+    const body = (text) => String(text).replace(/^\[#\d+\]\s*/gm, '').trim();
+    const size = item.to - item.from;
+    const want = body(item.display);
+    const last = (ctx().chat?.length || 0) - 1 - size;
+    const order = Array.from({ length: Math.max(0, last + 1) }, (_, i) => i).sort((a, b) => Math.abs(a - near) - Math.abs(b - near));
+    const from = order.find(i => want && body(fullRawText(i, i + size)).includes(want));
+    return from === undefined ? null : { ...item, from, to: from + size, display: fullRawText(from, from + size) };
+}
+
+// v2.8.40: a pick kept the words it had when it was chosen. What it says now, or null when that
+// message or note is gone.
+function freshPick(item) {
+    const put = (display) => (String(display || '').trim() ? { ...item, display: String(display).slice(0, PICK_CHARS_MAX) } : null);
+    if (item.kind === 'raw') {
+        if (!(item.from >= 0)) return item;
+        if (item.to >= (ctx().chat?.length || 0)) return null;
+        return item.to - item.from > PICKS_BY_NUMBER_MAX ? item : put(fullRawText(item.from, item.to));
+    }
+    const memory = getMemory(false);
+    if (!item.id || !memory) return item;
+    const named = (x) => `${x.title}: ${x.text}`;
+    if (item.kind === 'event') {
+        const e = memory.events.find(x => x?.id === item.id);
+        return e ? put(eventDisplay(e)) : null;
+    }
+    // A summary folded into a chapter goes on in the archive under the same id.
+    const node = memory.timeline.find(x => x?.id === item.id);
+    if (node) return put(named(node));
+    const kept = memory.archive.find(x => x?.id === item.id && !x.rewound);
+    if (kept) return put(named(kept) + entryLimits(kept));
+    const back = memory.ledger.entries.find(x => x?.id === item.id);
+    return back ? put(`${CATEGORY_EN[back.cat] || back.cat}: ${back.key}: ${back.value}${entryLimits(back)}`) : null;
+}
+
+// Brings the waiting picks up to date (after an edit, before they are sent).
+function refreshPicks() {
+    const p = recallPicks();
+    if (!p?.items.length) return p;
+    const items = p.items.map(freshPick).filter(Boolean);
+    if (JSON.stringify(items.map(x => x.display)) === JSON.stringify(p.items.map(x => x.display))) return p;
+    if (items.length < p.items.length) logActivity('recall', `직접 고른 기억 ${p.items.length - items.length}개는 원본이 지워져서 예약에서 뺐어요`);
+    const next = { items, usedAt: items.length ? p.usedAt : null };
+    savePicks(next, { now: false });
+    return next;
+}
+
+// The memory is cut back to before message #cut: what was picked from after it goes as well.
+function cutPicks(cut) {
+    const p = recallPicks();
+    const items = p?.items.filter(x => !((x.to ?? x.from) >= cut)) || [];
+    if (p && items.length < p.items.length) savePicks({ items, usedAt: items.length ? p.usedAt : null }, { now: false });
 }
 
 function isPicked(item) {
@@ -7930,6 +8104,7 @@ function togglePick(item) {
     p.items.push({
         key,
         kind: ['event', 'archive', 'raw', 'node'].includes(item.kind) ? item.kind : 'event',
+        ...(item.id ?? item.nodeId ? { id: item.id ?? item.nodeId } : {}),
         from,
         to,
         when: String(item.when || '').slice(0, 80),
@@ -8000,34 +8175,44 @@ function fitPicks(items, budget = PICKS_BUDGET) {
 // The picks for this generation. A new reply after the one that used them releases them.
 function picksForTurn(type) {
     picksSentFor = null;
-    const p = recallPicks();
+    const p = refreshPicks();
     if (!p || !p.items.length) return [];
     if (p.usedAt !== null && !PICKS_KEEP_TYPES.has(type)) {
         savePicks({ items: [], usedAt: null }, { now: false });
         logActivity('recall', `직접 고른 기억 ${p.items.length}개는 지난 답변에 넣었으니 예약을 풀었어요`);
         return [];
     }
-    if (type !== 'impersonate') picksSentFor = ctx().getCurrentChatId?.() ?? null;
+    if (type !== 'impersonate') picksSentFor = { chat: chatMark(), keys: p.items.map(x => x.key) };
     return fitPicks(p.items);
 }
 
 // What the next new reply would get (for the preview): used picks will be released by then.
 function pendingPicks() {
     const p = recallPicks();
-    return p && p.usedAt === null ? fitPicks(p.items) : [];
+    return p && p.usedAt === null ? fitPicks(p.items.map(freshPick).filter(Boolean)) : [];
 }
 
 // A reply arrived: the picks it was given are now used.
 function notePicksUsed(id, type) {
-    if (!picksSentFor || picksSentFor !== (ctx().getCurrentChatId?.() ?? null)) return;
+    if (!picksSentFor || !stillSameChat(picksSentFor.chat)) return;
     if (['quiet', 'impersonate', 'first_message'].includes(type)) return;
     const msg = ctx().chat?.[id];
     if (!msg || msg.is_user || !String(msg.mes ?? '').trim()) return;
+    const { keys } = picksSentFor;
     picksSentFor = null;
     const p = recallPicks();
     if (!p || !p.items.length || p.usedAt !== null) return;
-    savePicks({ items: p.items, usedAt: id }, { now: false });
-    toastr.info(`직접 고른 기억 ${p.items.length}개를 이번 답변에 넣었어요. 이 답변을 스와이프·재생성하면 다시 넣고, 다음 메시지를 보내면 예약이 풀려요.`, APP_NAME, { timeOut: 7000 });
+    const sent = p.items.filter(x => keys.includes(x.key));
+    // v2.8.40: picked while this reply was being written: it has not been sent, so it waits.
+    const waiting = p.items.filter(x => !keys.includes(x.key));
+    if (waiting.length) {
+        savePicks({ items: waiting, usedAt: null }, { now: false });
+        if (sent.length) toastr.info(`먼저 고른 기억 ${sent.length}개를 이번 답변에 넣었어요. 답변을 쓰는 동안 고른 ${waiting.length}개는 다음 답변에 넣을게요.`, APP_NAME, { timeOut: 7000 });
+        return;
+    }
+    if (!sent.length) return;
+    savePicks({ items: sent, usedAt: id }, { now: false });
+    toastr.info(`직접 고른 기억 ${sent.length}개를 이번 답변에 넣었어요. 이 답변을 스와이프·재생성하면 다시 넣고, 다음 메시지를 보내면 예약이 풀려요.`, APP_NAME, { timeOut: 7000 });
 }
 
 function recallLine(item) {
@@ -8052,9 +8237,12 @@ function picksText(items) {
 // Drops automatic results that are the same memory as a pick.
 function withoutPicked(results, items) {
     if (!items?.length) return results;
-    const keys = new Set(items.map(x => x.key));
-    const spans = items.map(x => `${x.kind}:${x.from}:${x.to}`);
-    return results.filter(r => !keys.has(pickKey(r.item)) && !spans.includes(`${r.item.kind}:${r.item.from}:${r.item.to}`));
+    const keys = new Set(items.map(x => pickKey(x)));
+    // v2.8.40: by place only for original messages and for picks saved without an id. Everything
+    // from an earlier chat has the same place (-1), and picking one kept all the others out.
+    const spans = items.filter(x => x.from >= 0 && !x.id);
+    const inside = (r) => spans.some(x => x.kind === r.kind && (x.kind === 'raw' ? r.from >= x.from && r.to <= x.to : r.from === x.from && r.to === x.to));
+    return results.filter(r => !keys.has(pickKey(r.item)) && !inside(r.item));
 }
 
 // ---------------------------------------------------------------- picker window
@@ -8064,6 +8252,7 @@ async function openRecallPicker(query = '') {
     const c = ctx();
     let results = [];
     let note = '';
+    let asked = 0;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-pick-root">
       <div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>다음 답변에 회상 넣기</h3></div>
@@ -8095,8 +8284,10 @@ async function openRecallPicker(query = '') {
                 return `<article class="lm-result${on ? ' lm-picked' : ''}"><header>${head(item)}${item.when ? `<span class="lm-hint lm-pick-when">${esc(item.when)}</span>` : ''}</header><p>${esc(item.display)}</p><div class="lm-card-foot"><button type="button" class="menu_button lm-pick-toggle" data-k="${k}" aria-pressed="${on}">${icon(on ? 'check' : 'plus')}<span>${on ? '넣기로 함 (누르면 취소)' : '다음 답변에 넣기'}</span></button></div></article>`;
             }).join('');
     };
+    const opened = chatMark();
     const search = async () => {
         const q = input.value.trim();
+        const run = ++asked; // a slow search must not write over the results of a later one
         if (!q) { results = []; note = ''; render(); return; }
         // v2.8.9: "#11" or "#10~#12" shows those original messages, whole, without searching.
         const numbered = numberedPicks(q);
@@ -8112,9 +8303,11 @@ async function openRecallPicker(query = '') {
         render();
         try {
             const out = await hybridRecall(memory, q, { topK: 12, budget: 12000 });
+            if (run !== asked || !stillSameChat(opened)) return;
             results = out.results;
             note = results.length ? '' : '떠올린 장면이 없어요. 다른 단어로 찾아보세요.';
         } catch (err) {
+            if (run !== asked) return;
             results = [];
             note = `검색하지 못했어요: ${errorDetail(err)}`;
         }
@@ -8218,27 +8411,29 @@ function taskProfile(task) {
 
 async function callModel(systemText, userText, { retries = null, expectTag = null, profileId = undefined, noFallback = false, signal = null, writesMemory = false, task = '', usage = '' } = {}) {
     const s = getSettings();
+    const home = getMemory(false); // the chat that asked: another one may be open when the answer comes
     // Calls that write memory notes end with the summary-language reminder.
     const primary = profileId === undefined ? taskProfile(task) : profileId;
     const reminder = writesMemory ? [cjkNote(userText, primary), languageReminder(writesMemory === 'ledger' ? 'ledger' : 'all')].filter(Boolean).join('\n') : '';
     if (reminder) userText = `${userText}\n\n${reminder}`;
     try {
         const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: primary, signal });
-        noteUsage(usage || task, systemText.length + userText.length, String(out || '').length);
+        noteUsage(home, usage || task, systemText.length + userText.length, String(out || '').length);
         return out;
     } catch (err) {
         const fallback = s.fallbackProfileId;
         if (noFallback || !fallback || fallback === primary || !isBlockError(err) || abortController?.signal.aborted || signal?.aborted) throw err;
         logActivity('model', `${profileName(primary)}이(가) 거부해서 ${profileName(fallback)}(으)로 다시 보냈어요`, 'warn');
-        return callModelOnce(systemText, userText, { retries, expectTag, profileId: fallback, signal });
+        const out = await callModelOnce(systemText, userText, { retries, expectTag, profileId: fallback, signal });
+        noteUsage(home, usage || task, systemText.length + userText.length, String(out || '').length);
+        return out;
     }
 }
 
 // How much this chat's memory work has asked of the model. Characters / 3 is a rough token count
 // that holds for English and Korean alike within a factor that is fine for "is it a lot?".
-function noteUsage(task, inChars, outChars) {
+function noteUsage(memory, task, inChars, outChars) {
     try {
-        const memory = getMemory(false);
         if (!memory) return;
         const u = memory.usage || (memory.usage = { since: Date.now(), calls: 0, inTok: 0, outTok: 0, byTask: {} });
         const k = MODEL_TASKS[task] || USAGE_ONLY[task] ? task : 'other';
@@ -9295,12 +9490,12 @@ Reply with only:
     return notes.slice(0, 6);
 }
 
-// The story is cut back to before message #cut.
+// The story is cut back to before message #cut. v2.8.40: notes read from a part that reaches past
+// it go as a whole: nobody can tell which sentence came from the messages that are gone.
 function cutFollow(memory, cut) {
     const f = memory.follow;
     if (f?.mode !== 'chat' || !(f.from >= 0)) return;
-    if (f.from >= cut) memory.follow = null;
-    else if (f.to >= cut) f.to = cut - 1;
+    if (f.to >= cut) memory.follow = null;
 }
 
 // A new chat keeps the choice, but its message numbers mean nothing there. Changes that came
@@ -9372,7 +9567,7 @@ async function chooseFollow() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = getMemory(true);
     const body = document.createElement('div');
     body.innerHTML = followDialogHtml(memory, cardCharacters().length > 0);
@@ -9846,7 +10041,7 @@ async function harvestVoices() {
     const speakers = speakerSamples();
     if (!speakers.length) return toastr.info('말투를 모을 만큼 대사가 쌓인 캐릭터가 없어요.');
     const memory = getMemory(true);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const existing = speakers.map(sp => castFind(memory, sp.name)).filter(m => m && m.speech && !m.lockSpeech);
     let overwrite = false;
     if (existing.length) {
@@ -9952,7 +10147,7 @@ async function runFindShifts() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const memory = getMemory(true);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const episodes = shiftlessEpisodes(memory);
     const relations = unlabeledRelations(memory);
     if (!episodes.length && !relations.length) return toastr.info('찾을 게 없어요. 모든 기억에 관계·변화가 이미 정리돼 있어요.', '관계·변화 찾기');
@@ -10097,7 +10292,7 @@ async function cleanCharacterEntries() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const memory = getMemory(true);
     if (!characterEntries(memory).length) return toastr.info('기록부에 정리할 인물 항목이 없어요. (고정한 항목은 건드리지 않아요)');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const c = ctx();
     busy = true;
     abortController = new AbortController();
@@ -10607,6 +10802,10 @@ function findLedgerEntry(entries, cat, key) {
     return entries.find(e => e.cat === cat && (same(e.key, key) || (cat === 'item' && (e.aliases || []).some(a => same(a, key)))));
 }
 
+const NOBODY_RE = /^\s*(?:\[\s*\]|none|nobody|no one|no-one|없음|아무도 없음)\s*[.。]?\s*$/i;
+// The same person named twice (also in another spelling of the same name) is one person.
+const uniqueNames = (list) => list.filter((n, i) => list.findIndex(x => normName(x) === normName(n)) === i);
+
 function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
     if (!Array.isArray(ops)) return 0;
     let applied = 0;
@@ -10621,7 +10820,14 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
             if (Number.isInteger(atIndex) && (memory.ledger.scene.at ?? -1) > atIndex) continue;
             let moved = false;
             for (const field of ['time', 'place', 'present', 'mood']) {
-                const v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
+                let v = Array.isArray(op[field]) ? op[field].map(String).join(', ') : op[field];
+                // v2.8.40: an empty list of people means that nobody is there. The ones who had
+                // left stayed in the scene.
+                if (field === 'present' && (Array.isArray(op[field]) ? !v.trim() : NOBODY_RE.test(String(v ?? '')))) {
+                    if (memory.ledger.scene.present) { memory.ledger.scene.present = ''; moved = true; }
+                    continue;
+                }
+                if (field === 'present' && typeof v === 'string') v = v.trim().replace(/\s*\n+\s*/g, ', ');
                 if (typeof v === 'string' && v.trim() && memory.ledger.scene[field] !== v.trim()) {
                     memory.ledger.scene[field] = v.trim();
                     moved = true;
@@ -10645,14 +10851,14 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
         // v2.8.26: who found out, without rewriting the secret.
         if (kind === 'learn') {
             const known = existing?.knownBy || [];
-            const fresh = toList(op.who ?? op.knownBy).filter(n => !known.some(k => normName(k) === normName(n)));
+            const fresh = uniqueNames(toList(op.who ?? op.knownBy)).filter(n => !known.some(k => normName(k) === normName(n)));
             if (!known.length || !fresh.length || existing.pinned) continue;
             existing.knownBy = [...known, ...fresh];
             if (!newer) existing.updatedAt = atIndex;
             applied++;
             continue;
         }
-        const knownBy = Array.isArray(op.knownBy) ? toList(op.knownBy) : null;
+        const knownBy = Array.isArray(op.knownBy) ? uniqueNames(toList(op.knownBy)) : null;
         const due = typeof op.due === 'string' ? op.due.trim().slice(0, 80) : null;
         const rel = relationTag(cat, op);
         if (kind === 'set') {
@@ -10664,7 +10870,7 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
                 if (blind) {
                     existing.value = mergeLedgerValue(existing.value, value);
                     existing.importance = Math.max(existing.importance || 1, clampInt(op.importance, 1, 5, existing.importance));
-                    if (knownBy) existing.knownBy = [...new Set([...(existing.knownBy || []), ...knownBy])];
+                    if (knownBy) existing.knownBy = uniqueNames([...(existing.knownBy || []), ...knownBy]);
                     if (due) existing.due = due;
                     if (rel.label && !existing.label) existing.label = rel.label;
                     if (rel.tone && !existing.tone) existing.tone = rel.tone;
@@ -10702,7 +10908,7 @@ function applyLedgerOps(memory, ops, atIndex, { unseen = null } = {}) {
             existing.updatedAt = atIndex;
             applied++;
         } else if (kind === 'delete' && existing && !existing.pinned && !existing.manual && !unseen?.has(ledgerKey(existing.cat, existing.key))) {
-            archiveNode(memory, { id: existing.id, title: `${CATEGORY_EN[cat]}: ${existing.key}`, text: existing.value, keywords: [existing.key], importance: existing.importance, from: existing.updatedAt, to: existing.updatedAt }, 'ledger');
+            archiveEntry(memory, existing);
             entries.splice(entries.indexOf(existing), 1);
             applied++;
         }
@@ -10945,7 +11151,7 @@ function noteHiddenSkipped(indices, { auto = false } = {}) {
     if (!indices.length) return;
     const list = `#${indices.slice(0, 6).join(', #')}${indices.length > 6 ? ' …' : ''}`;
     logActivity('compress', `숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 넣으려면 설정 → 요약 → '숨긴 메시지도 요약하기'`, 'warn');
-    const chatId = ctx().getCurrentChatId?.() ?? '';
+    const chatId = chatMark();
     if (auto && hiddenNoticed.has(chatId)) return;
     hiddenNoticed.add(chatId);
     toastr.warning(`다른 확장이나 /hide로 숨겨진 메시지 ${indices.length}개(${list})는 요약에서 뺐어요. 이 메시지는 나중에 다시 보이게 해도 기억에 들어가지 않아요. 같이 요약하려면 설정 → 요약 → '숨긴 메시지도 요약하기'를 켜 주세요.`, APP_NAME, { timeOut: 15000, extendedTimeOut: 8000 });
@@ -10993,19 +11199,39 @@ function planBatches(start, end, { includeHidden = false, noMessageCap = false }
 
 // v2.8.32: a summary takes a while, and messages can be deleted meanwhile. The numbers of the
 // stretch then point at other messages: those were marked as summarized and hidden unread.
+// v2.8.40: an edit, another speaker or a message hidden by the user counts as well. The summary
+// was written from the old text, and the new text was hidden under it without being read.
+const asRead = (m) => ({ msg: m, mes: m?.mes, name: m?.name, user: !!m?.is_user, hidden: !!m?.is_system });
+
 function rememberMessages(batch) {
     const { chat } = ctx();
-    Object.defineProperty(batch, 'read', { value: batch.indices.map(i => ({ msg: chat[i], mes: chat[i]?.mes })), enumerable: false, configurable: true });
+    Object.defineProperty(batch, 'read', { value: batch.indices.map(i => asRead(chat[i])), enumerable: false, configurable: true });
     return batch;
 }
 
 function batchMoved(batch) {
     const { chat } = ctx();
-    return !!batch.read?.some((x, k) => { const now = chat[batch.indices[k]]; return !now || (now !== x.msg && now.mes !== x.mes); });
+    return !!batch.read?.some((x, k) => {
+        const now = chat[batch.indices[k]];
+        if (!now) return true;
+        const is = asRead(now);
+        return ['mes', 'name', 'user', 'hidden'].some(f => is[f] !== x[f]);
+    });
+}
+
+// A stretch that has not been sent yet and only had its text edited is read again. False when
+// messages moved or one of them is not to be summarized any more.
+function rereadBatch(batch) {
+    const { chat } = ctx();
+    if (!batch.read?.every((x, k) => { const now = chat[batch.indices[k]]; return now && now === x.msg && !!now.is_system === x.hidden && !summaryBodyEmpty(now); })) return false;
+    batch.lines = batch.indices.map(i => messageLine(chat[i], i, { thoughts: true }));
+    batch.tokens = estTokens(batch.lines.join('\n'));
+    rememberMessages(batch);
+    return true;
 }
 
 function noteBatchMoved() {
-    toastr.info('요약하는 동안 메시지가 지워져서 번호가 바뀌었어요. 엉뚱한 메시지를 숨기지 않게 이번 요약은 넣지 않았어요. 한 번 더 누르면 새 번호로 다시 해요.', APP_NAME, { timeOut: 9000 });
+    toastr.info('요약하는 동안 그 구간의 메시지가 바뀌거나 지워졌어요. 옛 내용으로 요약되지 않게 이번 요약은 넣지 않았어요. 한 번 더 누르면 지금 내용으로 다시 해요.', APP_NAME, { timeOut: 9000 });
 }
 
 function toList(value) {
@@ -11149,27 +11375,50 @@ function attachUndo(memory) {
     if (d && !d.enumerable) return;
     const fromFile = Array.isArray(memory.history) ? memory.history : [];
     Object.defineProperty(memory, 'history', { value: fromFile, writable: true, configurable: true, enumerable: false });
-    const chatId = ctx().getCurrentChatId?.();
-    if (chatId === undefined || chatId === null || chatId === '') return;
-    undoChat.set(memory, String(chatId));
+    const chatId = chatMark();
+    if (!chatId) return;
+    undoChat.set(memory, chatId);
     // v2.8.30: the name these steps and the backups are kept under, for a later rename.
     const c = ctx();
     if (c.chatMetadata && !c.chatMetadata[HOME_KEY]) {
-        c.chatMetadata[HOME_KEY] = String(chatId);
+        c.chatMetadata[HOME_KEY] = chatName(chatId);
+        c.chatMetadata[HOME_OWNER_KEY] = chatOwner();
         c.saveMetadataDebounced?.();
     }
     // A chat saved before v2.8.8: its steps move to the browser and leave the file on its next save.
     if (fromFile.length) { queueUndoSave(memory); return; }
     const lf = store();
     if (!lf) return;
-    lf.getItem(undoKey(chatId)).then(list => {
+    readUndo(lf, chatId, memory).then(list => {
         if (!Array.isArray(list) || !list.length) return;
         const h = memory.history;
         const known = new Set(h.map(x => x?.at));
         h.unshift(...list.filter(x => x && typeof x.snap === 'string' && !known.has(x.at)));
         while (h.length > Math.max(getSettings().maxUndo, 0)) h.shift();
-        undoSaved.set(String(chatId), undoSig(h));
+        undoSaved.set(chatId, undoSig(h));
     }).catch(err => console.warn(LOG_PREFIX, 'undo steps not loaded', err));
+}
+
+// The steps of an older list that belong to this memory. A step from before the first summary has
+// nothing to go by and comes along when others do.
+function ownSteps(list, memory) {
+    const known = (Array.isArray(list) ? list : []).filter(x => x && typeof x.snap === 'string')
+        .map(x => { try { return [x, sameStory(JSON.parse(x.snap), memory)]; } catch { return [x, false]; } });
+    return known.some(([, same]) => same) ? known.filter(([, same]) => same !== false).map(([x]) => x) : [];
+}
+
+async function readUndo(lf, chatId, memory) {
+    const list = await lf.getItem(undoKey(chatId));
+    const oldKey = undoKey(chatName(chatId));
+    if (Array.isArray(list) || oldKey === undoKey(chatId)) return list;
+    // v2.8.40: kept under the bare chat name before. Only this story's steps move over.
+    const old = await lf.getItem(oldKey);
+    const mine = ownSteps(old, memory);
+    if (!mine.length) return null;
+    await storeUndo(lf, chatId, mine);
+    const rest = old.filter(x => !mine.includes(x));
+    if (rest.length) await lf.setItem(oldKey, rest); else await lf.removeItem(oldKey);
+    return mine;
 }
 
 // The steps themselves were rewritten: the short signature cannot tell, so store them again.
@@ -11208,14 +11457,16 @@ async function storeUndo(lf, chatId, list) {
     const key = undoKey(chatId);
     if (list.length) await lf.setItem(key, list.slice());
     else await lf.removeItem(key);
-    const index = ((await lf.getItem(UNDO_INDEX_KEY)) || []).filter(k => typeof k === 'string' && k !== key);
-    if (list.length) index.push(key);
-    while (index.length > UNDO_CHATS_MAX) {
-        const gone = index.shift();
-        await lf.removeItem(gone);
-        for (const id of [...undoSaved.keys()]) if (undoKey(id) === gone) undoSaved.delete(id);
-    }
-    await lf.setItem(UNDO_INDEX_KEY, index);
+    await inStoreQueue(UNDO_INDEX_KEY, async () => {
+        const index = ((await lf.getItem(UNDO_INDEX_KEY)) || []).filter(k => typeof k === 'string' && k !== key);
+        if (list.length) index.push(key);
+        while (index.length > UNDO_CHATS_MAX) {
+            const gone = index.shift();
+            await lf.removeItem(gone);
+            for (const id of [...undoSaved.keys()]) if (undoKey(id) === gone) undoSaved.delete(id);
+        }
+        await lf.setItem(UNDO_INDEX_KEY, index);
+    });
 }
 
 // v2.8.30: the reply stopped in the middle of the summary (the output limit). `kept` is what came.
@@ -11415,8 +11666,11 @@ function unsummarizedRange() {
     return { start, end, count: Math.max(0, end - start + 1) };
 }
 
-function stillSameChat(chatId) {
-    return ctx().getCurrentChatId() === chatId;
+// `chat` is what chatMark() gave when the work began. By name when either owner is not known.
+function stillSameChat(chat) {
+    const here = chatMark();
+    const owned = (x) => String(x ?? '').includes(MARK_SEP);
+    return here === chat || (!(owned(chat) && owned(here)) && chatName(here) === chatName(chat));
 }
 
 // v2.7.0: the range for "여기까지 요약" (#cursor+1 ~ #upTo), whatever the keep-recent setting says.
@@ -11451,7 +11705,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
     if (!auto && !skipGaps) {
         const gaps = summaryGaps(getMemory(false));
         if (gaps.length) {
-            const gapChat = ctx().getCurrentChatId();
+            const gapChat = chatMark();
             const fill = await lmConfirm('요약이 빠진 구간',
                 `중간에 요약이 빠진 구간이 있어요: ${gapLabel(gaps)}. 기억을 지웠을 때 생겨요.<br><br>이 구간을 먼저 다시 요약할까요?`,
                 { okButton: '빈 구간 먼저 요약', cancelButton: '뒤쪽만 압축' });
@@ -11493,7 +11747,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
         if (!batches.length) return toastr.info('요약할 내용이 없습니다.');
     }
     if ((!all && !picked) || auto) batches = batches.slice(0, 1);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const cursorAtAsk = getMemory(false)?.cursor ?? -1;
     // The stretch was worked out before the question window opened.
     const outdated = () => {
@@ -11580,7 +11834,7 @@ async function runCompress({ all = false, auto = false, skipGaps = false, upTo =
             const memory = getMemory(true);
             let cursorNow = memory.cursor;
             const changed = (batch) => memory.cursor !== cursorNow || batchMoved(batch);
-            if (wave.some(batchMoved)) { moved = true; break; }
+            if (wave.some(b => batchMoved(b) && !rereadBatch(b))) { moved = true; break; }
             const hooksShown = s.hooksEnabled ? shownHooks(memory) : null;
             const one = async (batch) => verifyAfterSummary(memory, batch, await summarizeBatch(memory, batch));
             // Fact sheet keys and hooks the earlier answers of this wave changed: the later
@@ -11873,7 +12127,7 @@ async function runFillGaps({ asked = false } = {}) {
     const memory = getMemory(false);
     const gaps = summaryGaps(memory);
     if (!gaps.length) return toastr.info('요약이 빠진 구간이 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     if (!asked) {
         const ok = await lmConfirm('빈 구간 다시 요약',
             `요약이 빠진 구간이 있어요: ${gapLabel(gaps)}.<br><br>지금 다시 요약할까요? 요약한 뒤 원본은 다른 구간처럼 숨겨요. 되돌리기로 되돌릴 수 있어요.`);
@@ -12046,7 +12300,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
     if (estTokens(batch.lines.join('\n')) > s.batchTokens) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -12174,7 +12428,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     const { chat } = ctx();
     const msg = chat[messageId];
     if (!msg || msg.is_user || msg.is_system || isQrMessage(msg)) return;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     // Swipes share one message object. Remember which swipe (and text) is being checked, so a
     // result that arrives after the user swiped to another reply is not pinned on that reply.
     const startSwipe = msg.swipe_id ?? 0;
@@ -12851,7 +13105,7 @@ async function saveMustRemember(text, { key = '', at = null, label = '꼭 기억
 // Typed in from the 🐘 menu, the settings panel or the memory book.
 async function promptMustRemember(prefill = '', opts = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const value = await lmInput('꼭 기억할 것 추가', '코끼리가 절대 잊으면 안 되는 내용을 적어 주세요. 요약·정리를 해도 바뀌거나 지워지지 않고, 답변마다 AI에게 늘 전달돼요. 짧고 분명하게 적을수록 좋아요.', prefill, { rows: 5, okButton: '넣기', cancelButton: '취소' });
     if (value == null || !String(value).trim()) return false;
     if (!stillSameChat(chatId)) {
@@ -12866,7 +13120,7 @@ async function pinMessage(id) {
     const c = ctx();
     const msg = c.chat[id];
     if (!msg) return;
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const value = await lmInput('기억에 새기기', '코끼리가 꼭 기억할 내용으로 다듬어 주세요. 이 내용은 항상 AI에게 전달돼요.', stripMessage(msg.mes).slice(0, 500), { rows: 6 });
     const text = String(value ?? '').trim();
     if (!text || blockedAfterAsk(chatId)) return;
@@ -12952,9 +13206,73 @@ function hasContent(memory) {
         || memory.events?.length > 0 || memory.hooks?.length > 0 || (memory.cast || []).some(learned);
 }
 
-// Replaces the current memory with a stored copy and brings hidden flags in line.
+// Anything at all that replacing the memory would take away. v2.8.40: a wiki, key facts, asked
+// questions or a chosen personality alone were replaced without a question.
+function hasAnything(memory) {
+    return !!memory && (hasContent(memory) || memory.wiki?.pages?.length > 0 || memory.canon?.facts?.length > 0
+        || memory.qna?.length > 0 || memory.archive?.length > 0 || !!memory.follow);
+}
+
+// v2.8.40: a stored copy is looked through before anything is changed. A broken one used to fail
+// half way, when the memory it was to replace was already gone. Returns a clean copy or throws.
+function checkedMemory(data) {
+    const bad = (what) => { throw new Error(`기억 파일이 깨져 있어서 가져오지 않았어요 (${what}). 지금 기억은 그대로예요.`); };
+    const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+    if (!isObj(data)) bad('내용 없음');
+    const out = structuredClone(data);
+    const base = emptyMemory();
+    for (const key of Object.keys(out)) if (out[key] == null && base[key] != null) delete out[key]; // missing in an old file
+    const list = (owner, key, label, ok = isObj) => {
+        if (owner[key] == null) { delete owner[key]; return; }
+        if (!Array.isArray(owner[key]) || !owner[key].every(ok)) bad(label);
+    };
+    for (const [key, label] of Object.entries({ timeline: '타임라인', archive: '보관함', events: '사건', shifts: '관계 변화', hooks: '복선', cast: '캐릭터 노트', qna: '질문 기록' })) list(out, key, label);
+    list(out, 'hiddenRanges', '숨긴 구간', r => Array.isArray(r) && r.length === 2 && r.every(Number.isInteger));
+    for (const [key, label] of Object.entries({ saga: '지금까지의 이야기', ledger: '기록부', wiki: '위키', canon: '핵심 사실', frame: '작품 설정' })) {
+        if (out[key] === undefined) continue;
+        if (!isObj(out[key])) bad(label);
+        out[key] = { ...base[key], ...out[key] };
+    }
+    if (out.saga) { list(out.saga, 'parts', '지금까지의 이야기'); if (typeof out.saga.text !== 'string') bad('지금까지의 이야기'); }
+    if (out.ledger) {
+        list(out.ledger, 'entries', '기록부');
+        out.ledger.entries ??= [];
+        if (out.ledger.scene != null && !isObj(out.ledger.scene)) bad('지금 장면');
+        out.ledger.scene = { ...base.ledger.scene, ...(out.ledger.scene || {}) };
+    }
+    if (out.wiki) { list(out.wiki, 'pages', '위키'); out.wiki.pages ??= []; }
+    if (out.canon) { list(out.canon, 'facts', '핵심 사실', x => x != null); out.canon.facts ??= []; }
+    if (out.cursor !== undefined && !Number.isInteger(out.cursor)) bad('기억된 지점');
+    for (const m of out.cast || []) {
+        for (const key of ['quotes', 'growth', 'calls']) list(m, key, '캐릭터 노트');
+        for (const key of ['quotes', 'growth']) m[key] ??= [];
+    }
+    return out;
+}
+
+// Replaces the current memory with a stored copy and brings hidden flags in line. All of it or
+// nothing: when something fails on the way, the memory from before is put back.
 async function restoreMemory(data, label) {
+    data = checkedMemory(data);
     const memory = getMemory(true);
+    const old = { ...memory };
+    const steps = memory.history.slice();
+    const flags = ctx().chat.map(m => [m, m?.is_system, m?.extra && structuredClone(m.extra)]);
+    try {
+        await putMemory(memory, data, label);
+    } catch (err) {
+        for (const key of Object.keys(memory)) delete memory[key];
+        Object.assign(memory, old);
+        memory.history = steps;
+        setHidden(flags.flatMap(([m, was], i) => (m && m.is_system && !was ? [i] : [])), false);
+        setHidden(flags.flatMap(([m, was], i) => (m && !m.is_system && was ? [i] : [])), true);
+        for (const [m, , extra] of flags) if (m && extra) m.extra = extra;
+        try { refreshInjection(); updateStatus(); } catch (e) { console.warn(LOG_PREFIX, 'restore rolled back', e); }
+        throw err;
+    }
+}
+
+async function putMemory(memory, data, label) {
     pushHistory(memory, label);
     const history = memory.history;
     const before = new Set(rangesToList(memory.hiddenRanges));
@@ -12973,7 +13291,7 @@ async function restoreMemory(data, label) {
 
 // ---------------------------------------------------------------- backups
 
-function backupKey(chatId = ctx().getCurrentChatId()) {
+function backupKey(chatId = chatMark()) {
     return `lm_backups_${hashString(String(chatId))}`;
 }
 
@@ -12981,6 +13299,7 @@ function backupKey(chatId = ctx().getCurrentChatId()) {
 // remembers the name it had, so after a rename (or in a branch) they are found and copied over.
 // What was saved further along than this chat goes (a branch made earlier) is left out.
 const HOME_KEY = 'lm_home';
+const HOME_OWNER_KEY = 'lm_home_owner'; // v2.8.40: whose chat it was (a renamed character has a new card file)
 
 // The last message a stored memory knows of. v2.8.36: not only how far it was compressed. The
 // memo and the events run ahead of that, and told a branch what had not happened in it.
@@ -12991,7 +13310,11 @@ function memoryReach(m) {
     for (const x of m?.hooks || []) at.push(x?.from, x?.resolvedAt);
     for (const x of m?.ledger?.entries || []) at.push(x?.updatedAt);
     for (const x of m?.liveTurns || []) if (!x?.reverted) at.push(x?.at);
-    for (const p of m?.cast || []) for (const x of [...(p?.quotes || []), ...(p?.growth || [])]) at.push(x?.at);
+    for (const p of m?.cast || []) {
+        for (const x of [...(p?.quotes || []), ...(p?.growth || [])]) at.push(x?.at);
+        for (const x of p?.calls || []) if (!x?.manual) at.push(x?.first, x?.last);
+    }
+    at.push(m?.follow?.to);
     for (const r of m?.hiddenRanges || []) at.push(r?.[1]);
     return at.reduce((top, n) => (Number.isInteger(n) && n > top ? n : top), -1);
 }
@@ -13001,7 +13324,10 @@ function memoryReach(m) {
 const storeQueues = new Map();
 
 function inStoreQueue(key, work) {
-    const run = (storeQueues.get(key) || Promise.resolve()).catch(() => {}).then(work);
+    // v2.8.40: two tabs are two queues. Where the browser offers a lock shared by its tabs (a
+    // secure address or localhost), that is used as well.
+    const locks = globalThis.navigator?.locks;
+    const run = (storeQueues.get(key) || Promise.resolve()).catch(() => {}).then(() => (locks?.request ? locks.request(`lm:${key}`, work) : work()));
     storeQueues.set(key, run);
     const done = () => { if (storeQueues.get(key) === run) storeQueues.delete(key); };
     run.then(done, done);
@@ -13012,23 +13338,32 @@ async function followChatName() {
     const lf = store();
     const c = ctx();
     const meta = c.chatMetadata;
-    const chatId = c.getCurrentChatId?.();
-    if (!lf || !meta || !chatId || !getMemory(false) || meta[HOME_KEY] === String(chatId)) return;
+    const mark = chatMark();
+    if (!lf || !meta || !mark || !getMemory(false)) return;
+    await claimOldBackups(mark);
+    if (!stillSameChat(mark) || ctx().chatMetadata !== meta) return;
+    const name = chatName(mark);
+    const owner = chatOwner(c);
     const old = meta[HOME_KEY];
-    if (old) {
+    const oldOwner = meta[HOME_OWNER_KEY];
+    if (old === name && oldOwner === owner) return;
+    // A home noted before v2.8.40 has no owner: what was kept then is under the bare name.
+    if (old && !(old === name && oldOwner === undefined)) {
+        const from = oldOwner === undefined ? [chatMark(old, owner), old] : [chatMark(old, oldOwner), old];
         const length = c.chat.length;
-        const fits = (m) => memoryReach(m) < length;
-        await inStoreQueue(backupKey(chatId), async () => {
-            const kept = await lf.getItem(backupKey(old));
-            if (!Array.isArray(kept) || (await lf.getItem(backupKey(chatId)))?.length) return;
+        const fits = (m) => memoryReach(m) < length && sameStory(m, getMemory(false)) !== false;
+        const firstList = async (keyOf) => { for (const x of from) { const list = await lf.getItem(keyOf(x)); if (Array.isArray(list) && list.length) return list; } return null; };
+        await inStoreQueue(backupKey(mark), async () => {
+            const kept = await firstList(backupKey);
+            if (!kept || (await lf.getItem(backupKey(mark)))?.length) return;
             const mine = kept.filter(b => fits(b?.data));
-            if (mine.length) await lf.setItem(backupKey(chatId), mine);
+            if (mine.length) await lf.setItem(backupKey(mark), mine);
         });
-        const steps = await lf.getItem(undoKey(old));
-        if (Array.isArray(steps) && !(await lf.getItem(undoKey(chatId)))?.length) {
+        const steps = await firstList(undoKey);
+        if (steps && !(await lf.getItem(undoKey(mark)))?.length) {
             const mine = steps.filter(x => { try { return fits(JSON.parse(x.snap)); } catch { return false; } });
             const memory = getMemory(false);
-            if (mine.length && memory && stillSameChat(chatId) && ctx().chatMetadata === meta) {
+            if (mine.length && memory && stillSameChat(mark) && ctx().chatMetadata === meta) {
                 const known = new Set(memory.history.map(x => x?.at));
                 memory.history.unshift(...mine.filter(x => !known.has(x.at)));
                 while (memory.history.length > Math.max(getSettings().maxUndo, 0)) memory.history.shift();
@@ -13036,9 +13371,39 @@ async function followChatName() {
             }
         }
     }
-    if (!stillSameChat(chatId) || ctx().chatMetadata !== meta) return;
-    meta[HOME_KEY] = String(chatId);
+    if (!stillSameChat(mark) || ctx().chatMetadata !== meta) return;
+    meta[HOME_KEY] = name;
+    meta[HOME_OWNER_KEY] = owner;
     c.saveMetadataDebounced?.();
+}
+
+// v2.8.40: backups were kept under the bare chat name. The ones that hold this chat's story move
+// to its own place. The others stay where they are and are shown as unsure in the backup window.
+async function claimOldBackups(mark) {
+    const lf = store();
+    const oldKey = backupKey(chatName(mark));
+    const key = backupKey(mark);
+    if (!lf || oldKey === key) return;
+    await inStoreQueue(key, () => inStoreQueue(oldKey, async () => {
+        const old = await lf.getItem(oldKey);
+        const memory = stillSameChat(mark) ? getMemory(false) : null;
+        if (!Array.isArray(old) || !memory) return;
+        const mine = old.filter(b => sameStory(b?.data, memory));
+        if (!mine.length) return;
+        const list = (await lf.getItem(key)) || [];
+        const have = new Set(list.map(b => b.at));
+        await lf.setItem(key, trimBackups([...list, ...mine.filter(b => !have.has(b.at))].sort((a, b) => a.at - b.at)));
+        const rest = old.filter(b => !mine.includes(b));
+        if (rest.length) await lf.setItem(oldKey, rest); else await lf.removeItem(oldKey);
+    }));
+}
+
+// The backups of a chat, with the ones of an older version that may be another chat's (unsure).
+async function readBackups(mark) {
+    const lf = store();
+    const list = (await lf.getItem(backupKey(mark))) || [];
+    const old = chatName(mark) === mark ? [] : (await lf.getItem(backupKey(chatName(mark)))) || [];
+    return [...old.filter(b => b?.data && !list.some(x => x.at === b.at)).map(b => ({ ...b, unsure: true })), ...list];
 }
 
 // v2.7.9: a backup can be kept ("계속 보관"): automatic backups no longer push it out. Kept
@@ -13061,25 +13426,39 @@ async function saveBackup(label = '수동 백업', { keep = false } = {}) {
     if (!memory || !lf) return false;
     // v2.8.32: the chat can be switched while the browser store answers. The key was asked for
     // again then, and one chat's list was written over the other's.
-    const where = backupKey();
+    const mark = chatMark();
+    const where = backupKey(mark);
     const { history, ...data } = memory;
     const copy = structuredClone(data);
-    const saved = await inStoreQueue(where, async () => {
+    await claimOldBackups(mark).catch(err => console.warn(LOG_PREFIX, 'old backups', err));
+    const id = newId();
+    const add = async () => {
         const list = (await lf.getItem(where)) || [];
+        if (list.some(b => b.id === id)) return null;
         const kept = list.filter(b => b.keep).length;
         // at doubles as the backup's id in the window, so two saves in the same millisecond differ.
         const at = Math.max(Date.now(), ...list.map(b => (Number(b.at) || 0) + 1));
-        const item = { at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
+        const item = { id, at, label: String(label || '수동 백업').trim().slice(0, 40) || '수동 백업', data: copy };
         if (keep && kept < BACKUP_KEEP_MAX) item.keep = true;
         list.push(item);
         await lf.setItem(where, trimBackups(list));
         return item.keep ? 'kept' : true;
+    };
+    const saved = await inStoreQueue(where, async () => {
+        const done = await add();
+        // Without that lock another tab can write its own list over this one a moment later:
+        // look again, and put this backup back when it is gone.
+        for (let k = 0; k < 3 && !globalThis.navigator?.locks?.request; k++) {
+            await sleep(40 + Math.floor(Math.random() * 60));
+            if (await add() === null) break;
+        }
+        return done;
     });
     followChatName().catch(err => console.warn(LOG_PREFIX, 'chat name', err));
     return saved;
 }
 
-async function setBackupKeep(at, keep, chatId = ctx().getCurrentChatId()) {
+async function setBackupKeep(at, keep, chatId = chatMark()) {
     const lf = store();
     if (!lf) return false;
     const where = backupKey(chatId);
@@ -13111,11 +13490,11 @@ async function maybeAutoBackup(count) {
 function backupRowsHtml(list) {
     return list.map(b => `
 <article class="lm-result lm-backup${b.keep ? ' lm-backup-kept' : ''}">
-  <header>${b.keep ? `<span class="lm-chip lm-chip-star">${icon('star')}<span>계속 보관</span></span>` : ''}<span class="lm-chip lm-chip-archive">${esc(b.label)}</span><span class="lm-range">${new Date(b.at).toLocaleString()}</span></header>
+  <header>${b.keep ? `<span class="lm-chip lm-chip-star">${icon('star')}<span>계속 보관</span></span>` : ''}<span class="lm-chip lm-chip-archive">${esc(b.label)}</span><span class="lm-range">${new Date(b.at).toLocaleString()}</span></header>${b.unsure ? '<p class="lm-hint">⚠ 예전 버전에서 저장한 백업이에요. 이름이 같은 다른 채팅의 것일 수도 있으니 내용을 확인해 주세요.</p>' : ''}
   <p class="lm-hint">타임라인 ${b.data.timeline?.length ?? 0}개, 기록 ${b.data.ledger?.entries?.length ?? 0}개, 사건 ${b.data.events?.length ?? 0}개, #${b.data.cursor}까지</p>
   <div class="lm-actions lm-actions-inline">
     <button type="button" class="menu_button lm-btn lm-btn-quiet" data-restore="${b.at}">${icon('backup')}<span>이 백업으로 되돌리기</span></button>
-    <button type="button" class="menu_button lm-btn lm-btn-quiet" data-keep="${b.at}" data-keep-on="${b.keep ? '0' : '1'}">${icon('star')}<span>${b.keep ? '보관 풀기' : '계속 보관'}</span></button>
+    ${b.unsure ? '' : `<button type="button" class="menu_button lm-btn lm-btn-quiet" data-keep="${b.at}" data-keep-on="${b.keep ? '0' : '1'}">${icon('star')}<span>${b.keep ? '보관 풀기' : '계속 보관'}</span></button>`}
     <button type="button" class="menu_button lm-btn lm-btn-quiet" data-download="${b.at}">${icon('download')}<span>내려받기</span></button>
   </div>
 </article>`).reverse().join('') || '<div class="lm-empty">아직 백업이 없어요. 지금 백업을 눌러 만들어 보세요.</div>';
@@ -13125,8 +13504,9 @@ async function openBackups() {
     const c = ctx();
     const lf = store();
     if (!lf) return toastr.error('이 브라우저에서는 백업 저장소를 쓸 수 없어요.');
-    const chatId = c.getCurrentChatId();
-    let list = (await lf.getItem(backupKey(chatId))) || [];
+    const chatId = chatMark();
+    await claimOldBackups(chatId).catch(err => console.warn(LOG_PREFIX, 'old backups', err));
+    let list = await readBackups(chatId);
     if (!stillSameChat(chatId)) return;
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>백업</h3>
@@ -13135,7 +13515,7 @@ async function openBackups() {
       <div class="lm-results" id="lm_backup_list">${backupRowsHtml(list)}</div></div>`;
     applyThemeMode(wrap.firstElementChild);
     const rerender = async () => {
-        list = (await lf.getItem(backupKey(chatId))) || [];
+        list = await readBackups(chatId);
         const box = wrap.querySelector('#lm_backup_list');
         if (box) box.innerHTML = backupRowsHtml(list);
     };
@@ -13157,9 +13537,9 @@ async function openBackups() {
         } else if (restore) {
             if (busy) return toastr.warning('작업 중에는 백업으로 되돌릴 수 없어요. 작업이 끝난 뒤에 해 주세요.');
             const item = list.find(b => b.at === Number(restore.dataset.restore));
-            if (!item || !await lmConfirm('백업으로 되돌리기', `${esc(item.label)} (${new Date(item.at).toLocaleString()}) 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.`)) return;
+            if (!item || !await lmConfirm('백업으로 되돌리기', `${esc(item.label)} (${new Date(item.at).toLocaleString()}) 백업으로 기억을 바꿀까요? 되돌리기로 취소할 수 있어요.${item.unsure ? '<br><br>⚠ 이름이 같은 다른 채팅의 백업일 수도 있어요.' : ''}`)) return;
             if (blockedAfterAsk(chatId)) return;
-            await restoreMemory(item.data, '백업 복원');
+            try { await restoreMemory(item.data, '백업 복원'); } catch (err) { return toastr.error(esc(err.message), APP_NAME, { timeOut: 12000 }); }
             toastr.success('백업으로 되돌렸어요.');
             popup.completeCancelled();
         } else if (keep) {
@@ -13169,7 +13549,7 @@ async function openBackups() {
             await rerender();
         } else if (download) {
             const item = list.find(b => b.at === Number(download.dataset.download));
-            if (item) downloadFile(`elephant-backup-${fileSafe(chatId)}-${item.at}.json`, JSON.stringify(item.data, null, 2));
+            if (item) downloadFile(`elephant-backup-${fileSafe(chatName(chatId))}-${item.at}.json`, JSON.stringify(item.data, null, 2));
         }
     });
     await popup.show();
@@ -13226,7 +13606,7 @@ async function saveHandoff() {
     const lf = store();
     const memory = getMemory(false);
     if (!key || !lf) return toastr.warning('캐릭터 채팅에서만 쓸 수 있어요.');
-    if (!hasContent(memory)) return toastr.info('이어갈 기억이 아직 없어요.');
+    if (!hasAnything(memory)) return toastr.info('이어갈 기억이 아직 없어요.');
     await lf.setItem(key, { at: Date.now(), chatId: ctx().getCurrentChatId(), name: ctx().name2, memory: carryOver(memory), offered: [] });
     toastr.success('저장했어요. 이 캐릭터로 새 채팅을 열면 이어갈지 물어볼게요.', APP_NAME);
 }
@@ -13236,7 +13616,7 @@ async function saveHandoff() {
 async function applyHandoff(data, chatId) {
     if (blockedAfterAsk(chatId)) return false;
     const current = getMemory(true);
-    if (hasContent(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
+    if (hasAnything(current) && !await lmConfirm('이어가기', '이 채팅에 이미 기억이 있어요. 이어온 기억으로 바꿀까요?')) return false;
     if (blockedAfterAsk(chatId)) return false;
     await restoreMemory({ ...data.memory, cursor: -1, memoAt: -1, hiddenRanges: [] }, '이어가기');
     toastr.success('이전 채팅의 기억을 이어받았어요.', APP_NAME);
@@ -13247,17 +13627,17 @@ async function loadHandoff() {
     const key = handoffKey();
     const lf = store();
     if (!key || !lf) return toastr.warning('캐릭터 채팅에서만 쓸 수 있어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const data = await lf.getItem(key);
     if (!data) return toastr.info('저장된 이어가기 기억이 없어요. 이전 채팅의 기억장에서 "새 채팅으로 이어가기"를 먼저 눌러주세요.');
-    if (data.chatId === chatId) return toastr.info('기억을 저장한 바로 그 채팅이에요.');
+    if (data.chatId === chatName(chatId)) return toastr.info('기억을 저장한 바로 그 채팅이에요.');
     return applyHandoff(data, chatId);
 }
 
 const handoffAsking = new Set();
 
 async function offerHandoff() {
-    const chatId = ctx().getCurrentChatId?.();
+    const chatId = chatMark();
     if (handoffAsking.has(chatId)) return;
     try {
         if (!hasChat() || hasContent(getMemory(false)) || ctx().chat.length > 4) return;
@@ -13267,12 +13647,12 @@ async function offerHandoff() {
         if (!key || !lf) return;
         handoffAsking.add(chatId);
         const data = await lf.getItem(key);
-        if (!data || !stillSameChat(chatId) || data.chatId === chatId || data.offered?.includes(chatId)) return;
+        if (!data || !stillSameChat(chatId) || data.chatId === chatName(chatId) || data.offered?.includes(chatName(chatId))) return;
         const ok = await lmConfirm('이어가기', `${data.name || '이 캐릭터'}와의 이전 채팅 기억이 있어요 (${new Date(data.at).toLocaleDateString()} 저장). 이 새 채팅으로 이어갈까요?`);
         // Noted once it was answered: a question that never got on screen is asked again. Read
         // anew, because a newer memory may have been saved for the next chat meanwhile.
         const now = await lf.getItem(key);
-        if (now?.at === data.at) await lf.setItem(key, { ...now, offered: [...(now.offered || []), chatId].slice(-50) });
+        if (now?.at === data.at) await lf.setItem(key, { ...now, offered: [...(now.offered || []), chatName(chatId)].slice(-50) });
         if (ok) await applyHandoff(data, chatId);
     } catch (err) {
         console.warn(LOG_PREFIX, 'hand-off offer failed', err);
@@ -13314,8 +13694,7 @@ function buildWorldInfo(memory) {
     }
     for (const e of memory.ledger.entries) {
         if (e.status === 'closed') continue;
-        const known = e.knownBy?.length ? ` (known only by: ${e.knownBy.join(', ')})` : '';
-        add({ comment: `코끼리 기록: ${CATEGORIES[e.cat] || e.cat} / ${e.key}`, key: [e.key], content: `${e.key}: ${e.value}${known}`, constant: e.cat === 'note', order: 100 });
+        add({ comment: `코끼리 기록: ${CATEGORIES[e.cat] || e.cat} / ${e.key}`, key: [e.key], content: `${e.key}: ${e.value}${entryLimits(e)}`, constant: e.cat === 'note', order: 100 });
     }
     return { entries };
 }
@@ -13410,14 +13789,20 @@ async function openExportMenu(getData) {
 
 function applyImportedSettings(data) {
     const s = getSettings();
+    const given = data?.settings;
+    if (!given || typeof given !== 'object' || Array.isArray(given)) throw new Error('설정 파일에 설정이 들어 있지 않아요.');
+    const skipped = [];
     for (const key of Object.keys(defaultSettings)) {
-        if (['voyageApiKey', 'relayKey', 'relayGoogleKey'].includes(key) && !data.settings?.[key]) continue; // exports leave the keys out
-        if (Object.hasOwn(data.settings || {}, key)) s[key] = data.settings[key];
+        if (['voyageApiKey', 'relayKey', 'relayGoogleKey'].includes(key) && !given[key]) continue; // exports leave the keys out
+        if (!Object.hasOwn(given, key)) continue;
+        const value = cleanSettingValue(key, given[key]);
+        if (value === undefined) skipped.push(key); else s[key] = value;
     }
     ctx().saveSettingsDebounced();
     syncSettingInputs();
     refreshInjection();
     updateStatus();
+    return skipped;
 }
 
 // ---------------------------------------------------------------- injection presets
@@ -13636,7 +14021,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.39';
+const EXT_VERSION = '2.8.40';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -13826,8 +14211,13 @@ Reply with only:
     return answers;
 }
 
+// Only the bare "not in the memory". v2.8.40: an answer that goes on ("... but she did") claims
+// something after all, and is graded like any other.
 function isMissingAnswer(answer) {
-    return !answer || answer.replace(/[.\s]/g, '').startsWith(EVAL_MISSING.replace(/\s/g, ''));
+    if (!answer) return true;
+    const said = answer.replace(/[^\p{L}\p{N}]/gu, '');
+    const none = EVAL_MISSING.replace(/\s/g, '');
+    return said.startsWith(none) && /^(?:입니다|이에요|이다|요|임|음)?$/.test(said.slice(none.length));
 }
 
 async function gradeEvalAnswers(items) {
@@ -14275,7 +14665,7 @@ function bindMemTestPanel(el) {
 async function memTestWork(label, fn) {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(true);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -14452,7 +14842,7 @@ function maybeAutoCompress() {
     if (!memoryOn() || !s.autoCompress || busy || !hasChat() || autoTimer) return;
     if (externalTestRunning()) return noteExternalTest();
     if (unsummarizedRange().count < s.autoCompressAt) return;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     let tries = 0;
     const attempt = () => {
         autoTimer = null;
@@ -14701,7 +15091,7 @@ function trimLedger(memory, share = 0.4, { deep = false, deepest = false, last =
     let moved = 0;
     for (const e of candidates) {
         if (estTokens(ledgerText(memory.ledger)) <= limit) break;
-        archiveNode(memory, { id: e.id, title: `${CATEGORY_EN[e.cat] || e.cat}: ${e.key}`, text: e.value, keywords: [e.key], importance: e.importance, from: e.updatedAt, to: e.updatedAt }, 'ledger');
+        archiveEntry(memory, e);
         memory.ledger.entries = memory.ledger.entries.filter(x => x !== e);
         moved++;
     }
@@ -14914,7 +15304,7 @@ function pruneLedger(memory) {
         const stale = memory.cursor - (e.updatedAt ?? memory.cursor) > s.staleAfter;
         const drop = (e.status === 'closed' && e.importance <= 2) || (e.importance <= 1 && stale);
         if (drop) {
-            archiveNode(memory, { id: e.id, title: `${CATEGORY_EN[e.cat] || e.cat}: ${e.key}`, text: e.value, keywords: [e.key], importance: e.importance, from: e.updatedAt, to: e.updatedAt }, 'ledger');
+            archiveEntry(memory, e);
         }
         return !drop;
     });
@@ -15022,7 +15412,7 @@ async function runCompact() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(false);
     if (!memory || (!memory.timeline.length && !memory.ledger.entries.length)) return toastr.info('정리할 기억이 없습니다.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -15687,7 +16077,7 @@ async function buildWiki({ pageId = '' } = {}) {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(false);
     if (!hasContent(memory)) return toastr.info('위키로 정리할 기억이 아직 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const plan = planWiki(memory);
     let only = null;
     if (pageId) {
@@ -15987,6 +16377,9 @@ function fitToChat(memory) {
     }
 }
 
+const UNDO_KEEPS = new Set(['history', 'archive', 'checkOk', 'usage', 'trimmedAt', 'opsSinceBackup', 'tagVersion', 'eventRangesFixed', 'castDedupeAt', 'wikiDedupeAt', 'castCompact',
+    'verifyV252', 'whenV282', 'whenV2826', 'ensembleSeen', 'sagaCondenseFailed', 'sagaMergeFailed', 'hiddenRanges', 'evalSet', 'readings']);
+
 async function runUndo() {
     if (busy) return toastr.warning('작업 중에는 되돌릴 수 없습니다.');
     const memory = getMemory(false);
@@ -16014,8 +16407,10 @@ async function runUndo() {
     setHidden(toHide, true);
     setHidden(toUnhide, false);
     for (const i of toUnhide) { const m = ctx().chat[i]; if (m?.extra) delete m.extra.lm_hidden; }
-    for (const key of Object.keys(previous)) memory[key] = previous[key];
-    if (!('memoAt' in previous)) delete memory.memoAt;
+    // v2.8.40: what was added since and is not in the step goes too (a new "never recall" list
+    // stayed). Left alone: what a step leaves out on purpose, and bookkeeping.
+    for (const key of Object.keys(memory)) if (!(key in previous) && !UNDO_KEEPS.has(key)) delete memory[key];
+    for (const key of Object.keys(previous)) if (key !== 'usage' && key !== 'trimmedAt') memory[key] = previous[key];
     memory.hiddenRanges = listToRanges([...prevHidden].sort((a, b) => a - b));
     fitToChat(memory);
     retagFromRanges(memory);
@@ -16038,7 +16433,7 @@ const RESET_PARTS = [
     { id: 'canon', label: '핵심 사실', count: m => m.canon?.facts?.length || 0 },
     { id: 'ledger', label: '기록부', desc: '물건·관계·상태 같은 현재 상태와 지금 장면', count: m => m.ledger.entries.length + (Object.values(m.ledger.scene || {}).some(Boolean) ? 1 : 0) },
     { id: 'hooks', label: '복선', count: m => (m.hooks || []).length },
-    { id: 'cast', label: '캐릭터 노트', desc: '성격·말투 메모와 모아 둔 대사', count: m => (m.cast || []).length },
+    { id: 'cast', label: '캐릭터 노트', desc: '성격·말투 메모, 모아 둔 대사, 성격 기준', count: m => (m.cast || []).length || (m.follow ? 1 : 0) },
     { id: 'wiki', label: '위키', count: m => m.wiki?.pages?.length || 0 },
     { id: 'qna', label: '질문 기록', count: m => (m.qna || []).length },
     { id: 'archive', label: '보관함', desc: '지운 요약·기록을 모아 둔 곳. 되돌리기로 살릴 수 없어요', count: m => m.archive.length },
@@ -16095,7 +16490,7 @@ async function runReset({ only = null } = {}) {
     const memory = getMemory(false);
     if (!memory) return toastr.info('기억이 없습니다.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const hiddenCount = rangesToList(memory.hiddenRanges).length;
     const body = document.createElement('div');
     body.innerHTML = `<div class="lm-root lm-reset">
@@ -16306,7 +16701,11 @@ const UNITS = {
     rawChunkChars: '자', eventMax: '개', queryTimeoutMs: 'ms', recallMaxWaitMs: 'ms', canonCount: '개', canonEvery: '개', loreTokenBudget: '토큰',
 };
 
+// The lowest and highest value of each number, noted when the panel is drawn.
+const SETTING_RANGES = new Map();
+
 function numberRow(key, label, min, max, hint = '') {
+    SETTING_RANGES.set(key, [min, max]);
     const unit = UNITS[key];
     return `
 <div class="lm-field">
@@ -16959,13 +17358,28 @@ function cleanBundleValues(values) {
     if (!values || typeof values !== 'object') return out;
     for (const k of bundleKeys()) {
         if (!Object.hasOwn(values, k)) continue;
-        const d = defaultSettings[k];
-        const v = values[k];
-        const ok = Array.isArray(d) ? Array.isArray(v) : (d !== null && typeof d === 'object') ? (v && typeof v === 'object' && !Array.isArray(v)) : typeof v === typeof d;
-        if (ok && typeof v === 'string' && !isKnownChoice(k, v)) continue;
-        if (ok) out[k] = structuredClone(v);
+        const v = cleanSettingValue(k, values[k]);
+        if (v !== undefined) out[k] = v;
     }
     return out;
+}
+
+// One value from a file: undefined when it is of the wrong kind, a number brought into the range
+// the panel allows. v2.8.40: "false" as a word turned a switch on, and -5 messages were kept.
+function cleanSettingValue(k, v) {
+    const d = defaultSettings[k];
+    if (d === null || d === undefined) return v === undefined ? undefined : structuredClone(v);
+    const ok = Array.isArray(d) ? Array.isArray(v) : typeof d === 'object' ? (v && typeof v === 'object' && !Array.isArray(v)) : typeof v === typeof d;
+    if (!ok) return undefined;
+    if (typeof v === 'string' && !isKnownChoice(k, v)) return undefined;
+    if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return undefined;
+        if (!SETTING_RANGES.size) { try { settingsHtml(); } catch (err) { console.warn(LOG_PREFIX, 'setting ranges', err); } }
+        const range = SETTING_RANGES.get(k);
+        if (range) return Math.min(range[1], Math.max(range[0], v));
+        if (v < 0 && d >= 0) return undefined;
+    }
+    return structuredClone(v);
 }
 
 function charBundleKey(c = ctx()) {
@@ -17618,7 +18032,7 @@ const ACT_LABELS = {
 function logActivity(kind, text, level = 'ok') {
     let chatId = null;
     try {
-        chatId = hasChat() ? ctx().getCurrentChatId() : null;
+        chatId = hasChat() ? chatMark() : null;
     } catch {
         chatId = null;
     }
@@ -17691,7 +18105,7 @@ function estimateCorpusSize(memory) {
 }
 
 function corpusCount(memory) {
-    const key = `${ctx().getCurrentChatId()}|${ctx().chat.length}|${memory.cursor}|${memory.events.length}|${memory.archive.length}|${getSettings().indexAllMessages}`;
+    const key = `${chatMark()}|${ctx().chat.length}|${memory.cursor}|${memory.events.length}|${memory.archive.length}|${getSettings().indexAllMessages}`;
     if (corpusCountCache.key !== key) {
         corpusCountCache.key = key;
         corpusCountCache.count = estimateCorpusSize(memory);
@@ -17723,7 +18137,7 @@ function renderLive() {
     const rows = [];
 
     if (bgJob?.state === 'running' || bgJob?.state === 'stopping') {
-        const here = bgJob.ref.chatId === ctx().getCurrentChatId();
+        const here = stillSameChat(refMark(bgJob.ref));
         const waiting = bgQueue.length ? ` · 다음 차례 ${bgQueue.map(q => esc(q.label)).join(', ')}` : '';
         rows.push(liveRow('busy', '백그라운드 압축', `${esc(bgJob.label)}${here ? ' (이 채팅)' : ''} · ${esc(bgJob.progress || '준비 중')}${waiting}${bgJob.state === 'stopping' ? ' · 멈추는 중' : ` <button type="button" class="lm-link-btn lm-live-fix" data-lm-bg-stop>${icon('stop')}중지</button>`}<span class="lm-live-sub">다른 채팅에서 대화해도 계속돼요. 끝난 구간은 바로 그 채팅에 저장돼요</span>`));
     } else if (bgWaitingTab && bgQueue.length) {
@@ -17755,18 +18169,18 @@ function renderLive() {
         const ix = activity.last.index;
         const autoNote = s.autoIndex ? '' : ' · 자동 색인 꺼짐';
         if (syncing) rows.push(liveRow('busy', '색인', `맞추는 중 · ${scope}`, null, 'autoIndex'));
-        else if (s.vectorEnabled && !s.autoIndex && !(syncState.error && syncState.chatId === ctx().getCurrentChatId())) {
-            rows.push(liveRow('off', '색인', syncState.chatId === ctx().getCurrentChatId()
+        else if (s.vectorEnabled && !s.autoIndex && !(syncState.error && syncState.chatId === chatMark())) {
+            rows.push(liveRow('off', '색인', syncState.chatId === chatMark()
                 ? `자동 색인 꺼짐 · 벡터 ${syncState.indexed.toLocaleString()}개로 검색 중`
                 : `자동 색인 꺼짐 · 회상 탭의 전체 색인 버튼으로 색인해요`, ix?.t, 'autoIndex'));
         }
         else if (!s.vectorEnabled) rows.push(liveRow('on', '색인', `키워드 검색 ${count.toLocaleString()}개 · ${scope}`));
         else if (localEmbedBlock()) rows.push(liveRow('off', '색인', `키워드 검색 ${count.toLocaleString()}개 · ${scope}<span class="lm-live-sub">${esc(LOCAL_BLOCK_TEXT[localEmbedBlock()])}</span>`));
-        else if (syncState.error && syncState.chatId === ctx().getCurrentChatId()) {
+        else if (syncState.error && syncState.chatId === chatMark()) {
             const wait = vectorCooling() ? ` · ${Math.max(1, Math.round((vectorHealth.coolUntil - Date.now()) / 60000))}분 뒤 다시 시도` : '';
             rows.push(liveRow('err', '색인', `벡터 오류 · 키워드 검색으로 대체 중${s.autoIndex ? wait : autoNote}<span class="lm-live-sub">${esc(syncState.error)}</span><button type="button" class="lm-link-btn lm-live-fix" data-lm-embed-test>${icon('plug')}임베딩 테스트</button>`, null, 'autoIndex'));
         }
-        else if (syncState.chatId !== ctx().getCurrentChatId()) rows.push(liveRow('idle', '색인', `확인 전 · 대상 ${count.toLocaleString()}개 · ${scope}`, null, 'autoIndex'));
+        else if (syncState.chatId !== chatMark()) rows.push(liveRow('idle', '색인', `확인 전 · 대상 ${count.toLocaleString()}개 · ${scope}`, null, 'autoIndex'));
         else rows.push(liveRow('on', '색인', `벡터 ${syncState.indexed.toLocaleString()}개 · ${scope}`, ix?.t, 'autoIndex'));
     }
 
@@ -17804,7 +18218,7 @@ function renderLive() {
 
 async function openActivityLog() {
     const c = ctx();
-    const chatId = hasChat() ? c.getCurrentChatId() : null;
+    const chatId = hasChat() ? chatMark() : null;
     const list = activity.log.filter(e => !e.chatId || e.chatId === chatId);
     const body = list.length
         ? list.map(e => `<li class="lm-log-item lm-live-${e.level === 'ok' ? 'on' : e.level}">
@@ -17921,7 +18335,7 @@ const RECALL_KIND_KO = { event: '사건', archive: '보관', raw: '원본 대사
 // The last reply's memory, layer by layer, with what recall picked and why.
 function lastInjectionHtml() {
     const li = lastInjection;
-    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const chatId = chatMark();
     if (!li || li.chatId !== chatId) {
         return `<section class="lm-peek lm-last-inj"><header><b>지난 답변에 넣은 기억</b></header><p class="lm-hint">이 채팅에서 아직 답변을 받지 않았어요. 답변을 한 번 받으면 무엇을 넣었는지 여기에 보여줘요.</p>${cacheCheckHtml()}</section>`;
     }
@@ -18081,7 +18495,7 @@ function updateStatus() {
         badge.textContent = shown > 999 ? '999+' : String(shown);
         badge.title = gapMsgs ? `미요약 ${count}개 + 빈 구간 ${gapMsgs}개` : `미요약 ${count}개`;
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     if (s.remindAt > 0 && !chatOff() && count >= s.remindAt && remindedFor !== chatId && !busy) {
         remindedFor = chatId;
         toastr.info(`미요약 메시지가 ${count}개 쌓였어요. 패널에서 압축을 눌러 코끼리에게 기억시켜 주세요.`, APP_NAME);
@@ -18498,7 +18912,7 @@ async function runAlignLanguage() {
     if (!lang) return toastr.info('설정 → 요약 → "요약 언어"를 English 같은 한 언어로 정하면 쓸 수 있어요.', APP_NAME);
     const memory = getMemory(false);
     if (!memory || !hasContent(memory)) return toastr.info('맞출 기억이 아직 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const fields = foreignFields(memory, lang);
     const label = { en: '영어', ko: '한국어', ja: '일본어', zh: '중국어' }[getSettings().language] || lang;
     if (!fields.length) return toastr.success(`기억이 이미 모두 ${label}로 적혀 있어요.`, APP_NAME);
@@ -18592,8 +19006,8 @@ const KO_SAVED_MAX = 5;
 const koSavedKey = (chatId) => `lm_ko_saved:${chatId}`;
 const koScopeOf = (v) => v.scope || 'all';
 
-async function loadKoSaved(chatId = ctx().getCurrentChatId()) {
-    try { return (await store()?.getItem(koSavedKey(chatId))) || []; } catch { return []; }
+async function loadKoSaved(chatId = chatMark()) {
+    try { return (await readByMark(koSavedKey, chatId)) || []; } catch { return []; }
 }
 
 async function saveKoVersion(chatId, version) {
@@ -18619,7 +19033,7 @@ function koStamp(at) {
 
 // The read-only Korean window. With saved versions it gets a picker: which translation of this
 // part, made when, and whether the memory changed since.
-function showKoreanView(html, failed = 0, { versions = [], currentSig = '', chatId = ctx().getCurrentChatId(), onRetranslate = null, pickAt = null, scope = 'all' } = {}) {
+function showKoreanView(html, failed = 0, { versions = [], currentSig = '', chatId = chatMark(), onRetranslate = null, pickAt = null, scope = 'all' } = {}) {
     const c = ctx();
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="lm-root lm-manager lm-ko-view"><div class="lm-manager-head"><h3><span class="lm-mascot lm-mascot-sm">${ELEPHANT_SVG}</span>한국어로 보기${scope !== 'all' ? ` <span class="lm-chip">${esc(KO_SCOPES[scope] || scope)}</span>` : ''}</h3></div>
@@ -18800,7 +19214,7 @@ function startKoreanJob(parts, chatId) {
             const at = Date.now();
             const versions = await saveKoVersion(chatId, { at, sig, html, failed, scope });
             logActivity('model', `한국어로 보기(${KO_SCOPES[scope]}): 번역 끝${failed ? ` (${failed}개 실패)` : ''}, ${koStamp(at)}에 저장`);
-            if (ctx().getCurrentChatId() !== chatId) {
+            if (!stillSameChat(chatId)) {
                 toastr.success('한국어 번역이 끝나서 저장했어요. 그 채팅에서 \'한국어로 보기\'를 누르면 바로 열려요.', APP_NAME, { timeOut: 8000 });
                 return;
             }
@@ -18825,7 +19239,7 @@ function retranslateKorean(scope = 'all') {
     if (koJob) return toastr.info(koProgressText(), APP_NAME);
     const parts = koreanViewParts(memory, scope);
     for (const t of parts.jobs) TRANSLATE_CACHE.delete(`Korean\u0000${t}`);
-    startKoreanJob(parts, ctx().getCurrentChatId());
+    startKoreanJob(parts, chatMark());
 }
 
 async function openKoreanView(memory, scope = 'all') {
@@ -18834,7 +19248,7 @@ async function openKoreanView(memory, scope = 'all') {
         return toastr.info(scope === 'all' ? '아직 한국어로 볼 기억이 없어요.' : `${KO_SCOPES[scope]}에 아직 내용이 없어요.`);
     }
     if (koJob) return toastr.info(koProgressText(), APP_NAME);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const parts = koreanViewParts(memory, scope);
     const sig = parts.sig;
     let versions = (await loadKoSaved(chatId));
@@ -18888,7 +19302,7 @@ function managerHtml(memory, lazy = null) {
         .map(a => `
 <article class="lm-result lm-arch lm-item" data-archive-id="${esc(a.id)}">
   <header>${selBox()}<span class="lm-chip lm-chip-archive">${a.kind === 'ledger' ? '기록' : '요약'}</span>${a.rewound ? '<span class="lm-chip" title="지운 메시지 때문에 되감은 요약이에요. 회상에는 쓰지 않아요">되감음</span>' : ''}<span class="lm-range">${a.from === -1 ? '이전 채팅' : a.from < 0 ? '원본 삭제됨' : `#${a.from ?? '?'}~#${a.to ?? '?'}`}</span><span class="lm-spacer"></span>${deleteButton()}</header>
-  <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span></p>
+  <p><b>${esc(a.title)}</b><br><span class="lm-arch-text">${esc(a.text)}</span>${a.knownBy?.length || a.due ? `<br><small class="lm-hint">${esc([a.knownBy?.length && `아는 사람: ${asList(a.knownBy).join(', ')}`, a.due && `기한: ${a.due}`].filter(Boolean).join(' · '))}</small>` : ''}</p>
   <div class="lm-card-foot"><button type="button" class="lm-link-btn lm-to-note" title="이 내용을 '꼭 기억할 것'에 넣어요. 요약·정리를 해도 그대로 남고 답변마다 AI에게 전달돼요">${icon('pin')}꼭 기억할 것으로</button></div>
 </article>`).join('');
     const frameModes = Object.entries(FRAME_MODES).map(([value, label]) => {
@@ -19263,6 +19677,11 @@ function archivedAsNode(a) {
 
 // What cutting at `cut` would do, without changing anything.
 function planCut(memory, cut) {
+    // v2.8.40: past the last summary only the notes made since then go; the summaries all stay.
+    if (cut > memory.cursor) {
+        return { cut, removedNodes: [], sagaGoes: false, looseNodes: memory.timeline.filter(n => n.from < 0), chosen: memory.timeline.filter(n => n.from >= 0).map(node => ({ node, kept: true })),
+            restored: 0, coveredTo: memory.cursor, resummarize: 0, notesOnly: true };
+    }
     const boundNodes = memory.timeline.filter(n => n.from >= 0);
     const looseNodes = memory.timeline.filter(n => n.from < 0);
     const sagaGoes = !!memory.saga.text && memory.saga.coversTo >= cut;
@@ -19335,29 +19754,42 @@ function cutMemoryAt(memory, cut) {
     }
     // Ledger entries only remember when they last changed. Take the value from an undo snapshot
     // made before the cut when there is one; otherwise an entry changed after the cut goes.
-    const older = memory.history
-        .map(hh => { try { return JSON.parse(hh.snap); } catch { return null; } })
-        .filter(m => m && m.cursor < cut && m.cursor >= 0)
-        .sort((a, b) => b.cursor - a.cursor)[0];
-    const olderEntries = new Map((older?.ledger?.entries || []).map(e => [e.id, e]));
+    // v2.8.40: a step knows more than its last summary (the memo runs ahead), so each record and
+    // the scene are judged by their own mark, and the newest state from before the cut is taken.
+    const older = memory.history.map(hh => { try { return JSON.parse(hh.snap); } catch { return null; } }).filter(Boolean);
+    const newestBefore = (list, mark) => list.filter(x => mark(x) < cut).sort((a, b) => mark(b) - mark(a))[0];
+    const olderEntries = new Map();
+    for (const e of older.flatMap(m => m.ledger?.entries || [])) {
+        const at = e?.updatedAt ?? -1;
+        if (at < cut && !((olderEntries.get(e.id)?.updatedAt ?? -2) >= at)) olderEntries.set(e.id, e);
+    }
+    const sceneAt = (m) => (Number.isInteger(m.ledger?.scene?.at) ? m.ledger.scene.at : m.cursor >= 0 ? m.cursor : Infinity);
+    const olderScene = newestBefore(older.filter(m => m.ledger?.scene), sceneAt)?.ledger.scene;
     let ledgerDropped = 0;
     memory.ledger.entries = memory.ledger.entries.flatMap(e => {
         if ((e.updatedAt ?? -1) < cut) return [e];
         const prev = olderEntries.get(e.id);
-        if (prev && (prev.updatedAt ?? -1) < cut) return [prev];
+        if (prev) return [prev];
         ledgerDropped++;
         return [];
     });
     const at = memory.ledger.scene.at;
-    if (!(Number.isInteger(at) && at >= 0 && at < cut)) memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(older?.ledger?.scene || {}) };
+    if (!(Number.isInteger(at) && at >= 0 && at < cut)) memory.ledger.scene = { ...emptyMemory().ledger.scene, ...(olderScene || {}) };
     for (const m of memory.cast || []) {
         m.growth = (m.growth || []).filter(g => (g.at ?? -1) < cut);
         m.quotes = (m.quotes || []).filter(q => (q.at ?? -1) < cut);
+        cutCalls(m, cut);
     }
     cutFollow(memory, cut);
+    cutPicks(cut);
+    if (memory.evalSet?.questions) memory.evalSet.questions = memory.evalSet.questions.filter(q => !(q?.to >= cut));
     const validIds = new Set([...newIds, ...memory.archive.filter(a => a.ownerId).map(a => a.id), ...(memory.saga.text ? [SAGA_OWNER] : [])]);
     memory.canon.facts = memory.canon.facts.filter(f => (f.cites || []).some(id => validIds.has(id)) && !(f.cites || []).some(id => removedIds.has(id)));
     memory.checkpoint = null;
+    if (plan.notesOnly) {
+        memory.rev = (memory.rev || 0) + 1;
+        return { ...plan, ledgerDropped, shown: 0 };
+    }
 
     // Messages: tags follow the kept summaries; originals no summary covers any more are shown.
     for (const msg of chat) if (msg?.extra) delete msg.extra.lm_owner;
@@ -19377,12 +19809,20 @@ function cutMemoryAt(memory, cut) {
     return { ...plan, ledgerDropped, shown: unhide.length };
 }
 
+// Forms of address first heard at message #cut or later.
+function cutCalls(member, cut) {
+    if (!Array.isArray(member.calls)) return;
+    member.calls = member.calls.filter(c => c && (c.manual || !(c.first >= cut)));
+    for (const c of member.calls) if (!c.manual && c.last >= cut) c.last = cut - 1;
+}
+
 function cutSummaryText(memory, plan) {
     const lines = [];
     if (plan.removedNodes.length || plan.sagaGoes) lines.push(`#${plan.cut}부터의 이야기가 담긴 요약 ${plan.removedNodes.length + (plan.sagaGoes ? 1 : 0)}개를 지워요${plan.sagaGoes ? " ('지금까지의 이야기' 포함)" : ''}.`);
     if (plan.restored) lines.push(`챕터나 '지금까지의 이야기'로 합쳐졌던 요약 ${plan.restored}개는 보관함에서 꺼내 되살려요.`);
     lines.push(plan.coveredTo >= 0 ? `남는 기억: #0~#${plan.coveredTo}.` : '남는 요약이 없어요.');
     if (plan.resummarize > 0) lines.push(`#${plan.coveredTo + 1}~#${plan.cut - 1} (${plan.resummarize}개)는 원본을 다시 보이게 하고, 다음 압축 때 다시 요약해요.`);
+    if (memory.follow?.mode === 'chat' && memory.follow.to >= plan.cut) lines.push('성격 기준으로 고른 구간이 잘려서 "지금처럼"으로 돌아가요.');
     lines.push('그 뒤에 생긴 사건·복선·캐릭터 변화·핵심 사실도 함께 빠져요. 위키는 뒤 내용이 섞여 있을 수 있어서, 끝나고 다시 만들기를 권해요.');
     return lines;
 }
@@ -19390,8 +19830,8 @@ function cutSummaryText(memory, plan) {
 async function runCutMemory({ cut = null, asked = false } = {}) {
     if (busy) return toastr.warning('작업 중입니다.');
     const memory = getMemory(false);
-    if (!memory || !hasContent(memory)) return toastr.info('지울 기억이 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    if (!memory || !hasAnything(memory)) return toastr.info('지울 기억이 없어요.');
+    const chatId = chatMark();
     const { chat } = ctx();
     if (cut === null) {
         const suggested = foreignTailCut(memory);
@@ -19403,7 +19843,8 @@ async function runCutMemory({ cut = null, asked = false } = {}) {
         if (!/^#?\d+$/.test(typed)) return toastr.warning('메시지 번호를 숫자로 적어 주세요.');
         cut = Number(typed.replace('#', '')) + 1;
     }
-    if (cut > memory.cursor) return toastr.info(`기억은 #${memory.cursor}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
+    const reach = memoryReach(memory);
+    if (cut > reach) return toastr.info(`기억은 #${reach}까지라서 #${cut - 1} 뒤로는 지울 게 없어요.`);
     const plan = planCut(memory, cut);
     if (!asked) {
         const ok = await lmConfirm(`#${cut - 1}까지의 기억만 남기기`, cutSummaryText(memory, plan).join('<br>') + '<br><br>되돌리기로 되돌릴 수 있어요. 진행할까요?');
@@ -19427,7 +19868,7 @@ async function checkBranchMemory() {
     if (cut < 0 || busy) return;
     const key = `${cut}:${memory.cursor}`;
     if (memory.cutDeclined === key) return;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const plan = planCut(memory, cut);
     const ok = await lmConfirm('채팅보다 앞서 있는 기억',
         `이 채팅의 메시지로는 #${cut - 1}까지만 요약이 확인되는데, 기억은 #${memory.cursor}까지 요약돼 있어요. 분기한 채팅이라 원래 채팅의 뒷이야기가 따라왔거나, 요약된 메시지가 지워진 것 같아요.<br><br>${cutSummaryText(memory, plan).join('<br>')}<br><br>#${cut - 1}까지의 기억만 남길까요? 나중에 기억장 → 더보기 → '이 지점 이후 기억 지우기'로도 할 수 있어요.`,
@@ -19465,7 +19906,7 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     if (busy) return toastr.warning('작업이 끝난 뒤에 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = getMemory(true);
     const root = document.createElement('div');
     const t0 = performance.now();
@@ -20034,8 +20475,9 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
             const data = JSON.parse(await file.text());
             if (data?.type === 'dont-think-of-elephant-settings') {
                 if (!await lmConfirm('설정 가져오기', '파일의 설정으로 이 확장의 설정을 바꿀까요?')) return;
-                applyImportedSettings(data);
+                const skipped = applyImportedSettings(data);
                 toastr.success('설정을 가져왔어요.');
+                if (skipped.length) toastr.warning(`값이 이상한 설정 ${skipped.length}개는 지금 값을 그대로 뒀어요: ${esc(skipped.slice(0, 5).join(', '))}${skipped.length > 5 ? ' …' : ''}`, APP_NAME, { timeOut: 12000 });
                 return;
             }
             if (!data || !Array.isArray(data.timeline) || !data.ledger) throw new Error('코끼리를 생각하지마 기억 파일이 아니에요.');
@@ -20970,7 +21412,7 @@ async function runVerify({ nodeIds = null, last = 3, scope = 'recent', localOnly
         toastr.info(scope === 'flagged' ? '확인할 곳이 남은 요약이 없어요.' : scope === 'unchecked' ? '아직 검수하지 않은 요약이 없어요.' : '검수할 요약이 없어요. 원본 메시지가 남아 있는 에피소드와, 합친 에피소드가 보관된 챕터만 검수할 수 있어요.');
         return 0;
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -22322,11 +22764,11 @@ function needsTranslation(memory) {
 const relKoMem = new Map();
 const relKoKey = (chatId) => `lm_relko_${chatId}`;
 
-async function loadRelKo(chatId = ctx().getCurrentChatId()) {
+async function loadRelKo(chatId = chatMark()) {
     const id = String(chatId ?? '');
     if (relKoMem.has(id)) return relKoMem.get(id);
     let saved = null;
-    if (id) { try { saved = await store()?.getItem(relKoKey(id)); } catch { /* no storage */ } }
+    if (id) { try { saved = await readByMark(relKoKey, id); } catch { /* no storage */ } }
     const dict = { on: !!saved?.on, names: { ...(saved?.names || {}) }, texts: { ...(saved?.texts || {}) } };
     relKoMem.set(id, dict);
     return dict;
@@ -22443,7 +22885,7 @@ function bindRelationKorean(root, memory, chart) {
     if (!btn || !memory) return;
     const more = root.querySelector('.lm-relko-more');
     const label = btn.querySelector('span');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const graph = relationGraph(memory);
     let dict = null;
     const show = (on) => {
@@ -23407,11 +23849,11 @@ function statusInventory(memory) {
 // ---------------------------------------------------------------- 한국어로 보기
 const lockerKoMem = new Map();
 
-async function loadLockerKo(chatId = ctx().getCurrentChatId()) {
+async function loadLockerKo(chatId = chatMark()) {
     const id = String(chatId ?? '');
     if (lockerKoMem.has(id)) return lockerKoMem.get(id);
     let saved = null;
-    if (id) { try { saved = await store()?.getItem(`lm_lockerko_${id}`); } catch { /* no storage */ } }
+    if (id) { try { saved = await readByMark(x => `lm_lockerko_${x}`, id); } catch { /* no storage */ } }
     const dict = { on: !!saved?.on, names: { ...(saved?.names || {}) }, texts: { ...(saved?.texts || {}) } };
     lockerKoMem.set(id, dict);
     return dict;
@@ -23500,7 +23942,7 @@ function lockerMatches(text, q) {
 async function openLocker({ pair = null, person = null, tab = 'items', memory: given = null } = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = given || getMemory(true);
     const state = { tab, person: person || 'all', type: 'all', q: '', pair, editing: null, adding: null, confirmDel: null, ko: false };
     const dict = await loadLockerKo(chatId);
@@ -24230,7 +24672,7 @@ async function compareStyles() {
     const options = { [CURRENT_STYLE]: currentLabel, ...Object.fromEntries(Object.entries(styles).map(([id, st]) => [id, st.label])) };
     const other = Object.keys(styles).find(id => id !== s.promptStyle) || 'default';
     const est = estimateCompress([sample.batch]);
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const pick = document.createElement('div');
     pick.innerHTML = `
 <div class="lm-root lm-cmp-setup">
@@ -24522,7 +24964,7 @@ async function openMerge() {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     if (busy) return toastr.warning('작업이 끝난 뒤에 해 주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const root = document.createElement('div');
     root.innerHTML = `
 <div class="lm-root lm-merge">
@@ -24552,7 +24994,7 @@ async function openMerge() {
             const lf = store();
             const key = handoffKey();
             const hand = key && lf ? await lf.getItem(key) : null;
-            if (hand?.memory && hand.chatId !== chatId) sources.push({ kind: 'handoff', label: `${hand.name || '이 캐릭터'}의 이어가기 기억`, last: hand.at, memory: hand.memory });
+            if (hand?.memory && hand.chatId !== chatName(chatId)) sources.push({ kind: 'handoff', label: `${hand.name || '이 캐릭터'}의 이어가기 기억`, last: hand.at, memory: hand.memory });
             sources.push(...await mergeSources());
         } catch (err) {
             console.warn(LOG_PREFIX, 'merge sources failed', err);
@@ -25034,7 +25476,7 @@ async function importOldSummary({ text = null, upTo = null } = {}) {
     if (memory.cursor >= 0 || memory.timeline.length || memory.saga?.text) {
         { toastr.warning('이 채팅에는 이미 기억이 있어요. 예전 요약 가져오기는 아직 요약하지 않은 채팅에서만 쓸 수 있어요. 기억장 → 더보기 → 초기화로 비운 뒤에 다시 해 주세요.', '예전 요약 가져오기', { timeOut: 12000 }); return false; }
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const last = ctx().chat.length - 1;
     if (text === null) {
         text = await lmInput('예전 요약 가져오기', '<p>다른 확장이나 로어북·메모장에 적어 둔 줄거리 요약을 붙여넣어 주세요. "지금까지의 이야기"로 들어가고, 그 다음부터 코끼리가 이어서 요약해요.</p>', '', { rows: 10, wide: true });
@@ -25869,7 +26311,7 @@ function applyFixes(memory, fixes) {
             // Written straight to the entry: the summary's own path leaves pinned ones and notes
             // alone, and the user has just said yes to this change.
             if (f.kind === 'delete') {
-                archiveNode(memory, { id: t.id, title: `${CATEGORY_EN[t.cat] || t.cat}: ${t.key}`, text: t.value, keywords: [t.key], importance: t.importance, from: t.updatedAt, to: t.updatedAt }, 'ledger');
+                archiveEntry(memory, t);
                 entries.splice(entries.indexOf(t), 1);
             } else if (f.kind === 'close') {
                 t.status = 'closed';
@@ -26877,7 +27319,7 @@ function themedPopup(html) {
 async function maybeAwayRecap({ force = false } = {}) {
     const s = getSettings();
     if (!hasChat() || (!force && (!memoryOn() || !s.awayRecap))) return false;
-    const id = ctx().getCurrentChatId?.();
+    const id = chatMark();
     if (!id || (!force && awayRecapShown.has(id))) return false;
     awayRecapShown.add(id);
     const data = awayRecapData(getMemory(false), { force });
@@ -27203,16 +27645,35 @@ function bgStallMs(settings = getSettings()) {
     return Math.max(10 * 60 * 1000, perCall * 1.5);
 }
 
+// The mark (chatMark) of the chat a job is for.
+function refMark(ref) {
+    return chatMark(ref?.chatId, ref?.groupId ? `g_${ref.groupId}` : String(ref?.avatar || ''));
+}
+
+// A finished result waiting for a chat, also one an older version kept under the bare name.
+async function bgLoad(mark) {
+    const own = await store()?.getItem(bgKey(mark));
+    if (own || chatName(mark) === mark) return own || null;
+    const old = await store()?.getItem(bgKey(chatName(mark)));
+    return old && refMark(old.ref) === mark ? old : null;
+}
+
+async function bgDrop(mark) {
+    const old = chatName(mark) === mark ? null : await store()?.getItem(bgKey(chatName(mark)));
+    await store()?.removeItem(bgKey(mark));
+    if (old && refMark(old.ref) === mark) await store()?.removeItem(bgKey(chatName(mark)));
+}
+
 function bgKey(chatId) {
     return `lm_bg_${hashString(String(chatId))}`;
 }
 
-function bgRunningFor(chatId = ctx().getCurrentChatId?.()) {
-    return !!bgJob && (bgJob.state === 'running' || bgJob.state === 'stopping') && bgJob.ref.chatId === chatId;
+function bgRunningFor(chatId = chatMark()) {
+    return !!bgJob && (bgJob.state === 'running' || bgJob.state === 'stopping') && refMark(bgJob.ref) === chatId;
 }
 
-function bgQueuedFor(chatId = ctx().getCurrentChatId?.()) {
-    return bgQueue.some(q => q.ref.chatId === chatId);
+function bgQueuedFor(chatId = chatMark()) {
+    return bgQueue.some(q => refMark(q.ref) === chatId);
 }
 
 // What a compress or an edit in the memory book changes. (Character notes are left out: opening
@@ -27360,13 +27821,15 @@ function retagMessages(messages, oldMemory, newMemory) {
 // 'edited' (the memory there was changed by hand meanwhile: asked about when it is opened).
 async function writeResultToChat(result) {
     const ref = result.ref;
-    if (!ref || ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    if (!ref || stillSameChat(refMark(ref))) return 'open';
     // v2.8.36: everything that takes time comes before the file is read, so that a message saved
     // from another tab has next to no time to fall between the reading and the writing.
     const lf = store();
+    const mark = refMark(ref);
     let kept = null;
+    let older = null; // kept under the bare chat name by an older version
     if (lf) {
-        try { kept = await lf.getItem(undoKey(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
+        try { kept = await lf.getItem(undoKey(mark)); if (!kept && mark !== chatName(mark)) older = await lf.getItem(undoKey(chatName(mark))); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not loaded', err); }
     }
     const { header, messages } = await readChatFile(ref);
     const oldMem = header.chat_metadata[META_KEY] || null;
@@ -27377,7 +27840,7 @@ async function writeResultToChat(result) {
     if (bgConflict(result, oldMem, messages)) return 'edited';
     // v2.8.8: that chat's undo steps are in the browser (or still in a file saved before v2.8.8).
     let history = Array.isArray(oldMem?.history) ? oldMem.history.slice() : [];
-    if (!history.length && Array.isArray(kept)) history = kept.slice();
+    if (!history.length) history = Array.isArray(kept) ? kept.slice() : ownSteps(older, oldMem);
     if (oldMem && getSettings().maxUndo > 0) {
         history.push({ label: `백그라운드 압축 #${(oldMem.cursor ?? -1) + 1}-#${cursor}`, at: Date.now(), snap: snapshot({ ...emptyMemory(), ...oldMem }) });
         while (history.length > getSettings().maxUndo) history.shift();
@@ -27387,16 +27850,16 @@ async function writeResultToChat(result) {
     retagMessages(messages, oldMem, newMem);
     header.chat_metadata[META_KEY] = newMem;
     // The chat may have been opened while the file was being read.
-    if (ctx().getCurrentChatId?.() === ref.chatId) return 'open';
+    if (stillSameChat(refMark(ref))) return 'open';
     await writeChatFile(ref, header, messages);
     if (lf) {
-        try { await storeUndo(lf, ref.chatId, history); undoSaved.delete(String(ref.chatId)); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not stored', err); }
+        try { await storeUndo(lf, mark, history); undoSaved.delete(mark); } catch (err) { console.warn(LOG_PREFIX, 'undo steps not stored', err); }
     }
     return 'ok';
 }
 
 async function bgSave(result) {
-    try { await store()?.setItem(bgKey(result.chatId), result); } catch (err) { console.warn(LOG_PREFIX, 'background result not stored', err); }
+    try { await store()?.setItem(bgKey(refMark(result.ref) ?? result.chatId), result); } catch (err) { console.warn(LOG_PREFIX, 'background result not stored', err); }
 }
 
 async function bgSaveQueue() {
@@ -27456,7 +27919,7 @@ async function bgKeep(job, { partial }) {
 // that are not saved yet); any other chat is read from its file.
 async function runBackgroundJob(entry) {
     const ref = entry.ref;
-    const isOpen = ctx().getCurrentChatId?.() === ref.chatId;
+    const isOpen = stillSameChat(refMark(ref));
     let chat;
     let meta;
     if (isOpen) {
@@ -27612,7 +28075,7 @@ async function startBackgroundCompress({ asked = false } = {}) {
     if (!SELF_URL) return toastr.warning('이 브라우저에서는 백그라운드 압축을 시작할 수 없어요. 보통 압축을 써 주세요.');
     const ref = currentChatRef();
     if (!ref) return toastr.warning('이 채팅은 백그라운드로 압축할 수 없어요. 보통 압축을 써 주세요.');
-    if (bgRunningFor(ref.chatId) || bgQueuedFor(ref.chatId)) return toastr.info('이 채팅은 이미 백그라운드 압축 중이거나 줄에 있어요.', APP_NAME);
+    if (bgRunningFor(refMark(ref)) || bgQueuedFor(refMark(ref))) return toastr.info('이 채팅은 이미 백그라운드 압축 중이거나 줄에 있어요.', APP_NAME);
     const { start, end, count } = unsummarizedRange();
     const batches = count > 0 ? planBatches(start, end) : [];
     if (!batches.length) return toastr.info(`압축할 메시지가 없습니다. (최근 ${getSettings().keepRecent}개는 원본 유지)`);
@@ -27681,12 +28144,12 @@ async function bgPump() {
 
 async function bgFinish({ job, result, outcome, stopped, errors }) {
     const label = job.label;
-    const chatId = job.ref.chatId;
+    const chatId = refMark(job.ref);
     const advanced = !!result && result.memory.cursor > job.baseCursor;
     const lastErr = errors.length ? errors[errors.length - 1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120) : '';
     if (!advanced) {
         bgNotice = { label, text: stopped ? '중지했어요. 끝난 구간이 없어요' : `끝내지 못했어요${lastErr ? ` · ${lastErr}` : ''}`, level: stopped ? 'warn' : 'err', at: Date.now() };
-        try { await store()?.removeItem(bgKey(chatId)); } catch { /* nothing stored */ }
+        try { await bgDrop(chatId); } catch { /* nothing stored */ }
         logActivity('compress', `백그라운드 압축 · ${label} · ${bgNotice.text}`, 'warn');
         if (!stopped) toastr.error(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 15000 });
         if (!stopped) notifyWorkDone(`${label} · 백그라운드 압축을 ${bgNotice.text}`);
@@ -27694,24 +28157,24 @@ async function bgFinish({ job, result, outcome, stopped, errors }) {
     }
     const reached = result.memory.cursor;
     const tail = reached >= job.target ? '' : stopped ? ' (중지해서 여기까지만)' : ` (#${reached}까지만 끝났어요${lastErr ? `: ${lastErr}` : ''})`;
-    if (ctx().getCurrentChatId?.() === chatId) {
+    if (stillSameChat(chatId)) {
         // Another job may be running in this chat right now; try again a few times.
         let applied = await applyBackgroundResult({ quiet: false });
-        for (let k = 0; k < 6 && !applied && ctx().getCurrentChatId?.() === chatId && busy; k++) {
+        for (let k = 0; k < 6 && !applied && stillSameChat(chatId) && busy; k++) {
             await sleep(5000);
             applied = await applyBackgroundResult({ quiet: false });
         }
-        if (!applied && await store()?.getItem(bgKey(chatId))) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
+        if (!applied && await bgLoad(chatId)) bgNotice = { label, text: `요약이 끝났어요${tail}. 이 채팅을 다시 열면 기억에 넣어요`, level: 'ok', at: Date.now(), chatId };
         else bgNotice = { label, text: `요약이 끝나서 기억에 넣었어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
         notifyWorkDone(`${label} · ${bgNotice.text}`);
         return;
     }
     if (outcome === 'ok') {
-        try { await store()?.removeItem(bgKey(chatId)); } catch { /* fine */ }
+        try { await bgDrop(chatId); } catch { /* fine */ }
         bgNotice = { label, text: `요약이 끝나서 그 채팅에 저장했어요${tail}`, level: tail ? 'warn' : 'ok', at: Date.now() };
         toastr.success(`${esc(label)} 채팅 요약이 끝나서 그 채팅에 저장했어요${esc(tail)}.`, APP_NAME, { timeOut: 10000 });
     } else if (outcome === 'changed') {
-        try { await store()?.removeItem(bgKey(chatId)); } catch { /* fine */ }
+        try { await bgDrop(chatId); } catch { /* fine */ }
         bgNotice = { label, text: '요약하는 동안 그 채팅의 메시지가 바뀌어서 저장하지 않았어요. 다시 압축해 주세요', level: 'warn', at: Date.now() };
         toastr.warning(esc(bgNotice.text), `${label} 백그라운드 압축`, { timeOut: 12000 });
     } else {
@@ -27748,10 +28211,10 @@ async function resumeBackgroundQueue() {
     // Results finished before the tab closed go in first.
     for (const e of list) {
         try {
-            const r = await store()?.getItem(bgKey(e.ref.chatId));
-            if (r?.ref && ctx().getCurrentChatId?.() !== e.ref.chatId) {
+            const r = await bgLoad(refMark(e.ref));
+            if (r?.ref && !stillSameChat(refMark(e.ref))) {
                 const outcome = await writeResultToChat(r).catch(() => 'later');
-                if (outcome === 'ok' || outcome === 'behind' || outcome === 'changed') await store()?.removeItem(bgKey(e.ref.chatId));
+                if (outcome === 'ok' || outcome === 'behind' || outcome === 'changed') await bgDrop(refMark(e.ref));
             }
         } catch { /* try again later */ }
     }
@@ -27774,13 +28237,13 @@ async function resumeBackgroundQueue() {
 async function applyBackgroundResult({ quiet = true } = {}) {
     const lf = store();
     if (!lf || !hasChat() || globalThis.__LM_DETACHED__) return false;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     if (bgRunningFor(chatId)) return false;
     let result = null;
-    try { result = await lf.getItem(bgKey(chatId)); } catch { return false; }
-    if (!result || result.chatId !== chatId || !result.memory) return false;
-    if (ctx().getCurrentChatId() !== chatId || busy) return false;
-    const drop = async () => { try { await lf.removeItem(bgKey(chatId)); } catch { /* fine */ } };
+    try { result = await bgLoad(chatId); } catch { return false; }
+    if (!result || result.chatId !== chatName(chatId) || !result.memory) return false;
+    if (!stillSameChat(chatId) || busy) return false;
+    const drop = async () => { try { await bgDrop(chatId); } catch { /* fine */ } };
     const memory = getMemory(true);
     const { chat } = ctx();
     const cursor = result.memory.cursor;
@@ -27800,7 +28263,7 @@ async function applyBackgroundResult({ quiet = true } = {}) {
             `<p>${BG_CONFLICT_TEXT[conflict]}</p><p class="lm-hint">넣은 뒤에도 기억장의 되돌리기로 돌아갈 수 있어요.</p>`,
             { okButton: '결과 넣기', cancelButton: '버리기' });
         if (!ok) { await drop(); return false; }
-        if (ctx().getCurrentChatId() !== chatId || busy) return false;
+        if (!stillSameChat(chatId) || busy) return false;
         // The window can stay open for long: the messages and the memory are looked at again.
         if (!unchanged()) return refuse();
         if (cursor <= memory.cursor) { await drop(); return false; }
@@ -27844,7 +28307,7 @@ function memoryOn() {
 
 async function setChatOff(off) {
     if (!hasChat()) { toastr.info('채팅을 먼저 열어 주세요.', APP_NAME); return false; }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const hidden = (ctx().chat || []).filter(m => m?.is_system && m.extra?.lm_hidden).length;
     if (off && hidden) {
         const ok = await lmConfirm('이 채팅에서만 끄기',
@@ -27899,24 +28362,40 @@ function memorySize(memory) {
         cursor: memory?.cursor ?? -1,
         nodes: memory?.timeline?.length || 0,
         entries: memory?.ledger?.entries?.length || 0,
-        chars: memory ? String(memory.saga?.text || '').length + len(memory.timeline) + len(memory.ledger?.entries) + len(memory.archive) : 0,
+        // v2.8.40: these could all vanish without a word as long as the summaries were there.
+        events: memory?.events?.length || 0,
+        cast: memory?.cast?.length || 0,
+        pages: memory?.wiki?.pages?.length || 0,
+        chars: memory ? String(memory.saga?.text || '').length + len(memory.timeline) + len(memory.ledger?.entries) + len(memory.archive)
+            + len(memory.events) + len(memory.wiki?.pages) + (memory.cast || []).reduce((n, m) => n + String(m?.core || '').length + String(m?.speech || '').length + len(m?.quotes) + len(m?.growth), 0) : 0,
     };
+}
+
+const SIZE_PARTS = { nodes: '요약', entries: '기록', events: '사건', cast: '캐릭터', pages: '위키' };
+
+// "요약 5개 → 1개, 사건 30개 → 0개": only what became less.
+function shrunkText(was, now) {
+    return Object.entries(SIZE_PARTS).filter(([k]) => (was[k] || 0) > (now[k] || 0)).map(([k, label]) => `${label} ${was[k]}개 → ${now[k] || 0}개`).join(', ')
+        || `요약 ${was.nodes}개 → ${now.nodes}개`;
 }
 
 function memoryShrank(was, now) {
     if (!was || !(was.chars > 0)) return false;
     if (!now.chars) return was.nodes > 0 || was.chars >= 300;
-    return was.chars >= 3000 && now.chars < was.chars * 0.5;
+    if (was.chars >= 3000 && now.chars < was.chars * 0.5) return true;
+    return (was.events >= 10 && !now.events) || (was.cast >= 2 && !now.cast) || (was.pages >= 2 && !now.pages);
 }
 
 async function storeMemorySize(chatId, size) {
     const lf = store();
     if (!lf) return;
-    const all = (await lf.getItem(SIZES_KEY)) || {};
-    all[hashString(String(chatId))] = { ...size, at: Date.now() };
-    const keys = Object.keys(all);
-    if (keys.length > SIZES_MAX) keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - SIZES_MAX).forEach(k => delete all[k]);
-    await lf.setItem(SIZES_KEY, all);
+    await inStoreQueue(SIZES_KEY, async () => {
+        const all = (await lf.getItem(SIZES_KEY)) || {};
+        all[hashString(String(chatId))] = { ...size, at: Date.now() };
+        const keys = Object.keys(all);
+        if (keys.length > SIZES_MAX) keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - SIZES_MAX).forEach(k => delete all[k]);
+        await lf.setItem(SIZES_KEY, all);
+    });
 }
 
 // Called before every save and after every job. What was taken out while the chat was open is the
@@ -27924,7 +28403,7 @@ async function storeMemorySize(chatId, size) {
 // device, or this one when the page closed early, does not take it for a loss. An old copy of the
 // file cannot carry a mark newer than the one seen here.
 function noteMemorySize() {
-    const chatId = ctx()?.getCurrentChatId?.();
+    const chatId = chatMark();
     if (!chatId || sizeReadyFor !== chatId) return false;
     const memory = getMemory(false);
     const size = memorySize(memory);
@@ -27947,10 +28426,10 @@ async function checkMemoryLoss() {
     sizeReadyFor = null;
     const run = ++lossRun;
     const lf = store();
-    const chatId = ctx()?.getCurrentChatId?.();
+    const chatId = chatMark();
     if (!lf || !chatId || !hasChat()) return false;
     const was = ((await lf.getItem(SIZES_KEY)) || {})[hashString(String(chatId))];
-    const list = (await lf.getItem(backupKey(chatId))) || [];
+    const list = await readBackups(chatId);
     // Start-up reports the same chat twice; only the last look counts.
     if (run !== lossRun || !stillSameChat(chatId)) return false;
     const memory = getMemory(false);
@@ -27961,11 +28440,11 @@ async function checkMemoryLoss() {
     sizeReadyFor = chatId;
     noteMemorySize();
     if (!lost) return false;
-    logActivity('error', `기억이 갑자기 줄었어요: 요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개`, 'warn');
+    logActivity('error', `기억이 갑자기 줄었어요: ${shrunkText(was, now)}`, 'warn');
     // v2.8.39: a short notice instead of a window in the way, and it can be turned off.
     if (getSettings().lossNotice) {
         const useful = list.filter(b => memorySize(b?.data).chars > now.chars).length;
-        toastr.warning(`요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개. ${useful ? `여기를 누르면 백업 ${useful}개를 볼 수 있어요.` : '이 브라우저에는 더 큰 백업이 없어요.'} 직접 지웠다면 그냥 두세요.`,
+        toastr.warning(`${shrunkText(was, now)}. ${useful ? `여기를 누르면 백업 ${useful}개를 볼 수 있어요.` : '이 브라우저에는 더 큰 백업이 없어요.'} 직접 지웠다면 그냥 두세요.`,
             '기억이 줄었어요', { timeOut: 12000, ...(useful ? { onclick: () => { if (stillSameChat(chatId)) openBackups(); } } : {}) });
     }
     return true;
@@ -28092,7 +28571,7 @@ async function resummarizeAllStale() {
     if (busy) { toastr.warning('이미 작업 중입니다.'); return 0; }
     if (!hasChat()) { toastr.warning('채팅을 먼저 열어주세요.'); return 0; }
     if (bgRunningFor()) { toastr.info('이 채팅은 지금 백그라운드에서 압축하고 있어요. 끝난 뒤에 해 주세요.', APP_NAME); return 0; }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     const targets = staleTargets(getMemory(false));
     const left = staleLeftText(targets);
     if (!targets.ready.length) {
@@ -28256,6 +28735,27 @@ function quickMenuItems() {
 function closeQuickMenu() {
     document.getElementById('lm_quick_menu')?.remove();
     document.removeEventListener('pointerdown', quickOutside, true);
+    document.removeEventListener('keydown', quickKeys, true);
+    window.removeEventListener('resize', closeQuickMenu);
+}
+
+// v2.8.40: Esc closes the menu, the arrow keys walk through it.
+function quickKeys(event) {
+    const menu = document.getElementById('lm_quick_menu');
+    if (!menu) return;
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeQuickMenu();
+        document.getElementById('lm_quick_btn')?.focus();
+        return;
+    }
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step || !(menu.contains(document.activeElement) || document.activeElement?.id === 'lm_quick_btn')) return;
+    event.preventDefault();
+    const items = [...menu.querySelectorAll('[data-q]')];
+    const at = items.indexOf(document.activeElement);
+    items[at < 0 ? (step > 0 ? 0 : items.length - 1) : (at + step + items.length) % items.length]?.focus();
 }
 
 function quickOutside(event) {
@@ -28263,7 +28763,7 @@ function quickOutside(event) {
     closeQuickMenu();
 }
 
-function openQuickMenu() {
+function openQuickMenu({ keyboard = false } = {}) {
     if (document.getElementById('lm_quick_menu')) return closeQuickMenu();
     const btn = document.getElementById('lm_quick_btn');
     if (!btn) return;
@@ -28280,7 +28780,8 @@ function openQuickMenu() {
     const h = menu.offsetHeight;
     const w = menu.offsetWidth;
     menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left))}px`;
-    menu.style.top = `${Math.max(8, r.top - h - 8)}px`;
+    // A phone held sideways is lower than the menu: it then fills the height and scrolls.
+    menu.style.top = `${Math.max(8, Math.min(r.top - h - 8, window.innerHeight - h - 8))}px`;
     menu.addEventListener('click', (event) => {
         const b = event.target.closest('[data-q]');
         if (!b) return;
@@ -28289,6 +28790,9 @@ function openQuickMenu() {
         it?.[3]();
     });
     setTimeout(() => document.addEventListener('pointerdown', quickOutside, true), 0);
+    document.addEventListener('keydown', quickKeys, true);
+    window.addEventListener('resize', closeQuickMenu);
+    if (keyboard) menu.querySelector('[data-q]')?.focus();
 }
 
 function addQuickButton() {
@@ -28305,8 +28809,8 @@ function addQuickButton() {
     btn.title = '코끼리: 압축 · 기억장 · 묻기';
     btn.setAttribute('role', 'button');
     btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span><span class="lm-quick-picks" hidden></span>`;
-    btn.addEventListener('click', openQuickMenu);
-    btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu(); } });
+    btn.addEventListener('click', () => openQuickMenu());
+    btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu({ keyboard: true }); } });
     host.appendChild(btn);
     updateQuickDot();
 }
@@ -28419,9 +28923,9 @@ function onChatChanged() {
     setTimeout(decorateAll, 300);
     // Opening a chat (or reloading the page) makes no model or embedding call. Background
     // indexing waits until something happens in this chat, so a chat opened by mistake is free.
-    deferredSyncChat = getMemory(false) ? c.getCurrentChatId() : null;
+    deferredSyncChat = getMemory(false) ? chatMark() : null;
     // A branch brings the memory of the chat it came from; offer to cut it at the branch point.
-    const openedId = c.getCurrentChatId();
+    const openedId = chatMark();
     if (memoryOn() && getMemory(false)) {
         setTimeout(() => {
             if (stillSameChat(openedId)) checkBranchMemory().catch(err => console.warn(LOG_PREFIX, 'branch check', err));
@@ -28501,6 +29005,10 @@ function marksWithinChat() {
     if (memory.memoAt > last) memory.memoAt = last;
     for (const e of memory.ledger.entries) if (e.updatedAt > last) e.updatedAt = last;
     for (const h of memory.hooks || []) if (h.resolvedAt > last) h.resolvedAt = last;
+    // v2.8.40: what was learned only from messages that are not in this chat (a branch).
+    for (const m of memory.cast || []) cutCalls(m, last + 1);
+    if (memory.follow?.from > last) memory.follow = null;
+    else if (memory.follow?.to > last) memory.follow.to = last;
     moveAuditMarks(memory);
     ctx().saveMetadataDebounced?.();
 }

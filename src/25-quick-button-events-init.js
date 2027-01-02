@@ -22,6 +22,27 @@ function quickMenuItems() {
 function closeQuickMenu() {
     document.getElementById('lm_quick_menu')?.remove();
     document.removeEventListener('pointerdown', quickOutside, true);
+    document.removeEventListener('keydown', quickKeys, true);
+    window.removeEventListener('resize', closeQuickMenu);
+}
+
+// v2.8.40: Esc closes the menu, the arrow keys walk through it.
+function quickKeys(event) {
+    const menu = document.getElementById('lm_quick_menu');
+    if (!menu) return;
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeQuickMenu();
+        document.getElementById('lm_quick_btn')?.focus();
+        return;
+    }
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step || !(menu.contains(document.activeElement) || document.activeElement?.id === 'lm_quick_btn')) return;
+    event.preventDefault();
+    const items = [...menu.querySelectorAll('[data-q]')];
+    const at = items.indexOf(document.activeElement);
+    items[at < 0 ? (step > 0 ? 0 : items.length - 1) : (at + step + items.length) % items.length]?.focus();
 }
 
 function quickOutside(event) {
@@ -29,7 +50,7 @@ function quickOutside(event) {
     closeQuickMenu();
 }
 
-function openQuickMenu() {
+function openQuickMenu({ keyboard = false } = {}) {
     if (document.getElementById('lm_quick_menu')) return closeQuickMenu();
     const btn = document.getElementById('lm_quick_btn');
     if (!btn) return;
@@ -46,7 +67,8 @@ function openQuickMenu() {
     const h = menu.offsetHeight;
     const w = menu.offsetWidth;
     menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left))}px`;
-    menu.style.top = `${Math.max(8, r.top - h - 8)}px`;
+    // A phone held sideways is lower than the menu: it then fills the height and scrolls.
+    menu.style.top = `${Math.max(8, Math.min(r.top - h - 8, window.innerHeight - h - 8))}px`;
     menu.addEventListener('click', (event) => {
         const b = event.target.closest('[data-q]');
         if (!b) return;
@@ -55,6 +77,9 @@ function openQuickMenu() {
         it?.[3]();
     });
     setTimeout(() => document.addEventListener('pointerdown', quickOutside, true), 0);
+    document.addEventListener('keydown', quickKeys, true);
+    window.addEventListener('resize', closeQuickMenu);
+    if (keyboard) menu.querySelector('[data-q]')?.focus();
 }
 
 function addQuickButton() {
@@ -71,8 +96,8 @@ function addQuickButton() {
     btn.title = '코끼리: 압축 · 기억장 · 묻기';
     btn.setAttribute('role', 'button');
     btn.innerHTML = `<span class="lm-quick-ic">${ELEPHANT_SVG}</span><span class="lm-quick-dot" hidden></span><span class="lm-quick-picks" hidden></span>`;
-    btn.addEventListener('click', openQuickMenu);
-    btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu(); } });
+    btn.addEventListener('click', () => openQuickMenu());
+    btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openQuickMenu({ keyboard: true }); } });
     host.appendChild(btn);
     updateQuickDot();
 }
@@ -185,9 +210,9 @@ function onChatChanged() {
     setTimeout(decorateAll, 300);
     // Opening a chat (or reloading the page) makes no model or embedding call. Background
     // indexing waits until something happens in this chat, so a chat opened by mistake is free.
-    deferredSyncChat = getMemory(false) ? c.getCurrentChatId() : null;
+    deferredSyncChat = getMemory(false) ? chatMark() : null;
     // A branch brings the memory of the chat it came from; offer to cut it at the branch point.
-    const openedId = c.getCurrentChatId();
+    const openedId = chatMark();
     if (memoryOn() && getMemory(false)) {
         setTimeout(() => {
             if (stillSameChat(openedId)) checkBranchMemory().catch(err => console.warn(LOG_PREFIX, 'branch check', err));
@@ -267,6 +292,10 @@ function marksWithinChat() {
     if (memory.memoAt > last) memory.memoAt = last;
     for (const e of memory.ledger.entries) if (e.updatedAt > last) e.updatedAt = last;
     for (const h of memory.hooks || []) if (h.resolvedAt > last) h.resolvedAt = last;
+    // v2.8.40: what was learned only from messages that are not in this chat (a branch).
+    for (const m of memory.cast || []) cutCalls(m, last + 1);
+    if (memory.follow?.from > last) memory.follow = null;
+    else if (memory.follow?.to > last) memory.follow.to = last;
     moveAuditMarks(memory);
     ctx().saveMetadataDebounced?.();
 }

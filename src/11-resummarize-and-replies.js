@@ -58,7 +58,7 @@ async function runFillGaps({ asked = false } = {}) {
     const memory = getMemory(false);
     const gaps = summaryGaps(memory);
     if (!gaps.length) return toastr.info('요약이 빠진 구간이 없어요.');
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     if (!asked) {
         const ok = await lmConfirm('빈 구간 다시 요약',
             `요약이 빠진 구간이 있어요: ${gapLabel(gaps)}.<br><br>지금 다시 요약할까요? 요약한 뒤 원본은 다른 구간처럼 숨겨요. 되돌리기로 되돌릴 수 있어요.`);
@@ -231,7 +231,7 @@ async function resummarizeNode(nodeId, { notes = '' } = {}) {
     if (estTokens(batch.lines.join('\n')) > s.batchTokens) {
         return toastr.warning('이 구간은 한 번에 다시 요약하기엔 길어요. 설정의 "한 구간 최대 토큰"을 늘려주세요.');
     }
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -359,7 +359,7 @@ async function afterTurn(messageId, { recheck = false } = {}) {
     const { chat } = ctx();
     const msg = chat[messageId];
     if (!msg || msg.is_user || msg.is_system || isQrMessage(msg)) return;
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     // Swipes share one message object. Remember which swipe (and text) is being checked, so a
     // result that arrives after the user swiped to another reply is not pinned on that reply.
     const startSwipe = msg.swipe_id ?? 0;

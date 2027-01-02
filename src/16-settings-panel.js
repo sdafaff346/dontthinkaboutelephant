@@ -55,7 +55,11 @@ const UNITS = {
     rawChunkChars: '자', eventMax: '개', queryTimeoutMs: 'ms', recallMaxWaitMs: 'ms', canonCount: '개', canonEvery: '개', loreTokenBudget: '토큰',
 };
 
+// The lowest and highest value of each number, noted when the panel is drawn.
+const SETTING_RANGES = new Map();
+
 function numberRow(key, label, min, max, hint = '') {
+    SETTING_RANGES.set(key, [min, max]);
     const unit = UNITS[key];
     return `
 <div class="lm-field">
@@ -708,13 +712,28 @@ function cleanBundleValues(values) {
     if (!values || typeof values !== 'object') return out;
     for (const k of bundleKeys()) {
         if (!Object.hasOwn(values, k)) continue;
-        const d = defaultSettings[k];
-        const v = values[k];
-        const ok = Array.isArray(d) ? Array.isArray(v) : (d !== null && typeof d === 'object') ? (v && typeof v === 'object' && !Array.isArray(v)) : typeof v === typeof d;
-        if (ok && typeof v === 'string' && !isKnownChoice(k, v)) continue;
-        if (ok) out[k] = structuredClone(v);
+        const v = cleanSettingValue(k, values[k]);
+        if (v !== undefined) out[k] = v;
     }
     return out;
+}
+
+// One value from a file: undefined when it is of the wrong kind, a number brought into the range
+// the panel allows. v2.8.40: "false" as a word turned a switch on, and -5 messages were kept.
+function cleanSettingValue(k, v) {
+    const d = defaultSettings[k];
+    if (d === null || d === undefined) return v === undefined ? undefined : structuredClone(v);
+    const ok = Array.isArray(d) ? Array.isArray(v) : typeof d === 'object' ? (v && typeof v === 'object' && !Array.isArray(v)) : typeof v === typeof d;
+    if (!ok) return undefined;
+    if (typeof v === 'string' && !isKnownChoice(k, v)) return undefined;
+    if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return undefined;
+        if (!SETTING_RANGES.size) { try { settingsHtml(); } catch (err) { console.warn(LOG_PREFIX, 'setting ranges', err); } }
+        const range = SETTING_RANGES.get(k);
+        if (range) return Math.min(range[1], Math.max(range[0], v));
+        if (v < 0 && d >= 0) return undefined;
+    }
+    return structuredClone(v);
 }
 
 function charBundleKey(c = ctx()) {

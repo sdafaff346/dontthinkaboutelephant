@@ -205,7 +205,7 @@ let repeatAi = null; // { chatId, at, picks, running }
 async function openRepeatFinder() {
     const c = ctx();
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const found = findRepeatedPhrases({ top: 30 });
     const current = new Set(bannedList().list.map(w => w.toLowerCase()));
     const wrap = document.createElement('div');
@@ -483,13 +483,30 @@ const RECALL_REUSE_TYPES = new Set(['swipe', 'regenerate']);
 
 function recallReuseKey(memory, base, noInput) {
     const s = getSettings();
-    return [ctx().getCurrentChatId?.() ?? '', noInput ? 1 : 0, fnv1a(base), memoryFingerprint(memory), String(memory.recallMute || ''),
-        s.recallTopK, s.recallRawDialogue ? 1 : 0, s.queryExpansion ? 1 : 0, s.vectorEnabled ? 1 : 0, rerankReady()].join('|');
+    return [chatMark() ?? '', noInput ? 1 : 0, fnv1a(base), memoryFingerprint(memory), String(memory.recallMute || ''),
+        rerankReady(), fnv1a(JSON.stringify([
+            // v2.8.40: every setting and every part of the memory that decides what is found.
+            Object.keys(s).filter(k => /^(recall|relevant|rerank|raw|vector|index|query|event|embed|archive)/i.test(k)).sort().map(k => [k, s[k]]),
+            (memory.archive || []).map(a => [a?.id, a?.text, a?.rewound, a?.knownBy, a?.due]),
+            (memory.events || []).map(e => [e?.id, e?.meaning, e?.from, e?.to]),
+        ]))].join('|');
+}
+
+// v2.8.32: the chat was switched while the search ran: these memories are another story's.
+// v2.8.40: or the extension was turned off, and the memories went in all the same.
+function recallStopped(chatId) {
+    const switched = !stillSameChat(chatId);
+    if (!switched && memoryOn()) return false;
+    lastRecallResults = [];
+    lastRecallInfo = { reminisce: '', named: [] };
+    picksSentFor = null;
+    if (!switched) placeLayer(PROMPT_KEY_RECALL, 'recall', '', POSITIONS.in_chat, getSettings().recallDepth);
+    return true;
 }
 
 async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = {}) {
     const s = getSettings();
-    const chatId = ctx().getCurrentChatId?.();
+    const chatId = chatMark();
     lastRecallResults = [];
     lastRecallInfo = { reminisce: '', named: [] };
     // v2.7.0: memories the user picked go in first, even with automatic recall turned off.
@@ -533,6 +550,9 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
             full.catch(() => {});
             outcome = { ...(await hybridRecall(memory, [base], { useDense: false, noRaw, topK, ...turn })), queries: 1 };
         }
+        // v2.8.40: another chat or a switch turned off meanwhile: this search counts for nothing.
+        if (recallStopped(chatId)) return '';
+        if (!s.recallEnabled) outcome = { results: [], queries: 1 };
         const { dense, queries, reminisce = '', named = [] } = outcome;
         lastRecallReuse = reuseKey && !late ? { key: reuseKey, outcome } : null;
         const results = withoutPicked(outcome.results, picks);
@@ -553,8 +573,7 @@ async function refreshRecall(recentChat, { noInput = false, type = 'normal' } = 
         lastRecallResults = [...picks.map(item => ({ item, score: 0, why: '', picked: true })), ...lastRecallResults];
         logActivity('recall', `직접 고른 기억 ${picks.length}개를 먼저 넣음`);
     }
-    // v2.8.32: the chat was switched while the search ran: these memories are another story's.
-    if (ctx().getCurrentChatId?.() !== chatId) { lastRecallResults = []; return ''; }
+    if (recallStopped(chatId)) return '';
     text = scrubBanned(text);
     placeLayer(PROMPT_KEY_RECALL, 'recall', text, POSITIONS.in_chat, s.recallDepth);
     return text;
@@ -658,7 +677,7 @@ function noteCacheGeneration(type) {
     if (!memoryOn() || !CACHE_TYPES.has(t)) { cacheCheck.pending = null; return; }
     if (ctx().mainApi && ctx().mainApi !== 'openai') {
         cacheCheck.pending = null;
-        cacheCheck.result = { chatId: ctx().getCurrentChatId?.() ?? null, at: Date.now(), kind: 'text' };
+        cacheCheck.result = { chatId: chatMark(), at: Date.now(), kind: 'text' };
         return;
     }
     cacheCheck.pending = { type: t, at: Date.now() };
@@ -674,7 +693,7 @@ function onCachePromptReady(data) {
     if (!data || data.dryRun || !Array.isArray(data.chat) || ownRawCalls > 0) return;
     if (!pending || Date.now() - pending.at > 120000) return;
     const s = getSettings();
-    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const chatId = chatMark();
     const model = cacheModelKey();
     const mainText = s.injectMode === 'macro' ? '' : macroTexts.main;
     const mainHash = mainText ? fnv1a(mainText) : 0;
@@ -706,7 +725,7 @@ function onCachePromptReady(data) {
 }
 
 function cacheCheckHtml() {
-    const chatId = ctx().getCurrentChatId?.() ?? null;
+    const chatId = chatMark();
     const r = cacheCheck.result && cacheCheck.result.chatId === chatId ? cacheCheck.result : null;
     const line = (text, level = '') => `<p class="lm-hint lm-cache-check${level ? ` lm-cache-${level}` : ''}"><b>캐시 진단(추정)</b> ${text}</p>`;
     if (!r) return line('아직 비교할 지난 요청이 없어요');

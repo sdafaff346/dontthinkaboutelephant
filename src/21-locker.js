@@ -358,11 +358,11 @@ function statusInventory(memory) {
 // ---------------------------------------------------------------- 한국어로 보기
 const lockerKoMem = new Map();
 
-async function loadLockerKo(chatId = ctx().getCurrentChatId()) {
+async function loadLockerKo(chatId = chatMark()) {
     const id = String(chatId ?? '');
     if (lockerKoMem.has(id)) return lockerKoMem.get(id);
     let saved = null;
-    if (id) { try { saved = await store()?.getItem(`lm_lockerko_${id}`); } catch { /* no storage */ } }
+    if (id) { try { saved = await readByMark(x => `lm_lockerko_${x}`, id); } catch { /* no storage */ } }
     const dict = { on: !!saved?.on, names: { ...(saved?.names || {}) }, texts: { ...(saved?.texts || {}) } };
     lockerKoMem.set(id, dict);
     return dict;
@@ -451,7 +451,7 @@ function lockerMatches(text, q) {
 async function openLocker({ pair = null, person = null, tab = 'items', memory: given = null } = {}) {
     if (!hasChat()) return toastr.warning('채팅을 먼저 열어주세요.');
     const c = ctx();
-    const chatId = c.getCurrentChatId();
+    const chatId = chatMark();
     const memory = given || getMemory(true);
     const state = { tab, person: person || 'all', type: 'all', q: '', pair, editing: null, adding: null, confirmDel: null, ko: false };
     const dict = await loadLockerKo(chatId);

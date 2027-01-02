@@ -4,7 +4,7 @@
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.39';
+const EXT_VERSION = '2.8.40';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -194,8 +194,13 @@ Reply with only:
     return answers;
 }
 
+// Only the bare "not in the memory". v2.8.40: an answer that goes on ("... but she did") claims
+// something after all, and is graded like any other.
 function isMissingAnswer(answer) {
-    return !answer || answer.replace(/[.\s]/g, '').startsWith(EVAL_MISSING.replace(/\s/g, ''));
+    if (!answer) return true;
+    const said = answer.replace(/[^\p{L}\p{N}]/gu, '');
+    const none = EVAL_MISSING.replace(/\s/g, '');
+    return said.startsWith(none) && /^(?:입니다|이에요|이다|요|임|음)?$/.test(said.slice(none.length));
 }
 
 async function gradeEvalAnswers(items) {
@@ -643,7 +648,7 @@ function bindMemTestPanel(el) {
 async function memTestWork(label, fn) {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(true);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);

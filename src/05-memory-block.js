@@ -121,7 +121,7 @@ async function runCanonPick() {
     if (busy) return toastr.warning('이미 작업 중입니다.');
     const memory = getMemory(false);
     if (!memory || canonIndex(memory).length < 2) return toastr.info('요약이 두 개 이상 쌓이면 고를 수 있어요.', APP_NAME);
-    const chatId = ctx().getCurrentChatId();
+    const chatId = chatMark();
     busy = true;
     abortController = new AbortController();
     setBusyUI(true);
@@ -401,7 +401,7 @@ function freshnessLine(memory) {
 function secretsText(memory) {
     // Names stay as written for the prompt. Notes in brackets go first: "Miru (tired, by the
     // door)" is one person, and where she stands has nothing to do with what she knows.
-    const present = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/]+/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const present = String(memory.ledger.scene?.present || '').replace(/[(（][^()（）]*[)）]/g, ' ').split(/[,，、;；/\n]+/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
     const list = memory.ledger.entries
         .filter(e => e.status !== 'closed' && e.knownBy?.length && ['fact', 'note', 'item', 'character', 'thread'].includes(e.cat))
         .sort((a, b) => (b.pinned - a.pinned) || (b.importance - a.importance))
