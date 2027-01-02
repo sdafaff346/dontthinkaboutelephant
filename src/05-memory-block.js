@@ -468,8 +468,18 @@ function buildNowText(memory) {
 
 // What goes into the prompt, in both layouts.
 function composeInjection(memory) {
-    const s = getSettings();
     if (!memory) return { main: '', anchor: '' };
+    const view = followView(memory);
+    const out = composeLayers(view);
+    if (view !== memory) memory.checkpoint = view.checkpoint; // taken on the copy, kept in the chat
+    const follow = scrubBanned(followText(memory));
+    if (!follow) return out;
+    const layer = getSettings().anchorEnabled ? 'anchor' : 'main';
+    return { ...out, [layer]: [out[layer], follow].filter(Boolean).join('\n\n') };
+}
+
+function composeLayers(memory) {
+    const s = getSettings();
     if (s.stableBlock && s.anchorEnabled) {
         const main = scrubBanned(buildStableMemoryText(memory));
         const anchor = [main || memory.ledger.entries.length ? scrubBanned(buildNowText(memory)) : '', bannedNote()].filter(Boolean).join('\n');

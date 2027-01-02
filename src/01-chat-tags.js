@@ -213,6 +213,7 @@ function remapStoredNumbers(memory, map, before, byId) {
     moveAuditMarks(memory, map);
     if (!map.size) return;
     const shift = (obj, key) => { if (obj && Number.isInteger(obj[key]) && obj[key] >= 0) obj[key] = map.point(obj[key]); };
+    if (memory.follow?.from >= 0) { const r = move(memory.follow.from, memory.follow.to); if (r) [memory.follow.from, memory.follow.to] = r; }
     for (const h of memory.hooks || []) { shift(h, 'from'); shift(h, 'resolvedAt'); }
     for (const m of memory.cast || []) {
         for (const q of m.quotes || []) shift(q, 'at');

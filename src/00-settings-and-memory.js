@@ -493,6 +493,7 @@ function emptyMemory() {
         qna: [],
         cast: [],
         castSeeded: false,
+        follow: null, // v2.8.38: whose personality to play (09-follow-personality.js)
         hooks: [],
         merged: [],
         statusBar: null,

@@ -488,6 +488,7 @@ function carryOver(memory) {
     m.checkpoint = null;
     m.statusBar = null;
     m.audit = null;
+    carryFollow(m);
     (m.cast || []).forEach(member => {
         member.quotes.forEach(q => { if (q.at >= 0) q.at = -2; });
         member.growth.forEach(g => { g.at = -1; });

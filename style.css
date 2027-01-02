@@ -3531,3 +3531,16 @@ button.lm-verify-go svg { width: 13px; height: 13px; transform: rotate(-90deg); 
 .lm-form-warn > svg, .lm-form-bad > svg, .lm-form-bad b { color: var(--lm-warn-color); }
 /* Cards are display:flex, which beats the hidden attribute: the event search hid nothing. */
 .lm-root .lm-item[hidden] { display: none; }
+
+/* 성격 기준 (v2.8.38) */
+.lm-follow { text-align: left; word-break: keep-all; overflow-wrap: anywhere; }
+.lm-follow .lm-modes { margin: 12px 0; grid-template-columns: 1fr; }
+.lm-follow .lm-mode:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.lm-follow-part { display: grid; gap: 10px; margin: 0 0 12px; }
+.lm-follow-part[hidden] { display: none; }
+.lm-follow-part label, .lm-follow-note { display: grid; gap: 4px; font-size: 13px; min-width: 0; }
+.lm-follow-part .text_pole, .lm-follow-note .text_pole { width: 100%; margin: 0; min-width: 0; }
+.lm-follow-nums { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lm-follow-note { margin-top: 12px; }
+.lm-follow-note > span { font-weight: 600; }
+.lm-follow-note small { font-size: 12px; line-height: 1.5; color: var(--lm-muted); }

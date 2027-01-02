@@ -348,6 +348,7 @@ let lastRecallInfo = { reminisce: '', named: [] };
 const SECTION_KO = [
     [/^Story frame/, '작품 설정'],
     [/^Characters: personality/, '인물 성격·말투'],
+    [/^Whose personality/, '성격 기준'],
     [/^Established facts the story/, '핵심 사실'],
     [/^The story so far/, '지금까지의 이야기'],
     [/^Earlier chapters and episodes/, '옛 요약 목록 (제목만)'],

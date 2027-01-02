@@ -556,6 +556,7 @@ function managerHtml(memory, lazy = null) {
     <div class="lm-wiki-tools">
       ${tool('lm_cast_extract', 'sparkle', '캐릭터 카드에서 캐해 정리', 'lm-toolbtn-accent', '카드 설명·성격·예시 대화를 읽고 핵심 캐해와 말투를 채워요. 이미 적힌 칸은 건드리지 않아요')}
       ${tool('lm_cast_harvest', 'ask', '원본 대사에서 말투 다시 모으기', '', '숨겨진 원본 메시지에서 캐릭터마다 대사를 골고루 뽑아 말투 설명과 대사 샘플을 채워요. 다시 요약하지 않아요')}
+      ${tool('lm_follow', 'target', `성격 기준: ${esc(followLabel(memory))}`, '', '카드 설명대로 할지, 채팅의 한 부분대로 할지 골라요')}
       ${tool('lm_cast_clean', 'ledger', '인물 기록 정리', '', '기록부 인물 항목에서 성격을 새로 규정한 표현을 걷어내요. 적용 전에 미리 보여줘요')}
       ${tool('lm_address_table', 'table', '호칭표', '', '누가 누구를 뭐라고 부르는지 한눈에 봐요')}
       ${tool('lm_cast_add', 'plus', '인물 추가')}
@@ -895,6 +896,7 @@ function cutMemoryAt(memory, cut) {
         m.growth = (m.growth || []).filter(g => (g.at ?? -1) < cut);
         m.quotes = (m.quotes || []).filter(q => (q.at ?? -1) < cut);
     }
+    cutFollow(memory, cut);
     const validIds = new Set([...newIds, ...memory.archive.filter(a => a.ownerId).map(a => a.id), ...(memory.saga.text ? [SAGA_OWNER] : [])]);
     memory.canon.facts = memory.canon.facts.filter(f => (f.cites || []).some(id => validIds.has(id)) && !(f.cites || []).some(id => removedIds.has(id)));
     memory.checkpoint = null;
@@ -1177,6 +1179,10 @@ async function openManager({ focusOwner = null, tab: startTab = null } = {}) {
         }
         if (event.target.closest('#lm_cast_harvest')) {
             await saveThen(async () => { await harvestVoices(); openManager({ tab: 'cast' }); });
+            return;
+        }
+        if (event.target.closest('#lm_follow')) {
+            await saveThen(async () => { await chooseFollow(); openManager({ tab: 'cast' }); });
             return;
         }
         if (event.target.closest('#lm_cast_clean')) {

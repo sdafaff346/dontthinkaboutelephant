@@ -116,7 +116,7 @@ function applyReset(memory, parts, { keepHidden = true } = {}) {
     if (has('canon')) memory.canon = { facts: [], pickedAt: 0, nodesAtPick: 0 };
     if (has('ledger')) memory.ledger = { scene: { time: '', place: '', present: '', mood: '' }, entries: [] };
     if (has('hooks')) memory.hooks = [];
-    if (has('cast')) { memory.cast = []; memory.castSeeded = false; }
+    if (has('cast')) { memory.cast = []; memory.castSeeded = false; memory.follow = null; }
     if (has('wiki')) memory.wiki = { updatedAt: 0, pages: [] };
     if (has('qna')) memory.qna = [];
     if (has('archive')) memory.archive = [];
