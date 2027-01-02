@@ -97,7 +97,7 @@ function koreanViewParts(memory, scope = 'all') {
         name: m.name,
         core: m.core ? push(m.core) : -1,
         speech: m.speech ? push(m.speech) : -1,
-        growth: m.growth.map(g => push(g.text)),
+        growth: habits(m).map(g => push(g.text)),
     })) : [];
     const entries = want('ledger') ? memory.ledger.entries.filter(e => e.status !== 'closed').map(e => ({
         cat: CATEGORIES[e.cat] || e.cat, key: e.key, value: push(e.value),
@@ -737,7 +737,6 @@ function collectManager(root, memory) {
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = castById.get(card.dataset.castId) || emptyCastMember('');
-            const oldGrowth = new Map(original.growth.map(g => [g.text, g.at]));
             const quotes = [...card.querySelectorAll('.lm-quote-row')]
                 .filter(row => !row.classList.contains('lm-deleted'))
                 .map(row => {
@@ -758,8 +757,7 @@ function collectManager(root, memory) {
                 levels: card.querySelector('.lm-cast-levels') && card.querySelector('.lm-cast-levels').value.trim() !== levelsToText(original).trim()
                     ? textToLevels(card.querySelector('.lm-cast-levels').value, original.levels || []) : (original.levels || []),
                 lockSpeech: card.querySelector('.lm-lock').checked,
-                growth: card.querySelector('.lm-cast-growth').value.split('\n').map(t => t.trim()).filter(Boolean)
-                    .map(text => ({ text, at: oldGrowth.get(text) ?? memory.cursor })),
+                growth: textToGrowth(card.querySelector('.lm-cast-growth').value, original.growth, memory.cursor),
                 quotes,
             };
         })

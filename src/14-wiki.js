@@ -152,7 +152,7 @@ function wikiNotes(memory, ent) {
         if (member) block('Character sheet', [
             member.core && `- Personality and background (constant): ${clipAtBreak(member.core.replace(/\n+/g, ' / '), 1500)}`,
             member.speech && `- Speech: ${clipAtBreak(member.speech.replace(/\n+/g, ' / '), 300)}`,
-            ...(member.growth || []).slice(-6).map(g => `- Development: ${g.text}`),
+            ...habits(member).slice(-6).map(g => `- Development: ${g.text}`),
         ].filter(Boolean));
     }
 

@@ -648,8 +648,8 @@ function castCard(m) {
     <label class="lm-addr-row lm-addr-calls"><span>존댓말·반말</span><textarea class="text_pole lm-cast-levels lm-quiet" rows="${Math.max(1, Math.min(4, (m.levels || []).length))}" placeholder="한 줄에 하나 · 대상: 반말 또는 존댓말&#10;린: 반말">${esc(levelsToText(m))}</textarea></label>
     <label class="lm-addr-row lm-addr-calls"><span>남을 부르는 말</span><textarea class="text_pole lm-cast-calls lm-quiet" rows="${Math.max(2, Math.min(6, (m.calls || []).length + 1))}" placeholder="한 줄에 하나 · 대상: 호칭 (언제)&#10;깡: 깡 군&#10;깡: 키사마 (화났을 때)&#10;미루: 오마에">${esc(callsToText(m.calls))}</textarea></label>
   </div>
-  <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요</span>
-    <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 유저에게 처음으로 약한 모습을 보인 뒤 조금 더 솔직해짐">${esc(m.growth.map(g => g.text).join('\n'))}</textarea></label>
+  <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요. <b>(한 번)</b>이 붙은 줄은 아직 한 번만 보인 모습이라 AI에게 보내지 않아요. 다시 보이면 저절로 변화가 되고, 표시를 지우면 바로 보내요</span>
+    <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 하나와 둘이 있을 때는 투덜대면서도 부탁을 들어 줌">${esc(growthToText(m.growth))}</textarea></label>
   <div class="lm-cast-field"><span class="lm-quiet-k">대사 샘플 ${m.quotes.length ? `<em>${m.quotes.length}</em>` : ''}</span><span class="lm-hint">실제로 한 말만 모아요. AI는 이 말투를 따라가되 그대로 반복하지 않아요</span>
     <div class="lm-quotes">${m.quotes.map(quoteRow).join('') || '<span class="lm-hint">압축하면 자동으로 모여요.</span>'}</div></div>
 </div>`;

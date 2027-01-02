@@ -949,14 +949,14 @@ function emotionGroupsHtml(memory) {
 
 function changeLogHtml(memory) {
     const shifts = sortedShifts(memory);
-    const growth = (memory.cast || []).flatMap(m => (m.growth || []).map(g => ({ who: m.name, text: g.text, at: g.at })))
+    const growth = (memory.cast || []).flatMap(m => (m.growth || []).map(g => ({ who: m.name, text: g.text, at: g.at, once: g.once })))
         .filter(g => String(g.text || '').trim());
     const people = [...new Map([...shifts.map(x => [normName(x.who), x.who]), ...growth.map(g => [normName(g.who), g.who])]).entries()];
     const count = (k) => k === 'growth' ? growth.length : shifts.filter(x => x.kind === k).length;
     const chip = (k, label) => `<button type="button" class="lm-person-chip${k === 'all' ? ' on' : ''}" data-shift-filter="${k}" ${k !== 'all' && !count(k) ? 'disabled' : ''}>${label}<span class="lm-count">${k === 'all' ? shifts.length + growth.length : count(k)}</span></button>`;
     const growthRows = growth.map(g => `
 <div class="lm-shift lm-shift-growth" data-kind="growth" data-who="${esc(normName(g.who))}">
-  <div class="lm-shift-top"><span class="lm-shift-kind">성장</span><b class="lm-shift-who" data-trn>${esc(g.who)}</b><span class="lm-spacer"></span>${g.at >= 0 ? `<button type="button" class="lm-range lm-jump-msg" data-jump="${g.at}" title="이 장면으로 이동">#${g.at}</button>` : '<span class="lm-range">이전 채팅</span>'}</div>
+  <div class="lm-shift-top"><span class="lm-shift-kind">${g.once ? '한 번 보인 모습' : '성장'}</span><b class="lm-shift-who" data-trn>${esc(g.who)}</b><span class="lm-spacer"></span>${g.at >= 0 ? `<button type="button" class="lm-range lm-jump-msg" data-jump="${g.at}" title="이 장면으로 이동">#${g.at}</button>` : '<span class="lm-range">이전 채팅</span>'}</div>
   <p class="lm-shift-why lm-shift-text" data-tr>${esc(g.text)}</p>
 </div>`).join('');
     if (!shifts.length && !growth.length) return shiftsEmpty('아직 기록된 변화가 없어요. 압축하면 요약과 함께 쌓여요.');

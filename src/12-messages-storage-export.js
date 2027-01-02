@@ -609,7 +609,7 @@ function buildMarkdown(memory) {
             out.push(`### ${m.name}`, '');
             if (m.core) out.push(`- 핵심 캐해: ${m.core}`);
             if (m.speech) out.push(`- 말투 · 호칭: ${m.speech}`);
-            for (const g of m.growth) out.push(`- 변화: ${g.text}`);
+            for (const g of m.growth) out.push(`- ${g.once ? '한 번 보인 모습' : '변화'}: ${g.text}`);
             for (const q of m.quotes) out.push(`> ${q.text}`);
             out.push('');
         }

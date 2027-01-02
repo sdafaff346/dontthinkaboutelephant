@@ -228,6 +228,7 @@ const defaultSettings = Object.freeze({
     indexAllMessages: true,
     voiceEnabled: true,
     voiceQuotes: 3,
+    voiceEarly: false, // v2.8.37: show early lines next to the newest ones
     addressEnabled: true,
     cjkHint: true,
     voiceKeep: 12,
@@ -2869,6 +2870,66 @@ function emptyCastMember(name) {
     return { id: newId(), name: String(name || '').trim(), core: '', speech: '', growth: [], quotes: [], lockSpeech: false };
 }
 
+// v2.8.37: what a character did at one special moment used to be written down as how they are
+// from now on. A change seen at one moment only is kept with once: true and is not sent to the
+// AI; it becomes a change when a later part of the story shows it again.
+const habits = (m) => (m?.growth || []).filter(g => g && !g.once);
+const GROWTH_APART = 6; // messages between two moments that are not the same scene
+const ONCE_MARK = '(한 번) ';
+
+function trimGrowth(member) {
+    const keep = new Set([...lastN(habits(member), 8), ...lastN(member.growth.filter(g => g.once), 6)]);
+    member.growth = member.growth.filter(g => keep.has(g));
+}
+
+// The messages a model names as proof, kept only when they are in this part and not someone else's.
+function growthSeen(member, seen, batch) {
+    const named = new Set((JSON.stringify(seen ?? '').match(/\d+/g) || []).map(Number));
+    const mine = new Set(memberNames(member).map(normName));
+    const own = batch.lines.some(l => mine.has(normName(lineSpeaker(l))));
+    const me = normName(ctx().name1 || '');
+    return batch.lines.filter(l => {
+        const who = normName(lineSpeaker(l));
+        return named.has(Number((String(l).match(/^\[#(\d+)/) || [])[1] ?? -1)) && (own ? mine.has(who) : who !== me);
+    }).map(l => Number(l.match(/^\[#(\d+)/)[1]));
+}
+
+function addGrowth(member, raw, batch) {
+    let added = 0;
+    for (const x of (Array.isArray(raw) ? raw : [raw]).slice(0, 3)) {
+        const one = x && typeof x === 'object' ? x : { text: x };
+        const text = clipAtBreak(typeof one.text === 'string' ? one.text.trim() : '', 300);
+        const norm = normQuote(text);
+        if (text.length < 6 || habits(member).some(g => normQuote(g.text) === norm)) continue;
+        const at = growthSeen(member, one.seen, batch);
+        const again = normQuote(typeof one.again === 'string' ? one.again : '');
+        const before = member.growth.find(g => g.once && [norm, again].includes(normQuote(g.text)));
+        // Summarizing the same part again is not seeing it again.
+        const later = !!before && (before.at ?? -1) < batch.from;
+        if (before && !later) continue;
+        const lasting = later || (at.length > 1 && Math.max(...at) - Math.min(...at) >= GROWTH_APART);
+        if (before) member.growth.splice(member.growth.indexOf(before), 1);
+        member.growth.push({ text, at: batch.to, ...(lasting ? {} : { once: true }) });
+        added++;
+    }
+    if (added) trimGrowth(member);
+    return added;
+}
+
+const growthToText = (list) => (list || []).map(g => `${g.once ? ONCE_MARK : ''}${g.text}`).join('\n');
+
+function textToGrowth(text, old, at) {
+    const known = new Map((old || []).map(g => [g.text, g]));
+    return String(text || '').split('\n').map(t => t.trim()).filter(Boolean).map(line => {
+        const once = /^\(한 번\)/.test(line);
+        const t = line.replace(/^\(한 번\)\s*/, '');
+        const was = known.get(t);
+        if (was && !!was.once === once) return was;
+        const { once: _, ...rest } = was || { text: t, at };
+        return { ...rest, ...(once ? { once: true } : {}), manual: true };
+    }).filter(g => g.text);
+}
+
 // ｱﾘｱ = アリア, Ｅｌｅｎａ = Elena, 陳遠 = 陈远: width and script variants are one name.
 function normName(name) {
     return toSimplified(String(name || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
@@ -2992,7 +3053,6 @@ function preferredName(names) {
 }
 
 function mergeCastMembers(a, b) {
-    const keep = getSettings().voiceKeep;
     const names = [...new Set([...memberNames(a), ...memberNames(b)].map(x => String(x).trim()).filter(Boolean))];
     a.name = preferredName(names);
     a.aliases = names.filter(x => x !== a.name).slice(0, 8);
@@ -3003,8 +3063,10 @@ function mergeCastMembers(a, b) {
     for (const q of b.quotes || []) if (!seen.has(normQuote(q.text))) { a.quotes.push(q); seen.add(normQuote(q.text)); }
     const pinned = a.quotes.filter(q => q.pinned);
     const rest = a.quotes.filter(q => !q.pinned).sort((x, y) => (x.at ?? -1) - (y.at ?? -1));
-    a.quotes = [...pinned, ...lastN(rest, keep - pinned.length)];
-    a.growth = [...(a.growth || []), ...(b.growth || [])].sort((x, y) => (x.at ?? -1) - (y.at ?? -1)).slice(-8);
+    a.quotes = [...pinned, ...rest];
+    trimQuotes(a);
+    a.growth = [...(a.growth || []), ...(b.growth || [])].sort((x, y) => (x.at ?? -1) - (y.at ?? -1));
+    trimGrowth(a);
     if (!a.self && b.self) a.self = b.self;
     const calls = [...(a.calls || [])];
     for (const c of b.calls || []) if (!calls.some(x => normName(x.to) === normName(c.to) && normName(x.term) === normName(c.term))) calls.push(c);
@@ -3108,6 +3170,31 @@ function usableQuotes(memory, member) {
     return (member.quotes || []).filter(q => !hasBanned(q.text) && quoteInChat(memory, q));
 }
 
+// The lines to show: pinned ones first, then the newest. When only the newest are shown, a
+// character who has slowly drifted is imitated in the drifted voice, so early ones can be mixed in.
+function pickQuotes(list, n) {
+    const free = list.filter(q => !q.pinned);
+    if (getSettings().voiceEarly) {
+        free.sort((a, b) => (a.at ?? -1) - (b.at ?? -1));
+        const mixed = [];
+        while (free.length) mixed.push(mixed.length % 2 ? free.pop() : free.shift());
+        free.push(...mixed);
+    } else free.reverse();
+    return [...list.filter(q => q.pinned), ...free].slice(0, n);
+}
+
+// Too many lines: the oldest go, or with early lines on, the ones between the first and the newest.
+function trimQuotes(member) {
+    const { voiceKeep: keep, voiceEarly } = getSettings();
+    while (member.quotes.length > keep) {
+        const free = member.quotes.filter(q => !q.pinned);
+        if (!free.length) break;
+        if (voiceEarly) free.sort((a, b) => (a.at ?? -1) - (b.at ?? -1));
+        const drop = free[voiceEarly ? Math.min(Math.floor(keep / 3), free.length - 1) : 0];
+        member.quotes.splice(member.quotes.indexOf(drop), 1);
+    }
+}
+
 // Once a stretch is summarized its replies are settled: samples no longer in it go for good.
 function dropLostQuotes(memory, upTo) {
     for (const m of memory.cast || []) m.quotes = (m.quotes || []).filter(q => q.at > upTo || quoteInChat(memory, q));
@@ -3116,7 +3203,6 @@ function dropLostQuotes(memory, upTo) {
 // Keeps only quotes that really appear in the source text, so the model never imitates
 // a line the character did not say.
 function addQuotes(member, quotes, sourceText, at) {
-    const keep = getSettings().voiceKeep;
     const source = normQuote(sourceText);
     let added = 0;
     for (const raw of (Array.isArray(quotes) ? quotes : []).slice(0, 4)) {
@@ -3127,11 +3213,7 @@ function addQuotes(member, quotes, sourceText, at) {
         member.quotes.push({ text, at, pinned: false });
         added++;
     }
-    while (member.quotes.length > keep) {
-        const idx = member.quotes.findIndex(q => !q.pinned);
-        if (idx === -1) break;
-        member.quotes.splice(idx, 1);
-    }
+    trimQuotes(member);
     return added;
 }
 
@@ -3518,7 +3600,7 @@ function addressNowText(memory) {
         return line ? `${m.name}: ${line}` : '';
     }).filter(Boolean);
     if (!lines.length) return '';
-    return `Forms of address and speech (their usual words, spelled exactly like this, in this script; keep each speech level. When a relationship note or the newest messages show another word for this situation, such as in private or in public, use that one): ${lines.join(' | ')}`;
+    return `Forms of address and speech (their usual words, spelled exactly like this, in this script; keep each speech level. When a relationship note or the newest messages show another word for this situation, such as in private or in public, use that one. They say which word it is when someone is called, not that someone has to be: most lines need none, and the same one does not come up in every reply): ${lines.join(' | ')}`;
 }
 
 function applyVoices(memory, voices, batch, episodeId = '') {
@@ -3535,7 +3617,6 @@ function applyVoices(memory, voices, batch, episodeId = '') {
         const exists = castFind(memory, name);
         const quotes = Array.isArray(v.quotes) ? v.quotes : [];
         const speech = typeof v.speech === 'string' ? v.speech.trim() : '';
-        const growth = typeof v.growth === 'string' ? v.growth.trim() : '';
         const hasAddress = getSettings().addressEnabled && (v.self || (Array.isArray(v.calls) && v.calls.length));
         if (!exists && !quotes.length && !speech && !hasAddress) continue;
         const member = castGet(memory, name);
@@ -3555,11 +3636,7 @@ function applyVoices(memory, voices, batch, episodeId = '') {
             member.speech = clipAtBreak(speech, 500);
             changed++;
         }
-        if (growth && growth.length >= 6) {
-            member.growth.push({ text: clipAtBreak(growth, 300), at: batch.to });
-            if (member.growth.length > 8) member.growth.splice(0, member.growth.length - 8);
-            changed++;
-        }
+        if (v.growth) changed += addGrowth(member, v.growth, batch);
     }
     changed += learnReadings(memory, batch.lines.join('\n'));
     if (getSettings().addressEnabled) changed += localAddressPass(memory, batch, episodeId);
@@ -3646,9 +3723,10 @@ function speaksLine(m) {
     return `${m.name} speaks: ${speechWithHint(clipAtBreak(speech, 240))}`;
 }
 
-function castText(memory, { quotes = true, stable = false } = {}) {
+// once: for a summary, also what was seen at one moment only, so that it can be confirmed.
+function castText(memory, { quotes = true, stable = false, once = false } = {}) {
     const s = getSettings();
-    const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || m.growth.length || m.self || m.calls?.length));
+    const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || (once ? m.growth : habits(m)).length || m.self || m.calls?.length));
     if (!members.length) return '';
     // The stable block must not change when someone walks into the scene, so it keeps the
     // cast in its own order and treats nobody as "present" (present people get the full
@@ -3668,25 +3746,30 @@ function castText(memory, { quotes = true, stable = false } = {}) {
             const addr = addressLine(m);
             if (addr) lines.push(`- Forms of address (exact words, keep the script): ${addr}`);
         }
-        if (m.growth.length) lines.push(`- Development in this story (gradual, keeps the core): ${m.growth.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
+        const grown = habits(m);
+        if (grown.length) lines.push(`- Development in this story (gradual, keeps the core; a change toward one person or at one kind of moment holds only there, and the character still guards, hides and dodges as before): ${grown.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
+        if (once) for (const g of m.growth) if (g.once) lines.push(`- Seen at one moment so far, not a change yet: "${g.text}"`);
         if (quotes && s.voiceQuotes > 0 && m.quotes.length) {
             const n = isPresent(m) || members.length <= 2 ? (tight ? Math.min(2, s.voiceQuotes) : s.voiceQuotes) : 1;
             const usable = usableQuotes(memory, m);
-            const picked = [...usable.filter(q => q.pinned), ...usable.filter(q => !q.pinned).reverse()].slice(0, n);
+            const picked = pickQuotes(usable, n);
             if (picked.length) lines.push(`- Voice samples (their real earlier lines; match this voice, never repeat them): ${picked.map(q => `"${q.text}"`).join(' / ')}`);
         }
         return lines.length > 1 ? lines.join('\n') : '';
     }).filter(Boolean).join('\n\n');
 }
 
-function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]', hangulLabels = true, nicknames = null } = {}) {
+// The mood stands right above the newest messages and was played as the character's manner.
+const moodLine = (mood) => `Mood: ${mood} (this scene only; the characters keep their own temperament and manner in it)`;
+
+function ledgerText(ledger, { forReply = false, includeClosed = false, sceneLabel = '[Current situation]', hangulLabels = true, nicknames = null } = {}) {
     const lines = [];
     const sc = ledger.scene || {};
     const sceneBits = [
         sc.time && `Time: ${sc.time}`,
         sc.place && `Place: ${sc.place}`,
         sc.present && `Present: ${sc.present}`,
-        sc.mood && `Mood: ${sc.mood}`,
+        sc.mood && (forReply ? moodLine(sc.mood) : `Mood: ${sc.mood}`),
     ].filter(Boolean);
     if (sceneBits.length && sceneLabel) lines.push(`${sceneLabel}\n${sceneBits.join(' | ')}`);
     const labels = {
@@ -3823,7 +3906,7 @@ function buildMemoryTextRaw(memory) {
     const earlier = earlierIndexText(memory);
     if (earlier) sections.push(earlier);
     if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory), hangulLabels: promptHangulLabels(memory), nicknames: memory });
+    const ledger = ledgerText(memory.ledger, { forReply: true, sceneLabel: situationLabel(memory), hangulLabels: promptHangulLabels(memory), nicknames: memory });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);
@@ -4525,7 +4608,7 @@ function stableInputsKey(memory) {
     const parts = [
         memory.rev || 0,
         JSON.stringify(memory.frame || {}),
-        (memory.cast || []).map(m => [m.name, m.core, m.speech, (m.growth || []).map(g => g.text).join('|')].join('~')).join('\n'),
+        (memory.cast || []).map(m => [m.name, m.core, m.speech, habits(m).map(g => g.text).join('|')].join('~')).join('\n'),
         memory.castCompact || 0,
         memory.saga?.text || '',
         JSON.stringify((memory.saga?.parts || []).map(p => [p.from, p.to, p.when || ''])),
@@ -4796,7 +4879,7 @@ function buildNowText(memory) {
     const dated = lines.length;
     const status = s.statusInject ? latestStatus(memory, statusCutoff) : null;
     if (status) lines.push(`Latest status bar (message #${status.at}): ${statusOneLine(status)}. Carry the in-story time, date and place on from here; move them forward only as the story does.`);
-    const scene = stale ? [] : [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && `Mood: ${sc.mood}`].filter(Boolean);
+    const scene = stale ? [] : [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && moodLine(sc.mood)].filter(Boolean);
     if (scene.length) lines.push(scene.join(' | '));
     const diff = ledgerDiff(memory);
     if (diff.length) lines.push(`Changed since the memory record: ${diff.join('; ')}`);
@@ -4808,14 +4891,14 @@ function buildNowText(memory) {
         if (s.voiceQuotes > 0) {
             const samples = here.slice(0, 3).map(m => {
                 const usable = usableQuotes(memory, m);
-                const picked = [...usable.filter(q => q.pinned), ...usable.filter(q => !q.pinned).reverse()].slice(0, Math.min(2, s.voiceQuotes));
+                const picked = pickQuotes(usable, Math.min(2, s.voiceQuotes));
                 return picked.length ? `${m.name}: ${picked.map(q => `"${q.text}"`).join(' / ')}` : '';
             }).filter(Boolean);
             if (samples.length) lines.push(`Voice samples (match the voice, never repeat them): ${samples.join(' | ')}`);
         }
     }
     const feelings = stale ? '' : latestFeelings(memory);
-    if (feelings) lines.push(`Where feelings stand (show them through behaviour; they keep changing only as the story does): ${feelings}`);
+    if (feelings) lines.push(`Where feelings stand (show them through behaviour, in each character's own way: someone who hides or denies feelings still does; they keep changing only as the story does): ${feelings}`);
     const secrets = secretsText(memory);
     if (secrets) lines.push(secrets);
     const address = addressNowText(memory);
@@ -9448,7 +9531,6 @@ function speakerSamples(maxPerSpeaker = 30) {
 
 // Like addQuotes, but remembers which message each verified line came from.
 function addQuotesFromSamples(member, quotes, items) {
-    const keep = getSettings().voiceKeep;
     let added = 0;
     for (const raw of (Array.isArray(quotes) ? quotes : []).slice(0, 8)) {
         const text = String(raw || '').replace(/^\[#\d+\]\s*/, '').trim().replace(/^["“「『]+|["”」』]+$/g, '').trim();
@@ -9459,11 +9541,7 @@ function addQuotesFromSamples(member, quotes, items) {
         member.quotes.push({ text, at: src.i, pinned: false });
         added++;
     }
-    while (member.quotes.length > keep) {
-        const idx = member.quotes.findIndex(q => !q.pinned);
-        if (idx === -1) break;
-        member.quotes.splice(idx, 1);
-    }
+    trimQuotes(member);
     return added;
 }
 
@@ -9870,8 +9948,9 @@ function voicesFormat() {
 [JSON array, one object per AI-played character who speaks in this transcript; [] if none]
 </voices>
 
-Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters; only words this character says, never names or insults others use for them>","growth":"<only if this transcript shows a lasting change in how this character behaves toward someone or talks, as a concrete change with its cause; otherwise omit>"${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
-Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.${getSettings().addressEnabled ? `
+Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters; only words this character says, never names or insults others use for them>","growth":{"text":"<only if this character now behaves or talks differently from <cast> as a rule: what is different, toward whom and at what kind of moment, its cause, and what stays as it was; otherwise omit growth>","seen":["<the message numbers that show it, e.g. #12, from separate moments>"],"again":"<only if <cast> lists it as seen at one moment so far: that text, copied exactly>"}${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
+Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.
+A rare moment is not a rule: what a character brings out once, with effort, in a crisis, in a game, drunk or because someone asked (a confession, a tender word, a joke at their own cost) belongs in the summary of that scene, not in "growth" or "speech". Do not write "now openly", "always" or "no longer hides" unless the character does so without being pushed at several separate moments. "speech" also stays as <cast> has it when only the tone of one scene was different.${getSettings().addressEnabled ? `
 "self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
 ${unlinkedNote(getMemory(false), 'add "also":"<the name in the notes>" to that speaker\'s object.')}
 `;
@@ -10087,7 +10166,7 @@ function summaryUserPrompt(memory, batch, lore = '') {
     parts.push(`<current_ledger>\n${ledger || '(empty)'}\n</current_ledger>`);
     const s = getSettings();
     if (s.voiceEnabled) {
-        const cast = castText({ ...memory, cast: relevantCast(memory, transcript) }, { quotes: false });
+        const cast = castText({ ...memory, cast: relevantCast(memory, transcript) }, { quotes: false, once: true });
         parts.push(`<cast>\nEstablished personality and speech of each character. Reference only; keep summaries faithful to it.\n${cast || '(empty)'}\n</cast>`);
     }
     if (s.hooksEnabled) parts.push(`<open_hooks>\nSetups from earlier that have not been paid off yet. Resolve one only if this transcript pays it off.\n${openHooksText(memory) || '(none)'}\n</open_hooks>`);
@@ -12955,7 +13034,7 @@ function buildMarkdown(memory) {
             out.push(`### ${m.name}`, '');
             if (m.core) out.push(`- 핵심 캐해: ${m.core}`);
             if (m.speech) out.push(`- 말투 · 호칭: ${m.speech}`);
-            for (const g of m.growth) out.push(`- 변화: ${g.text}`);
+            for (const g of m.growth) out.push(`- ${g.once ? '한 번 보인 모습' : '변화'}: ${g.text}`);
             for (const q of m.quotes) out.push(`> ${q.text}`);
             out.push('');
         }
@@ -13261,7 +13340,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.36';
+const EXT_VERSION = '2.8.37';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -14833,7 +14912,7 @@ function wikiNotes(memory, ent) {
         if (member) block('Character sheet', [
             member.core && `- Personality and background (constant): ${clipAtBreak(member.core.replace(/\n+/g, ' / '), 1500)}`,
             member.speech && `- Speech: ${clipAtBreak(member.speech.replace(/\n+/g, ' / '), 300)}`,
-            ...(member.growth || []).slice(-6).map(g => `- Development: ${g.text}`),
+            ...habits(member).slice(-6).map(g => `- Development: ${g.text}`),
         ].filter(Boolean));
     }
 
@@ -16391,6 +16470,7 @@ function settingsHtml() {
           ${checkRow('anchorEnabled', '현재 상태 리마인더', '최근 대화 근처에 짧게 넣어 긴 채팅에서도 흐름과 말투를 놓치지 않게 해요')}
           ${checkRow('stableBlock', '기억 블록 고정 (캐시 아끼기)', '답변마다 바뀌는 장면·자동 메모는 리마인더로 보내고, 큰 기억 블록은 요약이 바뀔 때만 바꿔요. 프롬프트 캐싱이 잘 맞아서 빠르고 싸져요. 리마인더가 꺼져 있으면 쓰지 않아요')}
           ${numberRow('voiceQuotes', '대사 샘플 (장면 속 인물당)', 0, 10, '캐릭터의 실제 대사를 몇 줄 보여줄지. 0이면 넣지 않아요')}
+          ${checkRow('voiceEarly', '초반 대사도 섞기', '대사 샘플에 최근 대사와 초반 대사를 번갈아 넣어요. 말투가 조금씩 변한 채팅에서 예전 말투를 되찾을 때 켜요. 예전 대사가 모자라면 기억장 → 캐릭터 → 원본 대사에서 말투 다시 모으기를 눌러요')}
           ${advanced(`
             ${selectRow('injectPosition', '기억 넣을 위치', selectOptions({ in_prompt: '캐릭터 설정 뒤', before_prompt: '프롬프트 맨 앞', in_chat: '채팅 안 (깊이 지정)' }, s.injectPosition), s.injectPosition, '대부분 캐릭터 설정 뒤가 가장 안정적이에요')}
             ${numberRow('injectDepth', '채팅 안 깊이', 0, 10000, '위치가 채팅 안일 때만 써요')}
@@ -17880,8 +17960,8 @@ function castCard(m) {
     <label class="lm-addr-row lm-addr-calls"><span>존댓말·반말</span><textarea class="text_pole lm-cast-levels lm-quiet" rows="${Math.max(1, Math.min(4, (m.levels || []).length))}" placeholder="한 줄에 하나 · 대상: 반말 또는 존댓말&#10;린: 반말">${esc(levelsToText(m))}</textarea></label>
     <label class="lm-addr-row lm-addr-calls"><span>남을 부르는 말</span><textarea class="text_pole lm-cast-calls lm-quiet" rows="${Math.max(2, Math.min(6, (m.calls || []).length + 1))}" placeholder="한 줄에 하나 · 대상: 호칭 (언제)&#10;깡: 깡 군&#10;깡: 키사마 (화났을 때)&#10;미루: 오마에">${esc(callsToText(m.calls))}</textarea></label>
   </div>
-  <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요</span>
-    <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 유저에게 처음으로 약한 모습을 보인 뒤 조금 더 솔직해짐">${esc(m.growth.map(g => g.text).join('\n'))}</textarea></label>
+  <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요. <b>(한 번)</b>이 붙은 줄은 아직 한 번만 보인 모습이라 AI에게 보내지 않아요. 다시 보이면 저절로 변화가 되고, 표시를 지우면 바로 보내요</span>
+    <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 하나와 둘이 있을 때는 투덜대면서도 부탁을 들어 줌">${esc(growthToText(m.growth))}</textarea></label>
   <div class="lm-cast-field"><span class="lm-quiet-k">대사 샘플 ${m.quotes.length ? `<em>${m.quotes.length}</em>` : ''}</span><span class="lm-hint">실제로 한 말만 모아요. AI는 이 말투를 따라가되 그대로 반복하지 않아요</span>
     <div class="lm-quotes">${m.quotes.map(quoteRow).join('') || '<span class="lm-hint">압축하면 자동으로 모여요.</span>'}</div></div>
 </div>`;
@@ -18178,7 +18258,7 @@ function koreanViewParts(memory, scope = 'all') {
         name: m.name,
         core: m.core ? push(m.core) : -1,
         speech: m.speech ? push(m.speech) : -1,
-        growth: m.growth.map(g => push(g.text)),
+        growth: habits(m).map(g => push(g.text)),
     })) : [];
     const entries = want('ledger') ? memory.ledger.entries.filter(e => e.status !== 'closed').map(e => ({
         cat: CATEGORIES[e.cat] || e.cat, key: e.key, value: push(e.value),
@@ -18818,7 +18898,6 @@ function collectManager(root, memory) {
         .filter(card => !card.classList.contains('lm-deleted'))
         .map(card => {
             const original = castById.get(card.dataset.castId) || emptyCastMember('');
-            const oldGrowth = new Map(original.growth.map(g => [g.text, g.at]));
             const quotes = [...card.querySelectorAll('.lm-quote-row')]
                 .filter(row => !row.classList.contains('lm-deleted'))
                 .map(row => {
@@ -18839,8 +18918,7 @@ function collectManager(root, memory) {
                 levels: card.querySelector('.lm-cast-levels') && card.querySelector('.lm-cast-levels').value.trim() !== levelsToText(original).trim()
                     ? textToLevels(card.querySelector('.lm-cast-levels').value, original.levels || []) : (original.levels || []),
                 lockSpeech: card.querySelector('.lm-lock').checked,
-                growth: card.querySelector('.lm-cast-growth').value.split('\n').map(t => t.trim()).filter(Boolean)
-                    .map(text => ({ text, at: oldGrowth.get(text) ?? memory.cursor })),
+                growth: textToGrowth(card.querySelector('.lm-cast-growth').value, original.growth, memory.cursor),
                 quotes,
             };
         })
@@ -21812,14 +21890,14 @@ function emotionGroupsHtml(memory) {
 
 function changeLogHtml(memory) {
     const shifts = sortedShifts(memory);
-    const growth = (memory.cast || []).flatMap(m => (m.growth || []).map(g => ({ who: m.name, text: g.text, at: g.at })))
+    const growth = (memory.cast || []).flatMap(m => (m.growth || []).map(g => ({ who: m.name, text: g.text, at: g.at, once: g.once })))
         .filter(g => String(g.text || '').trim());
     const people = [...new Map([...shifts.map(x => [normName(x.who), x.who]), ...growth.map(g => [normName(g.who), g.who])]).entries()];
     const count = (k) => k === 'growth' ? growth.length : shifts.filter(x => x.kind === k).length;
     const chip = (k, label) => `<button type="button" class="lm-person-chip${k === 'all' ? ' on' : ''}" data-shift-filter="${k}" ${k !== 'all' && !count(k) ? 'disabled' : ''}>${label}<span class="lm-count">${k === 'all' ? shifts.length + growth.length : count(k)}</span></button>`;
     const growthRows = growth.map(g => `
 <div class="lm-shift lm-shift-growth" data-kind="growth" data-who="${esc(normName(g.who))}">
-  <div class="lm-shift-top"><span class="lm-shift-kind">성장</span><b class="lm-shift-who" data-trn>${esc(g.who)}</b><span class="lm-spacer"></span>${g.at >= 0 ? `<button type="button" class="lm-range lm-jump-msg" data-jump="${g.at}" title="이 장면으로 이동">#${g.at}</button>` : '<span class="lm-range">이전 채팅</span>'}</div>
+  <div class="lm-shift-top"><span class="lm-shift-kind">${g.once ? '한 번 보인 모습' : '성장'}</span><b class="lm-shift-who" data-trn>${esc(g.who)}</b><span class="lm-spacer"></span>${g.at >= 0 ? `<button type="button" class="lm-range lm-jump-msg" data-jump="${g.at}" title="이 장면으로 이동">#${g.at}</button>` : '<span class="lm-range">이전 채팅</span>'}</div>
   <p class="lm-shift-why lm-shift-text" data-tr>${esc(g.text)}</p>
 </div>`).join('');
     if (!shifts.length && !growth.length) return shiftsEmpty('아직 기록된 변화가 없어요. 압축하면 요약과 함께 쌓여요.');
@@ -24777,7 +24855,7 @@ const AUDIT_MAX_LOOKS = 3;
 const AUDIT_VERIFY_EACH = 12;
 const AUDIT_SOURCE_AUTO = 6;
 const FIX_TIMELINE_CHARS = 40000;
-const AUDIT_TYPES = { done: '이미 끝난 일', changed: '그 뒤에 바뀜', card: '카드와 다름', clash: '서로 안 맞음', dup: '같은 내용 두 번', who: '다른 사람 이야기', name: '이름이 다름', when: '기준 없는 날짜', broken: '잘린 글·상태창', source: '원래 대화와 다름', missing: '중요한 장면 빠짐', fun: '재미' };
+const AUDIT_TYPES = { done: '이미 끝난 일', changed: '그 뒤에 바뀜', card: '카드와 다름', clash: '서로 안 맞음', dup: '같은 내용 두 번', who: '다른 사람 이야기', name: '이름이 다름', when: '기준 없는 날짜', broken: '잘린 글·상태창', source: '원래 대화와 다름', missing: '중요한 장면 빠짐', fun: '재미', habit: '한때를 습관으로 적음' };
 const SCENE_NAMES = { time: '시간', place: '장소', present: '함께 있는 인물', mood: '분위기' };
 
 // Every piece of the memory gets a short id the model can point at.
@@ -24808,7 +24886,7 @@ function fixEntryLine(e, id) {
 }
 
 const fixEpisodeText = (n, id) => `[${id}] ${n.title}${n.when ? ` (in-story: ${n.when})` : ''} · ${rangeLabel(n.from, n.to)}\n${n.text}`;
-const fixCastLine = (m) => `- ${m.name}${m.aliases?.length ? ` (also: ${m.aliases.join(', ')})` : ''}: ${m.core || '(empty)'}${m.speech ? ` | speech: ${m.speech}` : ''}`;
+const fixCastLine = (m) => `- ${m.name}${m.aliases?.length ? ` (also: ${m.aliases.join(', ')})` : ''}: ${m.core || '(empty)'}${m.speech ? ` | speech: ${m.speech}` : ''}${habits(m).length ? ` | changes noted in the story: ${habits(m).map(g => `"${g.text}"${g.at >= 0 ? ` (by #${g.at})` : ''}`).join('; ')}` : ''}`;
 
 function fixSceneText(memory) {
     const sc = memory.ledger.scene || {};
@@ -24870,7 +24948,7 @@ const auditThingId = (x) => String(x?.id || x?.key || x?.name || '');
 
 function auditThingText(x) {
     if (x.cat) return [x.cat, x.key, x.value, x.status, asList(x.knownBy).join(), x.due || '', x.holder || ''].join('|');
-    if (x.name !== undefined) return [x.name, x.core, x.speech, asList(x.aliases).join()].join('|');
+    if (x.name !== undefined) return [x.name, x.core, x.speech, asList(x.aliases).join(), ...habits(x).map(g => g.text)].join('|');
     return [x.title || '', x.when || '', x.text || ''].join('|');
 }
 
@@ -24944,7 +25022,7 @@ function moveAuditMarks(memory, map = null) {
 function fixThing(memory, fix) {
     if (fix.kind === 'scene') return auditExtras(memory).scene;
     if (fix.kind === 'saga') return auditExtras(memory).saga;
-    return fix.target || null;
+    return fix.owner || fix.target || null;
 }
 
 // The user saw this very place and left it as it is. newest: the newest message the find rests on;
@@ -25030,8 +25108,13 @@ function auditParts(memory, { withTimeline = false, deep = true, all = false } =
         const castLine = (m) => fixCastLine(m) + seen(m);
         const groups = splitByChars(people, castLine, 12000);
         const relations = entries.filter(e => e.cat === 'relation' || e.cat === 'character').map(e => fixEntryLine(e, names.get(e))).join('\n').slice(0, 6000);
+        // What the story shows about the changes noted for these people.
+        const past = (list) => {
+            const found = new Set(list.flatMap(m => habits(m).flatMap(g => findAbout(timelineDocs(memory, ids), `${m.name} ${g.text}`, 3))));
+            return clipAtBreak(memory.timeline.filter(n => found.has(n)).map(n => fixEpisodeText(n, names.get(n))).join('\n\n'), 14000);
+        };
         groups.forEach((list, i) => add('cast', groups.length > 1 ? `캐릭터 ${i + 1}/${groups.length}` : '캐릭터', list, castLine, card,
-            [relations && `<recorded_relations>\n${relations}\n</recorded_relations>`, recent].filter(Boolean).join('\n\n')));
+            [relations && `<recorded_relations>\n${relations}\n</recorded_relations>`, past(list) && `<past_summaries>\n${past(list)}\n</past_summaries>`, recent].filter(Boolean).join('\n\n')));
     }
 
     if (memory.saga?.text && due(extras.saga)) {
@@ -25102,6 +25185,7 @@ When <source> is one part of several, say nothing about statements this part doe
 - a trait or way of speaking that belongs to another character;
 - the same person listed twice under two names;
 - a relation or title that is no longer so;
+- under "changes noted in the story": something the character did at one or two special moments, written down as how they always are now ("openly", "no longer hides", "always"). Hold each of these against <past_summaries> and the card. Many messages of one scene, or of the newest scene only, are one moment. Rewrite it so that it says when and toward whom it happened, or, when the summaries already tell that scene, replace the whole text with "";
 - a sentence cut off in the middle, or status-bar text.`,
     saga: `<story_so_far> is the summary of the whole story. Read it sentence by sentence. Look for:
 - a sentence that contradicts another sentence in it, or the newer <ledger>;
@@ -25124,7 +25208,7 @@ const FIX_OPS = {
     close: '{"op":"close","id":"L3"} (a thread that is finished)',
     delete: '{"op":"delete","id":"L3"}',
     hook: '{"op":"hook","id":"H2","how":"<how it was answered>"} (foreshadowing that has been paid off)',
-    cast: '{"op":"cast","name":"...","find":"<exact words from the description>","replace":"<corrected words>"} (for the way of speaking add "field":"speech")',
+    cast: '{"op":"cast","name":"...","find":"<exact words from the description>","replace":"<corrected words>"} (for the way of speaking add "field":"speech", for one of the changes noted in the story "field":"growth"; there an empty "replace" for the whole text removes it)',
     saga: '{"op":"saga","find":"<exact words from story_so_far>","replace":"<corrected words>"}',
     episode: '{"op":"episode","id":"E3","find":"<exact words from the note>","replace":"<corrected words>"}',
     event: '{"op":"event","id":"V7","find":"<exact words>","replace":"<corrected words>"}',
@@ -25147,7 +25231,7 @@ ${ofSource}- "done": a promise, plan, thread or foreshadowing that the story has
 - "who": it is told about the wrong person.
 - "name": the same person or place under another name or script.
 - "when": "tomorrow", "in three days" and the like with nothing saying from when.
-- "broken": a sentence cut off in the middle, or status-bar text.
+- "broken": a sentence cut off in the middle, or status-bar text.${kind === 'cast' ? '\n- "habit": something done at one or two special moments is noted as how the character always is now.' : ''}
 Not a mistake: something that could be more detailed or better worded; something the new messages simply do not mention; a feeling or plan that still can be so; a small difference where both can be true; an old event that is told as an old event. Leave those alone. When you would have to guess, it is not a mistake. Finding nothing is a normal result.
 An item marked "checked: right up to #N" was compared with everything up to message N. Report it only when a message or summary after #N changed it.
 Entries "kept by the user" were written by hand: report them only when they are plainly out of date.
@@ -25359,6 +25443,13 @@ function resolveFix(memory, op, ids, { allowNew = true } = {}) {
         const n = normName(op.name);
         const m = (memory.cast || []).find(c => memberNames(c).some(x => normName(x) === n)) || castFindByWord(memory.cast, op.name);
         if (!m) return { error: 'no such character' };
+        if (op.field === 'growth') {
+            if (!str(op.find)) return { error: 'a change noted in the story needs "find"' };
+            const hits = habits(m).map(g => ({ g, r: words(g, 'text', g.text) }));
+            const good = hits.filter(x => !x.r.error);
+            if (good.length > 1) return { error: 'the words in "find" occur more than once; use a longer piece' };
+            return good.length ? { kind, owner: m, ...good[0].r } : { error: 'the words in "find" are not in the text; copy them exactly' };
+        }
         const field = op.field === 'speech' || (!op.find && !op.core && op.speech) ? 'speech' : 'core';
         return { kind, ...words(m, field, m[field] || '', field === 'speech' ? op.speech : op.core) };
     }
@@ -25412,7 +25503,7 @@ function describeFix(fix, memory) {
         ].filter(Boolean).join(' · ');
         case 'event': return `<b>사건 #${fix.target.from}</b> ${fixDiffHtml(fix.before, fix.after)}`;
         case 'saga': return `<b>지금까지의 이야기</b> ${fixDiffHtml(fix.before, fix.after)}`;
-        case 'cast': return `<b>캐릭터 · ${esc(fix.target.name)}${fix.field === 'speech' ? ' 말투' : ''}</b> ${fixDiffHtml(fix.before, fix.after)}`;
+        case 'cast': return `<b>캐릭터 · ${esc((fix.owner || fix.target).name)}${fix.owner ? ' 이야기 속 변화' : fix.field === 'speech' ? ' 말투' : ''}</b> ${fixDiffHtml(fix.before, fix.after)}`;
         default: return '';
     }
 }
@@ -25422,7 +25513,7 @@ function fixAsText(fix) {
     const one = (t) => String(t ?? '').replace(/\s+/g, ' ').slice(0, 400);
     if (fix.kind === 'scene') return `current scene: ${Object.entries(fix.set).map(([k, v]) => `${k} = ${v}`).join('; ')}`;
     if (fix.isNew) return `new ${fix.cat} entry "${fix.key}": ${one(fix.value)}`;
-    const where = fix.target.cat ? `${fix.target.cat} "${fix.target.key}"` : fix.kind === 'cast' ? `character ${fix.target.name}` : fix.kind === 'saga' ? 'story so far' : fix.kind === 'hook' ? 'foreshadowing' : fix.id;
+    const where = fix.target.cat ? `${fix.target.cat} "${fix.target.key}"` : fix.kind === 'cast' ? (fix.owner ? `character ${fix.owner.name}, change noted in the story` : `character ${fix.target.name}`) : fix.kind === 'saga' ? 'story so far' : fix.kind === 'hook' ? 'foreshadowing' : fix.id;
     if (fix.kind === 'close' || fix.kind === 'hook') return `${where}: mark as finished. It says: ${one(fix.before)}`;
     if (fix.kind === 'delete') return `${where}: delete. It says: ${one(fix.before)}`;
     if (fix.find) return `${where}: "${one(fix.find)}" -> "${one(fix.replace)}"`;
@@ -25510,6 +25601,7 @@ function applyFixes(memory, fixes) {
             for (const [k, v] of Object.entries(f.meta || {})) { t[k] = v; done = true; }
             if (!done) continue;
             if (f.kind === 'cast' && f.field === 'core') t.lockCore = true;
+            if (f.owner && !t.text.trim()) f.owner.growth = f.owner.growth.filter(g => g !== t);
             if (f.kind === 'saga' && t !== memory.saga) {
                 t.edited = true;
                 setSagaParts(memory, memory.saga.parts);
@@ -25563,7 +25655,7 @@ async function reopenFinds(kind, memory) {
     keptFinds.delete(kind);
     if (kept.memory !== memory) return undefined;
     const here = new Set([...memory.timeline, ...memory.events, ...memory.ledger.entries, ...(memory.cast || []), ...(memory.hooks || [])]);
-    const items = kept.items.filter(x => (!x.fix.target || here.has(x.fix.target)) && (!x.node || here.has(x.node)));
+    const items = kept.items.filter(x => (!x.fix.target || here.has(x.fix.owner || x.fix.target)) && (!x.node || here.has(x.node)));
     if (!items.some(x => !x.held)) return undefined;
     const again = await lmConfirm('지난번에 찾은 것이 남아 있어요', `<p>아직 고르지 않은 곳이 <b>${items.filter(x => !x.held).length}개</b> 있어요. 다시 여는 데는 토큰이 들지 않아요.</p>`, { okButton: '다시 열기', cancelButton: '새로 찾기' });
     return again ? pickOrKeep(kind, memory, items, kept.notes, kept.title, kept.finish) : undefined;
@@ -25777,7 +25869,7 @@ function evidenceFinder(memory, ids) {
     const citedThings = (x) => [...new Set([...cited(x).toUpperCase().matchAll(/(?<![A-Z0-9])[ELHV]\d+(?!\d)/g)].map(m => m[0]))].map(id => ids.get(id)).filter(Boolean);
     const query = (x) => {
         const f = x.fix;
-        return [f.target?.key, f.target?.name, f.find || f.before, f.replace || f.after, f.set && Object.values(f.set).join(' '), x.why, x.quote].filter(Boolean).join(' ').slice(0, 700);
+        return [f.target?.key, f.owner?.name || f.target?.name, f.find || f.before, f.replace || f.after, f.set && Object.values(f.set).join(' '), x.why, x.quote].filter(Boolean).join(' ').slice(0, 700);
     };
 
     return {
@@ -25869,7 +25961,7 @@ Answer these questions one by one, each from the evidence and not from the reaso
 1. "wrong": is the note, as it stands, a mistake?
    "yes": the evidence shows that it is finished, no longer so, the opposite of the card, told about the wrong person, or written twice; or it is visibly cut off, status-bar text, or a "tomorrow" without a date (those need no evidence).
    "no": the evidence shows that it is still right, or the note and the evidence can both be true. Something that is only not mentioned any more is still right. A note that is merely short, vague or old is not a mistake.
-   A summary or event of a past scene is judged by the messages of that scene, not by what happened later. Kind of mistake "source": "yes" when those messages show it differently. Kind of mistake "missing": "yes" when they show the moment, it matters for the story, and the note leaves it out.
+   A summary or event of a past scene is judged by the messages of that scene, not by what happened later. Kind of mistake "source": "yes" when those messages show it differently. Kind of mistake "missing": "yes" when they show the moment, it matters for the story, and the note leaves it out. Kind of mistake "habit": "yes" when the evidence shows it at one or two special moments only, "no" when the character does it unprompted at several separate moments; the messages of one scene, also of the newest one, are one moment.
    "unknown": only when the evidence does not talk about this matter at all. Do not use it to be careful: when the evidence talks about the matter, decide.
 2. "fix": is what the change would write true according to the evidence? "yes" or "no". For closing or deleting: is that the right thing to do?
 3. "loses": would the change remove something that is still true and written nowhere else? "yes" or "no".
@@ -26013,7 +26105,7 @@ async function auditMemory() {
         go = await lmConfirm('기억 점검해서 고치기',
             `<div class="lm-fix-box"><p>기억을 나눠서 캐릭터 카드·지난 요약·최근 대화와 맞춰 봐요. 찾은 것은 원래 대화에서 근거를 찾아 확인해요. <b>바로 고치지 않고</b> 먼저 보여줘요.</p>
 ${known ? '<p>한 번 확인한 기억은 건너뛰고, <b>그 뒤로 새로 생기거나 바뀐 것</b>만 봐요.</p>' : ''}
-<details class="lm-fix-more"><summary>이런 것만 틀린 것으로 봐요</summary><ul>${Object.entries({ done: '지킨 약속·풀린 떡밥이 아직 열려 있음', changed: '장소·관계·호칭·물건 주인이 나중에 달라짐', card: '카드에 적힌 설정과 반대', clash: '기억 두 곳이 함께 맞을 수 없음', dup: '똑같은 내용이 두 칸에 있음', who: '다른 사람 일로 적혀 있음', name: '같은 사람을 다른 이름으로 적음', when: '언제부터인지 모르는 "내일"', broken: '중간에 끊긴 문장, 상태창 글자', source: '요약이 원래 대화와 다르게 적음', missing: '고백·약속·배신 같은 큰 장면이 요약에 없음' }).map(([k, v]) => `<li><b>${AUDIT_TYPES[k]}</b> ${v}</li>`).join('')}</ul><p class="lm-hint">덜 자세하거나 요즘 안 나온 이야기라는 이유로는 고치지 않아요.</p></details>
+<details class="lm-fix-more"><summary>이런 것만 틀린 것으로 봐요</summary><ul>${Object.entries({ done: '지킨 약속·풀린 떡밥이 아직 열려 있음', changed: '장소·관계·호칭·물건 주인이 나중에 달라짐', card: '카드에 적힌 설정과 반대', clash: '기억 두 곳이 함께 맞을 수 없음', dup: '똑같은 내용이 두 칸에 있음', who: '다른 사람 일로 적혀 있음', name: '같은 사람을 다른 이름으로 적음', when: '언제부터인지 모르는 "내일"', broken: '중간에 끊긴 문장, 상태창 글자', source: '요약이 원래 대화와 다르게 적음', missing: '고백·약속·배신 같은 큰 장면이 요약에 없음', habit: '한두 번 보인 모습이 "이제 늘 그렇다"로 적혀 있음' }).map(([k, v]) => `<li><b>${AUDIT_TYPES[k]}</b> ${v}</li>`).join('')}</ul><p class="lm-hint">덜 자세하거나 요즘 안 나온 이야기라는 이유로는 고치지 않아요.</p></details>
 <label class="checkbox_label"><input type="checkbox" id="lm_audit_deep" checked><span>꼼꼼히: 더 안 나올 때까지 다시 보기 (최대 ${AUDIT_MAX_LOOKS}번)</span></label>
 ${memory.timeline.length ? `<label class="checkbox_label"><input type="checkbox" id="lm_audit_tl"${opt.withTimeline ? ' checked' : ''}><span><span id="lm_audit_tl_text">${tlText()}</span>${opt.withTimeline ? '' : '<small class="lm-hint">양이 많아서 꺼 뒀어요. 한 번 켜서 봐 두면 다음부터는 새 요약만 봐요.</small>'}</span></label>
 <label class="checkbox_label"><input type="checkbox" id="lm_audit_src"${opt.withSource ? ' checked' : ''}><span><span id="lm_audit_src_text">${srcText()}</span><small class="lm-hint">요약할 때부터 틀린 곳과 빠진 중요한 장면을 찾아요.${opt.withSource ? '' : ' 원래 대화를 다시 읽어서 토큰을 많이 써요. 양이 많아서 꺼 뒀어요.'}</small></span></label>` : ''}

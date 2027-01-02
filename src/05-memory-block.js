@@ -161,7 +161,7 @@ function stableInputsKey(memory) {
     const parts = [
         memory.rev || 0,
         JSON.stringify(memory.frame || {}),
-        (memory.cast || []).map(m => [m.name, m.core, m.speech, (m.growth || []).map(g => g.text).join('|')].join('~')).join('\n'),
+        (memory.cast || []).map(m => [m.name, m.core, m.speech, habits(m).map(g => g.text).join('|')].join('~')).join('\n'),
         memory.castCompact || 0,
         memory.saga?.text || '',
         JSON.stringify((memory.saga?.parts || []).map(p => [p.from, p.to, p.when || ''])),
@@ -432,7 +432,7 @@ function buildNowText(memory) {
     const dated = lines.length;
     const status = s.statusInject ? latestStatus(memory, statusCutoff) : null;
     if (status) lines.push(`Latest status bar (message #${status.at}): ${statusOneLine(status)}. Carry the in-story time, date and place on from here; move them forward only as the story does.`);
-    const scene = stale ? [] : [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && `Mood: ${sc.mood}`].filter(Boolean);
+    const scene = stale ? [] : [!status && sc.time && `Time: ${sc.time}`, !status && sc.place && `Place: ${sc.place}`, sc.present && `Present: ${sc.present}`, sc.mood && moodLine(sc.mood)].filter(Boolean);
     if (scene.length) lines.push(scene.join(' | '));
     const diff = ledgerDiff(memory);
     if (diff.length) lines.push(`Changed since the memory record: ${diff.join('; ')}`);
@@ -444,14 +444,14 @@ function buildNowText(memory) {
         if (s.voiceQuotes > 0) {
             const samples = here.slice(0, 3).map(m => {
                 const usable = usableQuotes(memory, m);
-                const picked = [...usable.filter(q => q.pinned), ...usable.filter(q => !q.pinned).reverse()].slice(0, Math.min(2, s.voiceQuotes));
+                const picked = pickQuotes(usable, Math.min(2, s.voiceQuotes));
                 return picked.length ? `${m.name}: ${picked.map(q => `"${q.text}"`).join(' / ')}` : '';
             }).filter(Boolean);
             if (samples.length) lines.push(`Voice samples (match the voice, never repeat them): ${samples.join(' | ')}`);
         }
     }
     const feelings = stale ? '' : latestFeelings(memory);
-    if (feelings) lines.push(`Where feelings stand (show them through behaviour; they keep changing only as the story does): ${feelings}`);
+    if (feelings) lines.push(`Where feelings stand (show them through behaviour, in each character's own way: someone who hides or denies feelings still does; they keep changing only as the story does): ${feelings}`);
     const secrets = secretsText(memory);
     if (secrets) lines.push(secrets);
     const address = addressNowText(memory);

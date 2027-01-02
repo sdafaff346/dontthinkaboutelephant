@@ -228,6 +228,7 @@ const defaultSettings = Object.freeze({
     indexAllMessages: true,
     voiceEnabled: true,
     voiceQuotes: 3,
+    voiceEarly: false, // v2.8.37: show early lines next to the newest ones
     addressEnabled: true,
     cjkHint: true,
     voiceKeep: 12,

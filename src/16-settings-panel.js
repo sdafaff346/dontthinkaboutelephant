@@ -515,6 +515,7 @@ function settingsHtml() {
           ${checkRow('anchorEnabled', '현재 상태 리마인더', '최근 대화 근처에 짧게 넣어 긴 채팅에서도 흐름과 말투를 놓치지 않게 해요')}
           ${checkRow('stableBlock', '기억 블록 고정 (캐시 아끼기)', '답변마다 바뀌는 장면·자동 메모는 리마인더로 보내고, 큰 기억 블록은 요약이 바뀔 때만 바꿔요. 프롬프트 캐싱이 잘 맞아서 빠르고 싸져요. 리마인더가 꺼져 있으면 쓰지 않아요')}
           ${numberRow('voiceQuotes', '대사 샘플 (장면 속 인물당)', 0, 10, '캐릭터의 실제 대사를 몇 줄 보여줄지. 0이면 넣지 않아요')}
+          ${checkRow('voiceEarly', '초반 대사도 섞기', '대사 샘플에 최근 대사와 초반 대사를 번갈아 넣어요. 말투가 조금씩 변한 채팅에서 예전 말투를 되찾을 때 켜요. 예전 대사가 모자라면 기억장 → 캐릭터 → 원본 대사에서 말투 다시 모으기를 눌러요')}
           ${advanced(`
             ${selectRow('injectPosition', '기억 넣을 위치', selectOptions({ in_prompt: '캐릭터 설정 뒤', before_prompt: '프롬프트 맨 앞', in_chat: '채팅 안 (깊이 지정)' }, s.injectPosition), s.injectPosition, '대부분 캐릭터 설정 뒤가 가장 안정적이에요')}
             ${numberRow('injectDepth', '채팅 안 깊이', 0, 10000, '위치가 채팅 안일 때만 써요')}

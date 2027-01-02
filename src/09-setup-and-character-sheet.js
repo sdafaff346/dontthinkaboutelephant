@@ -377,7 +377,6 @@ function speakerSamples(maxPerSpeaker = 30) {
 
 // Like addQuotes, but remembers which message each verified line came from.
 function addQuotesFromSamples(member, quotes, items) {
-    const keep = getSettings().voiceKeep;
     let added = 0;
     for (const raw of (Array.isArray(quotes) ? quotes : []).slice(0, 8)) {
         const text = String(raw || '').replace(/^\[#\d+\]\s*/, '').trim().replace(/^["“「『]+|["”」』]+$/g, '').trim();
@@ -388,11 +387,7 @@ function addQuotesFromSamples(member, quotes, items) {
         member.quotes.push({ text, at: src.i, pinned: false });
         added++;
     }
-    while (member.quotes.length > keep) {
-        const idx = member.quotes.findIndex(q => !q.pinned);
-        if (idx === -1) break;
-        member.quotes.splice(idx, 1);
-    }
+    trimQuotes(member);
     return added;
 }
 

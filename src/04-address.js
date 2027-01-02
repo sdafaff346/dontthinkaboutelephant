@@ -372,7 +372,7 @@ function addressNowText(memory) {
         return line ? `${m.name}: ${line}` : '';
     }).filter(Boolean);
     if (!lines.length) return '';
-    return `Forms of address and speech (their usual words, spelled exactly like this, in this script; keep each speech level. When a relationship note or the newest messages show another word for this situation, such as in private or in public, use that one): ${lines.join(' | ')}`;
+    return `Forms of address and speech (their usual words, spelled exactly like this, in this script; keep each speech level. When a relationship note or the newest messages show another word for this situation, such as in private or in public, use that one. They say which word it is when someone is called, not that someone has to be: most lines need none, and the same one does not come up in every reply): ${lines.join(' | ')}`;
 }
 
 function applyVoices(memory, voices, batch, episodeId = '') {
@@ -389,7 +389,6 @@ function applyVoices(memory, voices, batch, episodeId = '') {
         const exists = castFind(memory, name);
         const quotes = Array.isArray(v.quotes) ? v.quotes : [];
         const speech = typeof v.speech === 'string' ? v.speech.trim() : '';
-        const growth = typeof v.growth === 'string' ? v.growth.trim() : '';
         const hasAddress = getSettings().addressEnabled && (v.self || (Array.isArray(v.calls) && v.calls.length));
         if (!exists && !quotes.length && !speech && !hasAddress) continue;
         const member = castGet(memory, name);
@@ -409,11 +408,7 @@ function applyVoices(memory, voices, batch, episodeId = '') {
             member.speech = clipAtBreak(speech, 500);
             changed++;
         }
-        if (growth && growth.length >= 6) {
-            member.growth.push({ text: clipAtBreak(growth, 300), at: batch.to });
-            if (member.growth.length > 8) member.growth.splice(0, member.growth.length - 8);
-            changed++;
-        }
+        if (v.growth) changed += addGrowth(member, v.growth, batch);
     }
     changed += learnReadings(memory, batch.lines.join('\n'));
     if (getSettings().addressEnabled) changed += localAddressPass(memory, batch, episodeId);
@@ -500,9 +495,10 @@ function speaksLine(m) {
     return `${m.name} speaks: ${speechWithHint(clipAtBreak(speech, 240))}`;
 }
 
-function castText(memory, { quotes = true, stable = false } = {}) {
+// once: for a summary, also what was seen at one moment only, so that it can be confirmed.
+function castText(memory, { quotes = true, stable = false, once = false } = {}) {
     const s = getSettings();
-    const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || m.growth.length || m.self || m.calls?.length));
+    const members = (memory.cast || []).filter(m => m.name && (m.core || m.speech || m.quotes.length || (once ? m.growth : habits(m)).length || m.self || m.calls?.length));
     if (!members.length) return '';
     // The stable block must not change when someone walks into the scene, so it keeps the
     // cast in its own order and treats nobody as "present" (present people get the full
@@ -522,25 +518,30 @@ function castText(memory, { quotes = true, stable = false } = {}) {
             const addr = addressLine(m);
             if (addr) lines.push(`- Forms of address (exact words, keep the script): ${addr}`);
         }
-        if (m.growth.length) lines.push(`- Development in this story (gradual, keeps the core): ${m.growth.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
+        const grown = habits(m);
+        if (grown.length) lines.push(`- Development in this story (gradual, keeps the core; a change toward one person or at one kind of moment holds only there, and the character still guards, hides and dodges as before): ${grown.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
+        if (once) for (const g of m.growth) if (g.once) lines.push(`- Seen at one moment so far, not a change yet: "${g.text}"`);
         if (quotes && s.voiceQuotes > 0 && m.quotes.length) {
             const n = isPresent(m) || members.length <= 2 ? (tight ? Math.min(2, s.voiceQuotes) : s.voiceQuotes) : 1;
             const usable = usableQuotes(memory, m);
-            const picked = [...usable.filter(q => q.pinned), ...usable.filter(q => !q.pinned).reverse()].slice(0, n);
+            const picked = pickQuotes(usable, n);
             if (picked.length) lines.push(`- Voice samples (their real earlier lines; match this voice, never repeat them): ${picked.map(q => `"${q.text}"`).join(' / ')}`);
         }
         return lines.length > 1 ? lines.join('\n') : '';
     }).filter(Boolean).join('\n\n');
 }
 
-function ledgerText(ledger, { includeClosed = false, sceneLabel = '[Current situation]', hangulLabels = true, nicknames = null } = {}) {
+// The mood stands right above the newest messages and was played as the character's manner.
+const moodLine = (mood) => `Mood: ${mood} (this scene only; the characters keep their own temperament and manner in it)`;
+
+function ledgerText(ledger, { forReply = false, includeClosed = false, sceneLabel = '[Current situation]', hangulLabels = true, nicknames = null } = {}) {
     const lines = [];
     const sc = ledger.scene || {};
     const sceneBits = [
         sc.time && `Time: ${sc.time}`,
         sc.place && `Place: ${sc.place}`,
         sc.present && `Present: ${sc.present}`,
-        sc.mood && `Mood: ${sc.mood}`,
+        sc.mood && (forReply ? moodLine(sc.mood) : `Mood: ${sc.mood}`),
     ].filter(Boolean);
     if (sceneBits.length && sceneLabel) lines.push(`${sceneLabel}\n${sceneBits.join(' | ')}`);
     const labels = {
@@ -677,7 +678,7 @@ function buildMemoryTextRaw(memory) {
     const earlier = earlierIndexText(memory);
     if (earlier) sections.push(earlier);
     if (memory.timeline.length) sections.push(`[${memory.earlier?.length ? 'Recent timeline, in full' : 'Timeline'}, oldest to newest]\n${timelineText(memory)}`);
-    const ledger = ledgerText(memory.ledger, { sceneLabel: situationLabel(memory), hangulLabels: promptHangulLabels(memory), nicknames: memory });
+    const ledger = ledgerText(memory.ledger, { forReply: true, sceneLabel: situationLabel(memory), hangulLabels: promptHangulLabels(memory), nicknames: memory });
     if (ledger) sections.push(ledger);
     const hooks = getSettings().hooksEnabled ? hooksMemoryText(memory) : '';
     if (hooks) sections.push(hooks);

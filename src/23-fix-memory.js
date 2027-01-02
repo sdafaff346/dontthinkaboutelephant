@@ -36,7 +36,7 @@ const AUDIT_MAX_LOOKS = 3;
 const AUDIT_VERIFY_EACH = 12;
 const AUDIT_SOURCE_AUTO = 6;
 const FIX_TIMELINE_CHARS = 40000;
-const AUDIT_TYPES = { done: '이미 끝난 일', changed: '그 뒤에 바뀜', card: '카드와 다름', clash: '서로 안 맞음', dup: '같은 내용 두 번', who: '다른 사람 이야기', name: '이름이 다름', when: '기준 없는 날짜', broken: '잘린 글·상태창', source: '원래 대화와 다름', missing: '중요한 장면 빠짐', fun: '재미' };
+const AUDIT_TYPES = { done: '이미 끝난 일', changed: '그 뒤에 바뀜', card: '카드와 다름', clash: '서로 안 맞음', dup: '같은 내용 두 번', who: '다른 사람 이야기', name: '이름이 다름', when: '기준 없는 날짜', broken: '잘린 글·상태창', source: '원래 대화와 다름', missing: '중요한 장면 빠짐', fun: '재미', habit: '한때를 습관으로 적음' };
 const SCENE_NAMES = { time: '시간', place: '장소', present: '함께 있는 인물', mood: '분위기' };
 
 // Every piece of the memory gets a short id the model can point at.
@@ -67,7 +67,7 @@ function fixEntryLine(e, id) {
 }
 
 const fixEpisodeText = (n, id) => `[${id}] ${n.title}${n.when ? ` (in-story: ${n.when})` : ''} · ${rangeLabel(n.from, n.to)}\n${n.text}`;
-const fixCastLine = (m) => `- ${m.name}${m.aliases?.length ? ` (also: ${m.aliases.join(', ')})` : ''}: ${m.core || '(empty)'}${m.speech ? ` | speech: ${m.speech}` : ''}`;
+const fixCastLine = (m) => `- ${m.name}${m.aliases?.length ? ` (also: ${m.aliases.join(', ')})` : ''}: ${m.core || '(empty)'}${m.speech ? ` | speech: ${m.speech}` : ''}${habits(m).length ? ` | changes noted in the story: ${habits(m).map(g => `"${g.text}"${g.at >= 0 ? ` (by #${g.at})` : ''}`).join('; ')}` : ''}`;
 
 function fixSceneText(memory) {
     const sc = memory.ledger.scene || {};
@@ -129,7 +129,7 @@ const auditThingId = (x) => String(x?.id || x?.key || x?.name || '');
 
 function auditThingText(x) {
     if (x.cat) return [x.cat, x.key, x.value, x.status, asList(x.knownBy).join(), x.due || '', x.holder || ''].join('|');
-    if (x.name !== undefined) return [x.name, x.core, x.speech, asList(x.aliases).join()].join('|');
+    if (x.name !== undefined) return [x.name, x.core, x.speech, asList(x.aliases).join(), ...habits(x).map(g => g.text)].join('|');
     return [x.title || '', x.when || '', x.text || ''].join('|');
 }
 
@@ -203,7 +203,7 @@ function moveAuditMarks(memory, map = null) {
 function fixThing(memory, fix) {
     if (fix.kind === 'scene') return auditExtras(memory).scene;
     if (fix.kind === 'saga') return auditExtras(memory).saga;
-    return fix.target || null;
+    return fix.owner || fix.target || null;
 }
 
 // The user saw this very place and left it as it is. newest: the newest message the find rests on;
@@ -289,8 +289,13 @@ function auditParts(memory, { withTimeline = false, deep = true, all = false } =
         const castLine = (m) => fixCastLine(m) + seen(m);
         const groups = splitByChars(people, castLine, 12000);
         const relations = entries.filter(e => e.cat === 'relation' || e.cat === 'character').map(e => fixEntryLine(e, names.get(e))).join('\n').slice(0, 6000);
+        // What the story shows about the changes noted for these people.
+        const past = (list) => {
+            const found = new Set(list.flatMap(m => habits(m).flatMap(g => findAbout(timelineDocs(memory, ids), `${m.name} ${g.text}`, 3))));
+            return clipAtBreak(memory.timeline.filter(n => found.has(n)).map(n => fixEpisodeText(n, names.get(n))).join('\n\n'), 14000);
+        };
         groups.forEach((list, i) => add('cast', groups.length > 1 ? `캐릭터 ${i + 1}/${groups.length}` : '캐릭터', list, castLine, card,
-            [relations && `<recorded_relations>\n${relations}\n</recorded_relations>`, recent].filter(Boolean).join('\n\n')));
+            [relations && `<recorded_relations>\n${relations}\n</recorded_relations>`, past(list) && `<past_summaries>\n${past(list)}\n</past_summaries>`, recent].filter(Boolean).join('\n\n')));
     }
 
     if (memory.saga?.text && due(extras.saga)) {
@@ -361,6 +366,7 @@ When <source> is one part of several, say nothing about statements this part doe
 - a trait or way of speaking that belongs to another character;
 - the same person listed twice under two names;
 - a relation or title that is no longer so;
+- under "changes noted in the story": something the character did at one or two special moments, written down as how they always are now ("openly", "no longer hides", "always"). Hold each of these against <past_summaries> and the card. Many messages of one scene, or of the newest scene only, are one moment. Rewrite it so that it says when and toward whom it happened, or, when the summaries already tell that scene, replace the whole text with "";
 - a sentence cut off in the middle, or status-bar text.`,
     saga: `<story_so_far> is the summary of the whole story. Read it sentence by sentence. Look for:
 - a sentence that contradicts another sentence in it, or the newer <ledger>;
@@ -383,7 +389,7 @@ const FIX_OPS = {
     close: '{"op":"close","id":"L3"} (a thread that is finished)',
     delete: '{"op":"delete","id":"L3"}',
     hook: '{"op":"hook","id":"H2","how":"<how it was answered>"} (foreshadowing that has been paid off)',
-    cast: '{"op":"cast","name":"...","find":"<exact words from the description>","replace":"<corrected words>"} (for the way of speaking add "field":"speech")',
+    cast: '{"op":"cast","name":"...","find":"<exact words from the description>","replace":"<corrected words>"} (for the way of speaking add "field":"speech", for one of the changes noted in the story "field":"growth"; there an empty "replace" for the whole text removes it)',
     saga: '{"op":"saga","find":"<exact words from story_so_far>","replace":"<corrected words>"}',
     episode: '{"op":"episode","id":"E3","find":"<exact words from the note>","replace":"<corrected words>"}',
     event: '{"op":"event","id":"V7","find":"<exact words>","replace":"<corrected words>"}',
@@ -406,7 +412,7 @@ ${ofSource}- "done": a promise, plan, thread or foreshadowing that the story has
 - "who": it is told about the wrong person.
 - "name": the same person or place under another name or script.
 - "when": "tomorrow", "in three days" and the like with nothing saying from when.
-- "broken": a sentence cut off in the middle, or status-bar text.
+- "broken": a sentence cut off in the middle, or status-bar text.${kind === 'cast' ? '\n- "habit": something done at one or two special moments is noted as how the character always is now.' : ''}
 Not a mistake: something that could be more detailed or better worded; something the new messages simply do not mention; a feeling or plan that still can be so; a small difference where both can be true; an old event that is told as an old event. Leave those alone. When you would have to guess, it is not a mistake. Finding nothing is a normal result.
 An item marked "checked: right up to #N" was compared with everything up to message N. Report it only when a message or summary after #N changed it.
 Entries "kept by the user" were written by hand: report them only when they are plainly out of date.
@@ -618,6 +624,13 @@ function resolveFix(memory, op, ids, { allowNew = true } = {}) {
         const n = normName(op.name);
         const m = (memory.cast || []).find(c => memberNames(c).some(x => normName(x) === n)) || castFindByWord(memory.cast, op.name);
         if (!m) return { error: 'no such character' };
+        if (op.field === 'growth') {
+            if (!str(op.find)) return { error: 'a change noted in the story needs "find"' };
+            const hits = habits(m).map(g => ({ g, r: words(g, 'text', g.text) }));
+            const good = hits.filter(x => !x.r.error);
+            if (good.length > 1) return { error: 'the words in "find" occur more than once; use a longer piece' };
+            return good.length ? { kind, owner: m, ...good[0].r } : { error: 'the words in "find" are not in the text; copy them exactly' };
+        }
         const field = op.field === 'speech' || (!op.find && !op.core && op.speech) ? 'speech' : 'core';
         return { kind, ...words(m, field, m[field] || '', field === 'speech' ? op.speech : op.core) };
     }
@@ -671,7 +684,7 @@ function describeFix(fix, memory) {
         ].filter(Boolean).join(' · ');
         case 'event': return `<b>사건 #${fix.target.from}</b> ${fixDiffHtml(fix.before, fix.after)}`;
         case 'saga': return `<b>지금까지의 이야기</b> ${fixDiffHtml(fix.before, fix.after)}`;
-        case 'cast': return `<b>캐릭터 · ${esc(fix.target.name)}${fix.field === 'speech' ? ' 말투' : ''}</b> ${fixDiffHtml(fix.before, fix.after)}`;
+        case 'cast': return `<b>캐릭터 · ${esc((fix.owner || fix.target).name)}${fix.owner ? ' 이야기 속 변화' : fix.field === 'speech' ? ' 말투' : ''}</b> ${fixDiffHtml(fix.before, fix.after)}`;
         default: return '';
     }
 }
@@ -681,7 +694,7 @@ function fixAsText(fix) {
     const one = (t) => String(t ?? '').replace(/\s+/g, ' ').slice(0, 400);
     if (fix.kind === 'scene') return `current scene: ${Object.entries(fix.set).map(([k, v]) => `${k} = ${v}`).join('; ')}`;
     if (fix.isNew) return `new ${fix.cat} entry "${fix.key}": ${one(fix.value)}`;
-    const where = fix.target.cat ? `${fix.target.cat} "${fix.target.key}"` : fix.kind === 'cast' ? `character ${fix.target.name}` : fix.kind === 'saga' ? 'story so far' : fix.kind === 'hook' ? 'foreshadowing' : fix.id;
+    const where = fix.target.cat ? `${fix.target.cat} "${fix.target.key}"` : fix.kind === 'cast' ? (fix.owner ? `character ${fix.owner.name}, change noted in the story` : `character ${fix.target.name}`) : fix.kind === 'saga' ? 'story so far' : fix.kind === 'hook' ? 'foreshadowing' : fix.id;
     if (fix.kind === 'close' || fix.kind === 'hook') return `${where}: mark as finished. It says: ${one(fix.before)}`;
     if (fix.kind === 'delete') return `${where}: delete. It says: ${one(fix.before)}`;
     if (fix.find) return `${where}: "${one(fix.find)}" -> "${one(fix.replace)}"`;
@@ -769,6 +782,7 @@ function applyFixes(memory, fixes) {
             for (const [k, v] of Object.entries(f.meta || {})) { t[k] = v; done = true; }
             if (!done) continue;
             if (f.kind === 'cast' && f.field === 'core') t.lockCore = true;
+            if (f.owner && !t.text.trim()) f.owner.growth = f.owner.growth.filter(g => g !== t);
             if (f.kind === 'saga' && t !== memory.saga) {
                 t.edited = true;
                 setSagaParts(memory, memory.saga.parts);
@@ -822,7 +836,7 @@ async function reopenFinds(kind, memory) {
     keptFinds.delete(kind);
     if (kept.memory !== memory) return undefined;
     const here = new Set([...memory.timeline, ...memory.events, ...memory.ledger.entries, ...(memory.cast || []), ...(memory.hooks || [])]);
-    const items = kept.items.filter(x => (!x.fix.target || here.has(x.fix.target)) && (!x.node || here.has(x.node)));
+    const items = kept.items.filter(x => (!x.fix.target || here.has(x.fix.owner || x.fix.target)) && (!x.node || here.has(x.node)));
     if (!items.some(x => !x.held)) return undefined;
     const again = await lmConfirm('지난번에 찾은 것이 남아 있어요', `<p>아직 고르지 않은 곳이 <b>${items.filter(x => !x.held).length}개</b> 있어요. 다시 여는 데는 토큰이 들지 않아요.</p>`, { okButton: '다시 열기', cancelButton: '새로 찾기' });
     return again ? pickOrKeep(kind, memory, items, kept.notes, kept.title, kept.finish) : undefined;
@@ -1036,7 +1050,7 @@ function evidenceFinder(memory, ids) {
     const citedThings = (x) => [...new Set([...cited(x).toUpperCase().matchAll(/(?<![A-Z0-9])[ELHV]\d+(?!\d)/g)].map(m => m[0]))].map(id => ids.get(id)).filter(Boolean);
     const query = (x) => {
         const f = x.fix;
-        return [f.target?.key, f.target?.name, f.find || f.before, f.replace || f.after, f.set && Object.values(f.set).join(' '), x.why, x.quote].filter(Boolean).join(' ').slice(0, 700);
+        return [f.target?.key, f.owner?.name || f.target?.name, f.find || f.before, f.replace || f.after, f.set && Object.values(f.set).join(' '), x.why, x.quote].filter(Boolean).join(' ').slice(0, 700);
     };
 
     return {
@@ -1128,7 +1142,7 @@ Answer these questions one by one, each from the evidence and not from the reaso
 1. "wrong": is the note, as it stands, a mistake?
    "yes": the evidence shows that it is finished, no longer so, the opposite of the card, told about the wrong person, or written twice; or it is visibly cut off, status-bar text, or a "tomorrow" without a date (those need no evidence).
    "no": the evidence shows that it is still right, or the note and the evidence can both be true. Something that is only not mentioned any more is still right. A note that is merely short, vague or old is not a mistake.
-   A summary or event of a past scene is judged by the messages of that scene, not by what happened later. Kind of mistake "source": "yes" when those messages show it differently. Kind of mistake "missing": "yes" when they show the moment, it matters for the story, and the note leaves it out.
+   A summary or event of a past scene is judged by the messages of that scene, not by what happened later. Kind of mistake "source": "yes" when those messages show it differently. Kind of mistake "missing": "yes" when they show the moment, it matters for the story, and the note leaves it out. Kind of mistake "habit": "yes" when the evidence shows it at one or two special moments only, "no" when the character does it unprompted at several separate moments; the messages of one scene, also of the newest one, are one moment.
    "unknown": only when the evidence does not talk about this matter at all. Do not use it to be careful: when the evidence talks about the matter, decide.
 2. "fix": is what the change would write true according to the evidence? "yes" or "no". For closing or deleting: is that the right thing to do?
 3. "loses": would the change remove something that is still true and written nowhere else? "yes" or "no".
@@ -1272,7 +1286,7 @@ async function auditMemory() {
         go = await lmConfirm('기억 점검해서 고치기',
             `<div class="lm-fix-box"><p>기억을 나눠서 캐릭터 카드·지난 요약·최근 대화와 맞춰 봐요. 찾은 것은 원래 대화에서 근거를 찾아 확인해요. <b>바로 고치지 않고</b> 먼저 보여줘요.</p>
 ${known ? '<p>한 번 확인한 기억은 건너뛰고, <b>그 뒤로 새로 생기거나 바뀐 것</b>만 봐요.</p>' : ''}
-<details class="lm-fix-more"><summary>이런 것만 틀린 것으로 봐요</summary><ul>${Object.entries({ done: '지킨 약속·풀린 떡밥이 아직 열려 있음', changed: '장소·관계·호칭·물건 주인이 나중에 달라짐', card: '카드에 적힌 설정과 반대', clash: '기억 두 곳이 함께 맞을 수 없음', dup: '똑같은 내용이 두 칸에 있음', who: '다른 사람 일로 적혀 있음', name: '같은 사람을 다른 이름으로 적음', when: '언제부터인지 모르는 "내일"', broken: '중간에 끊긴 문장, 상태창 글자', source: '요약이 원래 대화와 다르게 적음', missing: '고백·약속·배신 같은 큰 장면이 요약에 없음' }).map(([k, v]) => `<li><b>${AUDIT_TYPES[k]}</b> ${v}</li>`).join('')}</ul><p class="lm-hint">덜 자세하거나 요즘 안 나온 이야기라는 이유로는 고치지 않아요.</p></details>
+<details class="lm-fix-more"><summary>이런 것만 틀린 것으로 봐요</summary><ul>${Object.entries({ done: '지킨 약속·풀린 떡밥이 아직 열려 있음', changed: '장소·관계·호칭·물건 주인이 나중에 달라짐', card: '카드에 적힌 설정과 반대', clash: '기억 두 곳이 함께 맞을 수 없음', dup: '똑같은 내용이 두 칸에 있음', who: '다른 사람 일로 적혀 있음', name: '같은 사람을 다른 이름으로 적음', when: '언제부터인지 모르는 "내일"', broken: '중간에 끊긴 문장, 상태창 글자', source: '요약이 원래 대화와 다르게 적음', missing: '고백·약속·배신 같은 큰 장면이 요약에 없음', habit: '한두 번 보인 모습이 "이제 늘 그렇다"로 적혀 있음' }).map(([k, v]) => `<li><b>${AUDIT_TYPES[k]}</b> ${v}</li>`).join('')}</ul><p class="lm-hint">덜 자세하거나 요즘 안 나온 이야기라는 이유로는 고치지 않아요.</p></details>
 <label class="checkbox_label"><input type="checkbox" id="lm_audit_deep" checked><span>꼼꼼히: 더 안 나올 때까지 다시 보기 (최대 ${AUDIT_MAX_LOOKS}번)</span></label>
 ${memory.timeline.length ? `<label class="checkbox_label"><input type="checkbox" id="lm_audit_tl"${opt.withTimeline ? ' checked' : ''}><span><span id="lm_audit_tl_text">${tlText()}</span>${opt.withTimeline ? '' : '<small class="lm-hint">양이 많아서 꺼 뒀어요. 한 번 켜서 봐 두면 다음부터는 새 요약만 봐요.</small>'}</span></label>
 <label class="checkbox_label"><input type="checkbox" id="lm_audit_src"${opt.withSource ? ' checked' : ''}><span><span id="lm_audit_src_text">${srcText()}</span><small class="lm-hint">요약할 때부터 틀린 곳과 빠진 중요한 장면을 찾아요.${opt.withSource ? '' : ' 원래 대화를 다시 읽어서 토큰을 많이 써요. 양이 많아서 꺼 뒀어요.'}</small></span></label>` : ''}

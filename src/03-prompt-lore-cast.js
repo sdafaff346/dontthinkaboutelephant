@@ -140,6 +140,66 @@ function emptyCastMember(name) {
     return { id: newId(), name: String(name || '').trim(), core: '', speech: '', growth: [], quotes: [], lockSpeech: false };
 }
 
+// v2.8.37: what a character did at one special moment used to be written down as how they are
+// from now on. A change seen at one moment only is kept with once: true and is not sent to the
+// AI; it becomes a change when a later part of the story shows it again.
+const habits = (m) => (m?.growth || []).filter(g => g && !g.once);
+const GROWTH_APART = 6; // messages between two moments that are not the same scene
+const ONCE_MARK = '(한 번) ';
+
+function trimGrowth(member) {
+    const keep = new Set([...lastN(habits(member), 8), ...lastN(member.growth.filter(g => g.once), 6)]);
+    member.growth = member.growth.filter(g => keep.has(g));
+}
+
+// The messages a model names as proof, kept only when they are in this part and not someone else's.
+function growthSeen(member, seen, batch) {
+    const named = new Set((JSON.stringify(seen ?? '').match(/\d+/g) || []).map(Number));
+    const mine = new Set(memberNames(member).map(normName));
+    const own = batch.lines.some(l => mine.has(normName(lineSpeaker(l))));
+    const me = normName(ctx().name1 || '');
+    return batch.lines.filter(l => {
+        const who = normName(lineSpeaker(l));
+        return named.has(Number((String(l).match(/^\[#(\d+)/) || [])[1] ?? -1)) && (own ? mine.has(who) : who !== me);
+    }).map(l => Number(l.match(/^\[#(\d+)/)[1]));
+}
+
+function addGrowth(member, raw, batch) {
+    let added = 0;
+    for (const x of (Array.isArray(raw) ? raw : [raw]).slice(0, 3)) {
+        const one = x && typeof x === 'object' ? x : { text: x };
+        const text = clipAtBreak(typeof one.text === 'string' ? one.text.trim() : '', 300);
+        const norm = normQuote(text);
+        if (text.length < 6 || habits(member).some(g => normQuote(g.text) === norm)) continue;
+        const at = growthSeen(member, one.seen, batch);
+        const again = normQuote(typeof one.again === 'string' ? one.again : '');
+        const before = member.growth.find(g => g.once && [norm, again].includes(normQuote(g.text)));
+        // Summarizing the same part again is not seeing it again.
+        const later = !!before && (before.at ?? -1) < batch.from;
+        if (before && !later) continue;
+        const lasting = later || (at.length > 1 && Math.max(...at) - Math.min(...at) >= GROWTH_APART);
+        if (before) member.growth.splice(member.growth.indexOf(before), 1);
+        member.growth.push({ text, at: batch.to, ...(lasting ? {} : { once: true }) });
+        added++;
+    }
+    if (added) trimGrowth(member);
+    return added;
+}
+
+const growthToText = (list) => (list || []).map(g => `${g.once ? ONCE_MARK : ''}${g.text}`).join('\n');
+
+function textToGrowth(text, old, at) {
+    const known = new Map((old || []).map(g => [g.text, g]));
+    return String(text || '').split('\n').map(t => t.trim()).filter(Boolean).map(line => {
+        const once = /^\(한 번\)/.test(line);
+        const t = line.replace(/^\(한 번\)\s*/, '');
+        const was = known.get(t);
+        if (was && !!was.once === once) return was;
+        const { once: _, ...rest } = was || { text: t, at };
+        return { ...rest, ...(once ? { once: true } : {}), manual: true };
+    }).filter(g => g.text);
+}
+
 // ｱﾘｱ = アリア, Ｅｌｅｎａ = Elena, 陳遠 = 陈远: width and script variants are one name.
 function normName(name) {
     return toSimplified(String(name || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
@@ -263,7 +323,6 @@ function preferredName(names) {
 }
 
 function mergeCastMembers(a, b) {
-    const keep = getSettings().voiceKeep;
     const names = [...new Set([...memberNames(a), ...memberNames(b)].map(x => String(x).trim()).filter(Boolean))];
     a.name = preferredName(names);
     a.aliases = names.filter(x => x !== a.name).slice(0, 8);
@@ -274,8 +333,10 @@ function mergeCastMembers(a, b) {
     for (const q of b.quotes || []) if (!seen.has(normQuote(q.text))) { a.quotes.push(q); seen.add(normQuote(q.text)); }
     const pinned = a.quotes.filter(q => q.pinned);
     const rest = a.quotes.filter(q => !q.pinned).sort((x, y) => (x.at ?? -1) - (y.at ?? -1));
-    a.quotes = [...pinned, ...lastN(rest, keep - pinned.length)];
-    a.growth = [...(a.growth || []), ...(b.growth || [])].sort((x, y) => (x.at ?? -1) - (y.at ?? -1)).slice(-8);
+    a.quotes = [...pinned, ...rest];
+    trimQuotes(a);
+    a.growth = [...(a.growth || []), ...(b.growth || [])].sort((x, y) => (x.at ?? -1) - (y.at ?? -1));
+    trimGrowth(a);
     if (!a.self && b.self) a.self = b.self;
     const calls = [...(a.calls || [])];
     for (const c of b.calls || []) if (!calls.some(x => normName(x.to) === normName(c.to) && normName(x.term) === normName(c.term))) calls.push(c);
@@ -379,6 +440,31 @@ function usableQuotes(memory, member) {
     return (member.quotes || []).filter(q => !hasBanned(q.text) && quoteInChat(memory, q));
 }
 
+// The lines to show: pinned ones first, then the newest. When only the newest are shown, a
+// character who has slowly drifted is imitated in the drifted voice, so early ones can be mixed in.
+function pickQuotes(list, n) {
+    const free = list.filter(q => !q.pinned);
+    if (getSettings().voiceEarly) {
+        free.sort((a, b) => (a.at ?? -1) - (b.at ?? -1));
+        const mixed = [];
+        while (free.length) mixed.push(mixed.length % 2 ? free.pop() : free.shift());
+        free.push(...mixed);
+    } else free.reverse();
+    return [...list.filter(q => q.pinned), ...free].slice(0, n);
+}
+
+// Too many lines: the oldest go, or with early lines on, the ones between the first and the newest.
+function trimQuotes(member) {
+    const { voiceKeep: keep, voiceEarly } = getSettings();
+    while (member.quotes.length > keep) {
+        const free = member.quotes.filter(q => !q.pinned);
+        if (!free.length) break;
+        if (voiceEarly) free.sort((a, b) => (a.at ?? -1) - (b.at ?? -1));
+        const drop = free[voiceEarly ? Math.min(Math.floor(keep / 3), free.length - 1) : 0];
+        member.quotes.splice(member.quotes.indexOf(drop), 1);
+    }
+}
+
 // Once a stretch is summarized its replies are settled: samples no longer in it go for good.
 function dropLostQuotes(memory, upTo) {
     for (const m of memory.cast || []) m.quotes = (m.quotes || []).filter(q => q.at > upTo || quoteInChat(memory, q));
@@ -387,7 +473,6 @@ function dropLostQuotes(memory, upTo) {
 // Keeps only quotes that really appear in the source text, so the model never imitates
 // a line the character did not say.
 function addQuotes(member, quotes, sourceText, at) {
-    const keep = getSettings().voiceKeep;
     const source = normQuote(sourceText);
     let added = 0;
     for (const raw of (Array.isArray(quotes) ? quotes : []).slice(0, 4)) {
@@ -398,11 +483,7 @@ function addQuotes(member, quotes, sourceText, at) {
         member.quotes.push({ text, at, pinned: false });
         added++;
     }
-    while (member.quotes.length > keep) {
-        const idx = member.quotes.findIndex(q => !q.pinned);
-        if (idx === -1) break;
-        member.quotes.splice(idx, 1);
-    }
+    trimQuotes(member);
     return added;
 }
 
