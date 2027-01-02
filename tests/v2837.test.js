@@ -17,14 +17,14 @@ function setup(settings = {}) {
     Object.assign(T.getSettings(), { retries: 0, vectorEnabled: false, autoCompress: false, canonEnabled: false }, settings);
     const m = T.getMemory(true);
     Object.assign(m, { tagVersion: 1, eventRangesFixed: 1, cursor: 19 });
-    m.timeline.push({ id: 'a', tier: 'episode', title: 'Flour', text: 'Rin dropped the flour and told Haru she was afraid of failing.', from: 0, to: 19, msgCount: 20, importance: 3, keywords: [] });
+    m.timeline.push({ id: 'a', tier: 'episode', title: 'Contest', text: 'Rin won the bread contest and danced on the counter with Haru.', from: 0, to: 19, msgCount: 20, importance: 3, keywords: [] });
     m.ledger.scene = { time: 'noon', place: 'bakery', present: 'Rin, Haru', mood: 'playful', at: 59 };
-    const rin = { ...T.emptyCastMember('Rin'), core: 'Proud baker who hides worries behind complaints.', speech: 'short, dry' };
+    const rin = { ...T.emptyCastMember('Rin'), core: 'Quiet, exact baker who likes order.', speech: 'short, dry' };
     m.cast = [rin];
     return { h, T, m, rin };
 }
 const batch = (from, to) => ({ from, to, indices: [], lines: Array.from({ length: to - from + 1 }, (_, k) => `[#${from + k}] ${(from + k) % 2 ? 'Rin' : 'Haru'}: Bakery line number ${from + k}.`) });
-const habit = 'With Haru she admits a mistake after some grumbling.';
+const habit = 'On market days she hums while she works.';
 const grow = (o, growth, b) => o.T.applyVoices(o.m, [{ name: 'Rin', quotes: [], growth }], b);
 const sent = (o) => o.T.castText(o.m);
 
@@ -58,8 +58,8 @@ const tests = {
     'seen again in a later part, it becomes a change': () => {
         const o = setup();
         grow(o, { text: habit, seen: ['#21'] }, batch(20, 39));
-        grow(o, { text: 'Admits mistakes to Haru, still grumbling.', seen: ['#45'], again: habit }, batch(40, 59));
-        assert.deepStrictEqual([...o.rin.growth.map(g => [g.text, !!g.once, g.at].join())], ['Admits mistakes to Haru, still grumbling.,false,59']);
+        grow(o, { text: 'Hums at work on market days and never otherwise.', seen: ['#45'], again: habit }, batch(40, 59));
+        assert.deepStrictEqual([...o.rin.growth.map(g => [g.text, !!g.once, g.at].join())], ['Hums at work on market days and never otherwise.,false,59']);
     },
     'the same part summarized again does not confirm itself': () => {
         const o = setup();
@@ -100,16 +100,16 @@ const tests = {
         const was = o.T.auditThingText(o.rin);
         o.rin.growth = [{ text: 'x', at: 1, once: true }];
         assert.strictEqual(o.T.auditThingText(o.rin), was, 'nothing to check again');
-        o.rin.growth = [{ text: 'Now always tells Haru openly that she is afraid of failing.', at: 19 }];
+        o.rin.growth = [{ text: 'Now always dances on the counter with Haru.', at: 19 }];
         assert.notStrictEqual(o.T.auditThingText(o.rin), was);
         const part = o.T.auditParts(o.m, { all: true }).find(p => p.kind === 'cast');
-        assert.ok(part.text.includes('Now always tells Haru openly'));
-        assert.ok(part.text.includes('dropped the flour'));
+        assert.ok(part.text.includes('Now always dances on the counter'));
+        assert.ok(part.text.includes('won the bread contest'));
     },
     'the audit rewrites or removes a habit made from one moment': async () => {
-        for (const replace of ['Once, after dropping the flour, she told Haru she was afraid.', '']) {
+        for (const replace of ['Once, after the contest, she danced on the counter.', '']) {
             const o = setup();
-            const line = 'Now always tells Haru openly that she is afraid of failing.';
+            const line = 'Now always dances on the counter with Haru.';
             o.rin.growth = [{ text: line, at: 19 }, { text: 'Bakes at night.', at: 19 }];
             o.h.context.Popup.show.confirm = async () => true;
             o.h.state.reply = (a) => /<candidates>/.test(user(a)) ? '<verdicts>[{"n":1,"wrong":"yes","fix":"yes","loses":"no"}]</verdicts>'
@@ -121,11 +121,11 @@ const tests = {
     },
     'a change can be corrected in words too': async () => {
         const o = setup();
-        o.rin.growth = [{ text: 'Openly laughs at everything.', at: 19 }];
+        o.rin.growth = [{ text: 'Claps at everything.', at: 19 }];
         o.h.context.Popup.show.confirm = async () => true;
-        o.h.state.reply = (a) => changes(/<already_found>/.test(user(a)) ? [] : [{ op: 'cast', name: 'Rin', field: 'growth', find: 'at everything', replace: 'only when Haru trips' }]);
-        await o.T.fixMemoryByWords('Rin only laughs when Haru trips');
-        assert.strictEqual(o.rin.growth[0].text, 'Openly laughs only when Haru trips.');
+        o.h.state.reply = (a) => changes(/<already_found>/.test(user(a)) ? [] : [{ op: 'cast', name: 'Rin', field: 'growth', find: 'at everything', replace: 'only when the dough rises' }]);
+        await o.T.fixMemoryByWords('Rin only claps when the dough rises');
+        assert.strictEqual(o.rin.growth[0].text, 'Claps only when the dough rises.');
     },
     'early lines are mixed in only when asked for': () => {
         const o = setup();

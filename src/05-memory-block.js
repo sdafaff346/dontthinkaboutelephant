@@ -451,7 +451,7 @@ function buildNowText(memory) {
         }
     }
     const feelings = stale ? '' : latestFeelings(memory);
-    if (feelings) lines.push(`Where feelings stand (show them through behaviour, in each character's own way: someone who hides or denies feelings still does; they keep changing only as the story does): ${feelings}`);
+    if (feelings) lines.push(`Where feelings stand (show them through behaviour, in the way that fits each character's own temperament; they keep changing only as the story does): ${feelings}`);
     const secrets = secretsText(memory);
     if (secrets) lines.push(secrets);
     const address = addressNowText(memory);

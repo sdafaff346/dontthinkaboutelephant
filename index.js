@@ -3747,7 +3747,7 @@ function castText(memory, { quotes = true, stable = false, once = false } = {}) 
             if (addr) lines.push(`- Forms of address (exact words, keep the script): ${addr}`);
         }
         const grown = habits(m);
-        if (grown.length) lines.push(`- Development in this story (gradual, keeps the core; a change toward one person or at one kind of moment holds only there, and the character still guards, hides and dodges as before): ${grown.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
+        if (grown.length) lines.push(`- Development in this story (gradual, keeps the core; a change toward one person or at one kind of moment holds only there, and the character stays as reserved or as lively as before everywhere else): ${grown.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
         if (once) for (const g of m.growth) if (g.once) lines.push(`- Seen at one moment so far, not a change yet: "${g.text}"`);
         if (quotes && s.voiceQuotes > 0 && m.quotes.length) {
             const n = isPresent(m) || members.length <= 2 ? (tight ? Math.min(2, s.voiceQuotes) : s.voiceQuotes) : 1;
@@ -4898,7 +4898,7 @@ function buildNowText(memory) {
         }
     }
     const feelings = stale ? '' : latestFeelings(memory);
-    if (feelings) lines.push(`Where feelings stand (show them through behaviour, in each character's own way: someone who hides or denies feelings still does; they keep changing only as the story does): ${feelings}`);
+    if (feelings) lines.push(`Where feelings stand (show them through behaviour, in the way that fits each character's own temperament; they keep changing only as the story does): ${feelings}`);
     const secrets = secretsText(memory);
     if (secrets) lines.push(secrets);
     const address = addressNowText(memory);
@@ -9950,7 +9950,7 @@ function voicesFormat() {
 
 Each object: {"name":"<character name exactly as written in the transcript, or as already listed in <cast>; keep its original script and spelling even if you write everything else in another language (never romanize or translate a name)>","quotes":["<1-2 lines copied EXACTLY, character for character, from this character's own dialogue in the transcript, in the original language. Pick lines that best show their personal voice and manner, not plot exposition. Each under 120 characters>"],"speech":"<only if the transcript shows something new: the complete updated description of how this character talks, merging what <cast> already says: speech level and politeness, first-person pronoun, sentence endings, verbal tics, what they call the other characters; only words this character says, never names or insults others use for them>","growth":{"text":"<only if this character now behaves or talks differently from <cast> as a rule: what is different, toward whom and at what kind of moment, its cause, and what stays as it was; otherwise omit growth>","seen":["<the message numbers that show it, e.g. #12, from separate moments>"],"again":"<only if <cast> lists it as seen at one moment so far: that text, copied exactly>"}${getSettings().addressEnabled ? `,"self":"<the first-person word this character uses for themself in their dialogue, copied exactly in the script it is written in (for example 俺 or 오레, 僕 or 보쿠, 私 or 와타시, わたくし or 와타쿠시, 拙者, 本座, 在下, 老夫, 哀家, 저, 소인); some characters refer to themselves by their own name or a kinship word (언니가 해줄게, お姉ちゃんに任せて, 姐姐在这儿) and that word is their "self"; omit when not shown or nothing but a plain 'I' / 我 / 나>","calls":[{"to":"<the person addressed: a name from the transcript or <cast>; use ${name1} for the user's character>","term":"<the exact word this character uses for that person in dialogue: a second-person word (お前 or 오마에, 貴様 or 키사마, 君 or 키미, あなた, 您, 阁下, 너, 당신, 자네, 그대), a name form with its honorific or vocative ending (-씨, -님, -아/-야, -さん, -ちゃん, -君, -様, 小-, 阿-, -哥, -姐), a kinship word used for a non-relative (오빠, 형, 언니, お兄ちゃん, 哥哥, 姐姐), a title (선배, 先輩, 师兄, 殿下, my lord), a nickname or a pet name. Count a word only when the character says it to or about that person, not a word someone else uses>","note":"<only if it is not their usual word for that person, in a few words: when angry, in private, teasing>"}]` : ''}}
 Do not include "${name1}" (the user's character) as a speaker. Never paraphrase or translate quotes; if no line fits, use an empty array.
-A rare moment is not a rule: what a character brings out once, with effort, in a crisis, in a game, drunk or because someone asked (a confession, a tender word, a joke at their own cost) belongs in the summary of that scene, not in "growth" or "speech". Do not write "now openly", "always" or "no longer hides" unless the character does so without being pushed at several separate moments. "speech" also stays as <cast> has it when only the tone of one scene was different.${getSettings().addressEnabled ? `
+A rare moment is not a rule: what a character does once, because of a special occasion, a crisis or a request (a dance at a festival, an outburst, a sudden act of courage) belongs in the summary of that scene, not in "growth" or "speech". Do not write "now always" or "no longer" unless the character does so without being pushed at several separate moments. "speech" also stays as <cast> has it when only the tone of one scene was different.${getSettings().addressEnabled ? `
 "self" and "calls" are copied from this character's own lines in this transcript, character for character: never translate them, never guess one from the personality, and leave them out when the lines do not show them. Give "calls" only for terms that are new or different from what <cast> already lists.` : ''}
 ${unlinkedNote(getMemory(false), 'add "also":"<the name in the notes>" to that speaker\'s object.')}
 `;
@@ -17961,7 +17961,7 @@ function castCard(m) {
     <label class="lm-addr-row lm-addr-calls"><span>남을 부르는 말</span><textarea class="text_pole lm-cast-calls lm-quiet" rows="${Math.max(2, Math.min(6, (m.calls || []).length + 1))}" placeholder="한 줄에 하나 · 대상: 호칭 (언제)&#10;깡: 깡 군&#10;깡: 키사마 (화났을 때)&#10;미루: 오마에">${esc(callsToText(m.calls))}</textarea></label>
   </div>
   <label class="lm-cast-field"><span class="lm-quiet-k">이야기 속 변화</span><span class="lm-hint">한 줄에 하나. 핵심 캐해는 그대로 두고 천천히 반영해요. <b>(한 번)</b>이 붙은 줄은 아직 한 번만 보인 모습이라 AI에게 보내지 않아요. 다시 보이면 저절로 변화가 되고, 표시를 지우면 바로 보내요</span>
-    <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 하나와 둘이 있을 때는 투덜대면서도 부탁을 들어 줌">${esc(growthToText(m.growth))}</textarea></label>
+    <textarea class="text_pole lm-cast-growth lm-quiet" rows="${Math.max(1, Math.min(4, m.growth.length))}" placeholder="예: 대회가 끝난 뒤로 새벽 반죽을 하나에게 맡김">${esc(growthToText(m.growth))}</textarea></label>
   <div class="lm-cast-field"><span class="lm-quiet-k">대사 샘플 ${m.quotes.length ? `<em>${m.quotes.length}</em>` : ''}</span><span class="lm-hint">실제로 한 말만 모아요. AI는 이 말투를 따라가되 그대로 반복하지 않아요</span>
     <div class="lm-quotes">${m.quotes.map(quoteRow).join('') || '<span class="lm-hint">압축하면 자동으로 모여요.</span>'}</div></div>
 </div>`;
@@ -25185,7 +25185,7 @@ When <source> is one part of several, say nothing about statements this part doe
 - a trait or way of speaking that belongs to another character;
 - the same person listed twice under two names;
 - a relation or title that is no longer so;
-- under "changes noted in the story": something the character did at one or two special moments, written down as how they always are now ("openly", "no longer hides", "always"). Hold each of these against <past_summaries> and the card. Many messages of one scene, or of the newest scene only, are one moment. Rewrite it so that it says when and toward whom it happened, or, when the summaries already tell that scene, replace the whole text with "";
+- under "changes noted in the story": something the character did at one or two special moments, written down as how they always are now ("now always", "no longer", "every time"). Hold each of these against <past_summaries> and the card. Many messages of one scene, or of the newest scene only, are one moment. Rewrite it so that it says when and toward whom it happened, or, when the summaries already tell that scene, replace the whole text with "";
 - a sentence cut off in the middle, or status-bar text.`,
     saga: `<story_so_far> is the summary of the whole story. Read it sentence by sentence. Look for:
 - a sentence that contradicts another sentence in it, or the newer <ledger>;

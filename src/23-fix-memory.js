@@ -366,7 +366,7 @@ When <source> is one part of several, say nothing about statements this part doe
 - a trait or way of speaking that belongs to another character;
 - the same person listed twice under two names;
 - a relation or title that is no longer so;
-- under "changes noted in the story": something the character did at one or two special moments, written down as how they always are now ("openly", "no longer hides", "always"). Hold each of these against <past_summaries> and the card. Many messages of one scene, or of the newest scene only, are one moment. Rewrite it so that it says when and toward whom it happened, or, when the summaries already tell that scene, replace the whole text with "";
+- under "changes noted in the story": something the character did at one or two special moments, written down as how they always are now ("now always", "no longer", "every time"). Hold each of these against <past_summaries> and the card. Many messages of one scene, or of the newest scene only, are one moment. Rewrite it so that it says when and toward whom it happened, or, when the summaries already tell that scene, replace the whole text with "";
 - a sentence cut off in the middle, or status-bar text.`,
     saga: `<story_so_far> is the summary of the whole story. Read it sentence by sentence. Look for:
 - a sentence that contradicts another sentence in it, or the newer <ledger>;

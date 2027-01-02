@@ -519,7 +519,7 @@ function castText(memory, { quotes = true, stable = false, once = false } = {}) 
             if (addr) lines.push(`- Forms of address (exact words, keep the script): ${addr}`);
         }
         const grown = habits(m);
-        if (grown.length) lines.push(`- Development in this story (gradual, keeps the core; a change toward one person or at one kind of moment holds only there, and the character still guards, hides and dodges as before): ${grown.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
+        if (grown.length) lines.push(`- Development in this story (gradual, keeps the core; a change toward one person or at one kind of moment holds only there, and the character stays as reserved or as lively as before everywhere else): ${grown.slice(brief ? -1 : tight ? -2 : -4).map(g => g.text).join('; ')}`);
         if (once) for (const g of m.growth) if (g.once) lines.push(`- Seen at one moment so far, not a change yet: "${g.text}"`);
         if (quotes && s.voiceQuotes > 0 && m.quotes.length) {
             const n = isPresent(m) || members.length <= 2 ? (tight ? Math.min(2, s.voiceQuotes) : s.voiceQuotes) : 1;
