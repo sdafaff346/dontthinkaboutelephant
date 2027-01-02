@@ -391,7 +391,7 @@ let remindedFor = null;
 
 function updateStatus() {
     try { updateQuickDot(); } catch { /* cosmetic only */ }
-    try { noteMemorySize(); syncChatSwitch(); } catch (err) { console.warn(LOG_PREFIX, 'chat switch', err); }
+    try { if (noteMemorySize()) ctx().saveMetadataDebounced?.(); syncChatSwitch(); } catch (err) { console.warn(LOG_PREFIX, 'chat switch', err); }
     const el = document.getElementById('lm_status');
     if (!el) return;
     if (!hasChat()) {

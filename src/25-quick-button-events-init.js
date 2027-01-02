@@ -254,6 +254,7 @@ async function onMessageDeleted() {
     }
     try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
     marksWithinChat();
+    try { noteMemorySize(); } catch (err) { console.warn(LOG_PREFIX, 'memory size', err); }
 }
 
 function marksWithinChat() {

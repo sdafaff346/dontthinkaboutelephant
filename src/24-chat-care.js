@@ -61,7 +61,7 @@ const SIZES_MAX = 200;
 let sizeReadyFor = null; // the chat whose stored size has been compared; nothing is written before
 let sizeLast = '';
 let lossRun = 0;
-const lossAsking = new Set();
+let sizeSeen = null; // { chatId, chars, trimmedAt } of the open chat
 
 // The archive counts too: a clean-up moves text there, and that is not a loss.
 function memorySize(memory) {
@@ -90,15 +90,28 @@ async function storeMemorySize(chatId, size) {
     await lf.setItem(SIZES_KEY, all);
 }
 
-// Called after every job and edit (updateStatus), so what the user takes out here is never a surprise.
+// Called before every save and after every job. What was taken out while the chat was open is the
+// user's own doing. v2.8.39: that is also written in the memory itself (trimmedAt), so another
+// device, or this one when the page closed early, does not take it for a loss. An old copy of the
+// file cannot carry a mark newer than the one seen here.
 function noteMemorySize() {
     const chatId = ctx()?.getCurrentChatId?.();
-    if (!chatId || sizeReadyFor !== chatId) return;
-    const size = memorySize(getMemory(false));
+    if (!chatId || sizeReadyFor !== chatId) return false;
+    const memory = getMemory(false);
+    const size = memorySize(memory);
+    let marked = false;
+    if (memory && sizeSeen?.chatId === chatId && size.chars < sizeSeen.chars) {
+        memory.trimmedAt = Math.max(Date.now(), (memory.trimmedAt || 0) + 1, (sizeSeen.trimmedAt || 0) + 1);
+        marked = true;
+    }
+    // Undoing brings back a memory with an older mark; the newest one seen still counts.
+    size.trimmedAt = Math.max(memory?.trimmedAt || 0, sizeSeen?.chatId === chatId ? sizeSeen.trimmedAt || 0 : 0);
+    sizeSeen = { chatId, chars: size.chars, trimmedAt: size.trimmedAt };
     const sig = `${chatId}|${JSON.stringify(size)}`;
-    if (sig === sizeLast) return;
+    if (sig === sizeLast) return marked;
     sizeLast = sig;
     storeMemorySize(chatId, size).catch(err => console.warn(LOG_PREFIX, 'memory size', err));
+    return marked;
 }
 
 async function checkMemoryLoss() {
@@ -106,33 +119,27 @@ async function checkMemoryLoss() {
     const run = ++lossRun;
     const lf = store();
     const chatId = ctx()?.getCurrentChatId?.();
-    if (!lf || !chatId || !hasChat() || lossAsking.has(chatId)) return false;
+    if (!lf || !chatId || !hasChat()) return false;
     const was = ((await lf.getItem(SIZES_KEY)) || {})[hashString(String(chatId))];
     const list = (await lf.getItem(backupKey(chatId))) || [];
     // Start-up reports the same chat twice; only the last look counts.
     if (run !== lossRun || !stillSameChat(chatId)) return false;
-    const now = memorySize(getMemory(false));
-    const lost = memoryShrank(was, now);
-    if (lost) {
-        logActivity('error', `기억이 갑자기 줄었어요: 요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개`, 'warn');
-        const say = (x) => `요약 ${x.nodes}개, 기록 ${x.entries}개${x.cursor >= 0 ? `, #${x.cursor}까지` : ''}`;
-        const head = `지난번에 이 브라우저에서 봤을 때보다 이 채팅의 기억이 많이 줄었어요.<br><br>지난번: <b>${say(was)}</b><br>지금: <b>${say(now)}</b><br><br>채팅 파일이 옛것으로 덮였거나 저장이 안 됐을 때 이래요. 다른 기기에서 직접 지웠다면 괜찮아요.`;
-        const useful = list.filter(b => memorySize(b?.data).chars > now.chars);
-        if (useful.length) {
-            lossAsking.add(chatId);
-            const open = await lmConfirm('기억이 갑자기 줄었어요', `${head}<br><br>이 브라우저에 지금보다 큰 백업이 ${useful.length}개 있어요. 백업 창에서 골라서 되돌릴 수 있어요.`,
-                { okButton: '백업 창 열기', cancelButton: '지금 기억 그대로 쓰기' }).finally(() => lossAsking.delete(chatId));
-            if (!stillSameChat(chatId)) return true;
-            sizeReadyFor = chatId;
-            noteMemorySize();
-            if (open) await openBackups();
-            return true;
-        }
-        toastr.warning(`${head}<br><br>이 브라우저에는 더 큰 백업이 없어요.`, '기억이 갑자기 줄었어요', { timeOut: 20000, escapeHtml: false });
-    }
+    const memory = getMemory(false);
+    const now = memorySize(memory);
+    const onPurpose = (memory?.trimmedAt || 0) > (was?.trimmedAt || 0);
+    const lost = !onPurpose && memoryShrank(was, now);
+    sizeSeen = { chatId, chars: now.chars, trimmedAt: Math.max(memory?.trimmedAt || 0, was?.trimmedAt || 0) };
     sizeReadyFor = chatId;
     noteMemorySize();
-    return lost;
+    if (!lost) return false;
+    logActivity('error', `기억이 갑자기 줄었어요: 요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개`, 'warn');
+    // v2.8.39: a short notice instead of a window in the way, and it can be turned off.
+    if (getSettings().lossNotice) {
+        const useful = list.filter(b => memorySize(b?.data).chars > now.chars).length;
+        toastr.warning(`요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개. ${useful ? `여기를 누르면 백업 ${useful}개를 볼 수 있어요.` : '이 브라우저에는 더 큰 백업이 없어요.'} 직접 지웠다면 그냥 두세요.`,
+            '기억이 줄었어요', { timeOut: 12000, ...(useful ? { onclick: () => { if (stillSameChat(chatId)) openBackups(); } } : {}) });
+    }
+    return true;
 }
 
 // ---- 요약 형식 시험

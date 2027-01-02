@@ -193,6 +193,7 @@ const defaultSettings = Object.freeze({
     webFont: false,
     keepAwake: true,
     doneNotify: false,
+    lossNotice: true,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -509,6 +510,7 @@ function emptyMemory() {
 async function persistChat() {
     const c = ctx();
     const chatId = c.getCurrentChatId?.() ?? null;
+    try { noteMemorySize(); } catch (err) { console.warn(LOG_PREFIX, 'memory size', err); } // first, so its mark is saved too
     const saving = c.saveMetadata ? c.saveMetadata() : c.saveChat();
     try { queueUndoSave(c.chatMetadata?.[META_KEY]); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
     // v2.8.36: told only once it is saved, and with the chat it was saved in.
@@ -521,6 +523,7 @@ async function persistChat() {
 function saveMemorySoon() {
     const c = ctx();
     if (!c.saveMetadataDebounced) return persistChat();
+    try { noteMemorySize(); } catch (err) { console.warn(LOG_PREFIX, 'memory size', err); }
     c.saveMetadataDebounced();
     notifyMemoryChanged(c.getCurrentChatId?.() ?? null);
 }

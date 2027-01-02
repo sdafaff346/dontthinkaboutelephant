@@ -152,10 +152,11 @@ const tests = {
         o.h.context.chatMetadata = {}; // an older copy of the file
         const looks = await Promise.all([o.T.checkMemoryLoss(), o.T.checkMemoryLoss()]);
         assert.deepStrictEqual(looks, [false, true], 'start-up looks twice, asks once');
-        assert.ok(o.asked[0].includes('요약 3개') && o.asked[0].includes('요약 0개') && o.asked[0].includes('백업이 1개'));
+        const told = () => o.h.toasts.filter(t => t.startsWith('warn:') && t.includes('요약 3개 → 0개'));
+        assert.ok(told()[0].includes('백업 1개'));
         await until(() => Object.values(o.db.get('lm_sizes') || { x: {} })[0].nodes === 0);
         assert.strictEqual(await o.T.checkMemoryLoss(), false, 'not asked again');
-        assert.strictEqual(o.asked.length, 1);
+        assert.deepStrictEqual([told().length, o.asked.length], [1, 0]);
     },
     'without a backup it only says so': async () => {
         const o = setup();

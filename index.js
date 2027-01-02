@@ -193,6 +193,7 @@ const defaultSettings = Object.freeze({
     webFont: false,
     keepAwake: true,
     doneNotify: false,
+    lossNotice: true,
     previewBeforeSave: false,
     autoCompress: false,
     autoCompressAt: 40,
@@ -509,6 +510,7 @@ function emptyMemory() {
 async function persistChat() {
     const c = ctx();
     const chatId = c.getCurrentChatId?.() ?? null;
+    try { noteMemorySize(); } catch (err) { console.warn(LOG_PREFIX, 'memory size', err); } // first, so its mark is saved too
     const saving = c.saveMetadata ? c.saveMetadata() : c.saveChat();
     try { queueUndoSave(c.chatMetadata?.[META_KEY]); } catch (err) { console.warn(LOG_PREFIX, 'undo steps', err); }
     // v2.8.36: told only once it is saved, and with the chat it was saved in.
@@ -521,6 +523,7 @@ async function persistChat() {
 function saveMemorySoon() {
     const c = ctx();
     if (!c.saveMetadataDebounced) return persistChat();
+    try { noteMemorySize(); } catch (err) { console.warn(LOG_PREFIX, 'memory size', err); }
     c.saveMetadataDebounced();
     notifyMemoryChanged(c.getCurrentChatId?.() ?? null);
 }
@@ -13633,7 +13636,7 @@ async function askMemory(question, { signal = null, onStep = null } = {}) {
 // messages, no lorebook), the same notes the chat model gets. Kept in memory.evalSet so the
 // same questions can be asked again after changing the model, settings or version.
 
-const EXT_VERSION = '2.8.38';
+const EXT_VERSION = '2.8.39';
 const EVAL_MISSING = '기억에 없음';
 const EVAL_VERDICTS = { right: '맞음', partial: '일부만', wrong: '틀림', missing: '기억에 없음', skipped: '채점 못 함' };
 // What the grader may answer. 'skipped' is ours: a question lost to an error (no answer came back,
@@ -16604,6 +16607,7 @@ function settingsHtml() {
             ${checkRow('systemAsUser', '지시를 유저 메시지로 보내기', 'system 역할을 받지 않는 모델일 때만 켜세요')}
             ${checkRow('keepAwake', '긴 작업 중 화면 켜 두기', '압축처럼 오래 걸리는 작업이 도는 동안만 휴대폰·태블릿 화면이 꺼지지 않게 해요. 끝나면 바로 풀려요. 지원하지 않는 브라우저에서는 아무 일도 안 해요')}
             ${checkRow('doneNotify', '다른 앱에 있을 때 작업 끝 알림', '압축·다시 요약·백그라운드 압축이 끝났을 때 다른 앱이나 탭을 보고 있으면 알림과 짧은 진동으로 알려요. 켜면 브라우저가 알림 허용을 물어봐요. 휴대폰 브라우저에 따라 진동만 오거나 아무것도 안 올 수 있어요')}
+            ${checkRow('lossNotice', '기억이 줄면 알리기', '채팅을 열었을 때 기억이 지난번의 절반 아래로 줄어 있으면 짧게 알려요. 직접 지운 건 알리지 않아요. 꺼도 활동 기록에는 남아요')}
             ${checkRow('webFont', 'Pretendard 글꼴 내려받기', '확장 창 글씨를 Pretendard로 보여요. 처음 열 때 글꼴 파일을 수십 개 받아서 확장 메뉴가 느려질 수 있어요. 끄면 기기 기본 글꼴을 써요')}
 `)}
           ${resetFoot()}
@@ -17996,7 +18000,7 @@ let remindedFor = null;
 
 function updateStatus() {
     try { updateQuickDot(); } catch { /* cosmetic only */ }
-    try { noteMemorySize(); syncChatSwitch(); } catch (err) { console.warn(LOG_PREFIX, 'chat switch', err); }
+    try { if (noteMemorySize()) ctx().saveMetadataDebounced?.(); syncChatSwitch(); } catch (err) { console.warn(LOG_PREFIX, 'chat switch', err); }
     const el = document.getElementById('lm_status');
     if (!el) return;
     if (!hasChat()) {
@@ -27886,7 +27890,7 @@ const SIZES_MAX = 200;
 let sizeReadyFor = null; // the chat whose stored size has been compared; nothing is written before
 let sizeLast = '';
 let lossRun = 0;
-const lossAsking = new Set();
+let sizeSeen = null; // { chatId, chars, trimmedAt } of the open chat
 
 // The archive counts too: a clean-up moves text there, and that is not a loss.
 function memorySize(memory) {
@@ -27915,15 +27919,28 @@ async function storeMemorySize(chatId, size) {
     await lf.setItem(SIZES_KEY, all);
 }
 
-// Called after every job and edit (updateStatus), so what the user takes out here is never a surprise.
+// Called before every save and after every job. What was taken out while the chat was open is the
+// user's own doing. v2.8.39: that is also written in the memory itself (trimmedAt), so another
+// device, or this one when the page closed early, does not take it for a loss. An old copy of the
+// file cannot carry a mark newer than the one seen here.
 function noteMemorySize() {
     const chatId = ctx()?.getCurrentChatId?.();
-    if (!chatId || sizeReadyFor !== chatId) return;
-    const size = memorySize(getMemory(false));
+    if (!chatId || sizeReadyFor !== chatId) return false;
+    const memory = getMemory(false);
+    const size = memorySize(memory);
+    let marked = false;
+    if (memory && sizeSeen?.chatId === chatId && size.chars < sizeSeen.chars) {
+        memory.trimmedAt = Math.max(Date.now(), (memory.trimmedAt || 0) + 1, (sizeSeen.trimmedAt || 0) + 1);
+        marked = true;
+    }
+    // Undoing brings back a memory with an older mark; the newest one seen still counts.
+    size.trimmedAt = Math.max(memory?.trimmedAt || 0, sizeSeen?.chatId === chatId ? sizeSeen.trimmedAt || 0 : 0);
+    sizeSeen = { chatId, chars: size.chars, trimmedAt: size.trimmedAt };
     const sig = `${chatId}|${JSON.stringify(size)}`;
-    if (sig === sizeLast) return;
+    if (sig === sizeLast) return marked;
     sizeLast = sig;
     storeMemorySize(chatId, size).catch(err => console.warn(LOG_PREFIX, 'memory size', err));
+    return marked;
 }
 
 async function checkMemoryLoss() {
@@ -27931,33 +27948,27 @@ async function checkMemoryLoss() {
     const run = ++lossRun;
     const lf = store();
     const chatId = ctx()?.getCurrentChatId?.();
-    if (!lf || !chatId || !hasChat() || lossAsking.has(chatId)) return false;
+    if (!lf || !chatId || !hasChat()) return false;
     const was = ((await lf.getItem(SIZES_KEY)) || {})[hashString(String(chatId))];
     const list = (await lf.getItem(backupKey(chatId))) || [];
     // Start-up reports the same chat twice; only the last look counts.
     if (run !== lossRun || !stillSameChat(chatId)) return false;
-    const now = memorySize(getMemory(false));
-    const lost = memoryShrank(was, now);
-    if (lost) {
-        logActivity('error', `기억이 갑자기 줄었어요: 요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개`, 'warn');
-        const say = (x) => `요약 ${x.nodes}개, 기록 ${x.entries}개${x.cursor >= 0 ? `, #${x.cursor}까지` : ''}`;
-        const head = `지난번에 이 브라우저에서 봤을 때보다 이 채팅의 기억이 많이 줄었어요.<br><br>지난번: <b>${say(was)}</b><br>지금: <b>${say(now)}</b><br><br>채팅 파일이 옛것으로 덮였거나 저장이 안 됐을 때 이래요. 다른 기기에서 직접 지웠다면 괜찮아요.`;
-        const useful = list.filter(b => memorySize(b?.data).chars > now.chars);
-        if (useful.length) {
-            lossAsking.add(chatId);
-            const open = await lmConfirm('기억이 갑자기 줄었어요', `${head}<br><br>이 브라우저에 지금보다 큰 백업이 ${useful.length}개 있어요. 백업 창에서 골라서 되돌릴 수 있어요.`,
-                { okButton: '백업 창 열기', cancelButton: '지금 기억 그대로 쓰기' }).finally(() => lossAsking.delete(chatId));
-            if (!stillSameChat(chatId)) return true;
-            sizeReadyFor = chatId;
-            noteMemorySize();
-            if (open) await openBackups();
-            return true;
-        }
-        toastr.warning(`${head}<br><br>이 브라우저에는 더 큰 백업이 없어요.`, '기억이 갑자기 줄었어요', { timeOut: 20000, escapeHtml: false });
-    }
+    const memory = getMemory(false);
+    const now = memorySize(memory);
+    const onPurpose = (memory?.trimmedAt || 0) > (was?.trimmedAt || 0);
+    const lost = !onPurpose && memoryShrank(was, now);
+    sizeSeen = { chatId, chars: now.chars, trimmedAt: Math.max(memory?.trimmedAt || 0, was?.trimmedAt || 0) };
     sizeReadyFor = chatId;
     noteMemorySize();
-    return lost;
+    if (!lost) return false;
+    logActivity('error', `기억이 갑자기 줄었어요: 요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개`, 'warn');
+    // v2.8.39: a short notice instead of a window in the way, and it can be turned off.
+    if (getSettings().lossNotice) {
+        const useful = list.filter(b => memorySize(b?.data).chars > now.chars).length;
+        toastr.warning(`요약 ${was.nodes}개 → ${now.nodes}개, 기록 ${was.entries}개 → ${now.entries}개. ${useful ? `여기를 누르면 백업 ${useful}개를 볼 수 있어요.` : '이 브라우저에는 더 큰 백업이 없어요.'} 직접 지웠다면 그냥 두세요.`,
+            '기억이 줄었어요', { timeOut: 12000, ...(useful ? { onclick: () => { if (stillSameChat(chatId)) openBackups(); } } : {}) });
+    }
+    return true;
 }
 
 // ---- 요약 형식 시험
@@ -28477,6 +28488,7 @@ async function onMessageDeleted() {
     }
     try { undoRemovedLiveTurns(); } catch (err) { console.error(LOG_PREFIX, 'live state undo failed', err); }
     marksWithinChat();
+    try { noteMemorySize(); } catch (err) { console.warn(LOG_PREFIX, 'memory size', err); }
 }
 
 function marksWithinChat() {
